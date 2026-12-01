@@ -1,5 +1,5 @@
 //! Port of Hub.cs: the long-lived objects and their wiring (Configure), the 1 s ticks of the live trace, the wait
-//! probe and the black box, the GPU overclock at start, the own-load numbers.
+//! probe, the GPU overclock at start, the own-load numbers.
 //! C# fields read by several threads become atomics or locks; the objects themselves are shared `Arc`s.
 
 use crate::auto::burst_guard::BurstGuard;
@@ -13,7 +13,9 @@ use crate::base::model::{GameMaskInfo, Preset};
 use crate::base::settings::Settings;
 use crate::base::time::{DateTime, TimeSpan};
 use crate::engine::{Engine, Guard, SoftClose, SysLayer, ThreadIni};
-use crate::etw::{BlackBox, EtwFrames, EtwIrq, ReadyProbe};
+use crate::engine::auto_logic::AutoLogic;
+use crate::etw::ready_probe::ProbePolicy;
+use crate::etw::{EtwFrames, EtwIrq, ReadyProbe};
 use crate::gpu::{AmdOc, GpuOc, GpuOcLogic, GpuProfiles, NvOc, Start};
 use crate::lf;
 use crate::native::self_threads::SelfThreads;
@@ -67,12 +69,9 @@ pub struct Hub {
     /// 1.16.0 Test 1.10: caps heavy background programs during a game (see BurstGuard).
     pub burst: Arc<BurstGuard>,
     pub irq: Arc<EtwIrq>,
-    /// 1.16.1 Test 1: the black box (flight recorder of the game; explains stutters).
-    pub bbox: Arc<BlackBox>,
     /// 1.16.1 Test 2: short kernel-trace windows while Auto handles a game: the game threads' waits and hard faults.
     pub waits: Arc<ReadyProbe>,
     probe_on: AtomicBool,
-    black_box_on: AtomicBool,
     bg_on: AtomicBool,
     game_mask_value: AtomicU64,
     irq_failed: AtomicBool,
@@ -107,10 +106,8 @@ impl Hub {
             soft: Arc::new(SoftClose::new()),
             burst: Arc::new(BurstGuard::new(None, None)),
             irq: Arc::new(EtwIrq::new()),
-            bbox: Arc::new(BlackBox::new()),
             waits: Arc::new(ReadyProbe::new()),
             probe_on: AtomicBool::new(true),
-            black_box_on: AtomicBool::new(true),
             bg_on: AtomicBool::new(true),
             game_mask_value: AtomicU64::new(0),
             irq_failed: AtomicBool::new(false),
@@ -154,9 +151,6 @@ impl Hub {
     }
     pub fn probe_on(&self) -> bool {
         self.probe_on.load(Ordering::SeqCst)
-    }
-    pub fn black_box_on(&self) -> bool {
-        self.black_box_on.load(Ordering::SeqCst)
     }
     pub fn live_irq_on(&self) -> bool {
         self.live_irq_on.load(Ordering::SeqCst)
@@ -486,23 +480,21 @@ impl Hub {
         // Live DPC/ISR runs only while a game is handled (LiveTick); the old per-processor hook is not used.
         NOISY_HOOK.set(None);
         self.live_irq_on.store(Settings::get_bool_or("LiveIrq", true), Ordering::SeqCst);
-        self.black_box_on.store(Settings::get_bool_or("BlackBox", false), Ordering::SeqCst);
         self.probe_on.store(Settings::get_bool_or("WaitProbe", true), Ordering::SeqCst);
         Guard::set_faceit_cs2_allowed(Settings::get_bool_or("FaceitCs2", true));
         self.live_irq_mask.store(Settings::get_bool_or("LiveIrqMask", true), Ordering::SeqCst);
-        // 1.17.1: ideal cores for all game threads (Dynamic Top-5's other threads); off by default since 1.17.2 (owner,
-        // after a laptop report of flicker and shader-compile-like stutters with 1.17.1); it keeps off the
-        // processors drivers keep busy (the live DPC/ISR trace's shares and graphics-driver cores, when it runs).
         let dyn_ = self.auto.dynamic();
-        dyn_.set_all_threads(Settings::get_bool_or("AllThreadsIdeal", false));
-        let irq = self.irq.clone();
-        dyn_.set_drivers(Some(Arc::new(move |t: &Topo, sh: &mut [f64; 64]| {
-            if !irq.available() {
-                return 0;
-            }
-            *sh = irq.shares();
-            irq.gpu_cores(Some(t))
-        })));
+        // 1.17.4-test1: every Auto component on its own switch; Top-5's ideal processors and priorities are on by
+        // default on every processor since 1.17.4-test3 (AutoLogic::ideal_moves_default, prio_boost_default).
+        let topo_now = TopoBuilder::live();
+        dyn_.set_ideal(Settings::get_bool_or("Top5Ideal", AutoLogic::ideal_moves_default(topo_now.as_deref())));
+        dyn_.set_prio(Settings::get_bool_or("Top5Prio", AutoLogic::prio_boost_default(topo_now.as_deref())));
+        self.auto.set_threads_on(Settings::get_bool_or("AutoThreads", true));
+        self.auto.set_game_class(Settings::get_bool_or("GameClassAbove", true));
+        self.auto.set_auto_bg(Settings::get_bool_or("AutoBg", true));
+        // The wait probe feeds Top-5's ranking and moves; with Top-5 passive (or off) a window every 10 s is enough.
+        let passive = !self.auto.threads_on() || (!dyn_.ideal() && !dyn_.prio());
+        self.waits.set_period_ms(if passive { ProbePolicy::PASSIVE_PERIOD_MS as u64 } else { ProbePolicy::PERIOD_MS as u64 });
         let mut mask_name = "auto".to_string();
         self.game_mask_value.store(0, Ordering::SeqCst);
         if let Some(topo) = TopoBuilder::live() {
@@ -549,11 +541,10 @@ impl Hub {
         BUSY_HOOK.set(Some(Arc::new(move |t: &Topo| irq.busy_cores_if_ready(Some(t)))));
     }
 
-    // ---- live trace, wait probe, black box ---------------------------------------------------------------------
+    // ---- live trace, wait probe --------------------------------------------------------------------------------
 
     /// Once a second on the worker: starts the live trace when a game is handled, stops it when none is.
     pub fn live_tick(&self) {
-        self.box_tick();
         self.probe_tick();
         let game = self.auto.game_pid() != 0 || self.auto.background_standalone();
         if !self.live_irq_on() || !game {
@@ -621,40 +612,6 @@ impl Hub {
         dyn_.set_irq_shares(irq_shares());
         let w = self.waits.clone();
         self.burst.set_game_hard_faults(Some(Arc::new(move || w.hard_faults_per_sec())));
-    }
-
-    /// Once a second: the black box records while Auto handles a game and explains a stutter when one is found.
-    fn box_tick(&self) {
-        let pid = self.auto.game_pid();
-        if !self.black_box_on() || pid == 0 {
-            if self.bbox.running() {
-                self.bbox.stop();
-            }
-            return;
-        }
-        if !self.bbox.running() || self.bbox.game_pid() != pid {
-            self.bbox.set_refresh_hz(BlackBox::monitor_hz());
-            if self.bbox.folder().is_none() {
-                match Store::dir() {
-                    Ok(d) => self.bbox.set_folder(Some(d.join("blackbox"))),
-                    Err(e) => {
-                        AppLog::add_sev(lf!("Black box: {0}", e), Sev::Warn);
-                        return;
-                    }
-                }
-            }
-            self.bbox.start(pid, &self.auto.game_exe());
-            if !self.bbox.running() {
-                self.black_box_on.store(false, Ordering::SeqCst);
-                AppLog::add_sev(lf!("Black box is not available: {0}", self.bbox.error()), Sev::Warn);
-                return;
-            }
-        }
-        if let Some(r) = self.bbox.tick() {
-            AppLog::add(lf!("Black box: stutter {0:0.0} ms, {1}", r.frame_ms, if L::lang() == "ru" { &r.text_ru } else { &r.text_en }));
-            // C# BoxReport event: no subscriber; the page reads Box.Reports at its tick.
-            super::state::bump();
-        }
     }
 
     /// The latency watchdog: long DPCs/interrupts of the last minute, per driver, into the log.

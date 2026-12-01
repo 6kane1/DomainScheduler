@@ -151,12 +151,10 @@ inline void TesterChannel() { Do("tester_channel"); }
 inline void TesterKeyRemove() { Do("tester_key_remove"); }
 inline uint64_t TesterKeySave(const std::string& key) { return Start("tester_key_save", Args().Add("key", key)); }
 
-// ---- check, black box
+// ---- check
 inline json::Value Check() { return Get("check"); }
 inline bool CheckStart() { return Do("check_start")["started"].Bool(); }
 inline void CheckStop() { Do("check_stop"); }
-inline json::Value BlackBox() { return Get("blackbox"); }
-inline void BlackBoxOpen() { Do("blackbox_open"); }
 
 // ---- drivers, power, changes, about
 inline uint64_t Drivers() { return Start("drivers"); }

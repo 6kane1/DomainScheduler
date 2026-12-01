@@ -20,10 +20,8 @@
 //! - [`top5`]: `Top5Policy` (constants), `Top5Slot`, `Cand`, `Top5Plan` (pure: `set_cores`, `step`, `desired`,
 //!   `wait_of`, `moves`, `slot_count`, `events`), and the runner `Top5::new(Arc<Engine>)` with `start`, `set_meta`,
 //!   `tick`, `stop`, `dispose`, `view`, `log`, `running`, `exe`, `moves`, `threads`, `needs_meta`, and the hub hooks
-//!   `set_wait_of` (ReadyProbe::wait_p99_ms) and `set_irq_shares` (EtwIrq::shares); 1.17.1: `set_drivers`
-//!   (EtwIrq shares + graphics-driver cores), `set_all_threads` (setting "AllThreadsIdeal"), `all_view`.
-//! - [`all_threads`] (1.17.1): `AllPlan` (pure: `step`, `confirm`, `cancel`, `reset`, `owned`, `tracked`, `events`),
-//!   `AllCpus::new(topo, mask)`, `AllThread`, `AllPolicy`: ideal cores for every other game thread, run by `Top5::tick`.
+//!   `set_wait_of` (ReadyProbe::wait_p99_ms) and `set_irq_shares` (EtwIrq::shares); 1.17.4-test1:
+//!   `set_ideal`, `set_prio`, `diag`; 1.17.4-test2: `Top5::slot_candidates(topo, mask)`.
 //! - [`burst_guard`]: `BurstPolicy` (constants and pure rules, `never()`), `IBurstNative` (+ `NoBurstNative`,
 //!   Windows `burst_native::WinBurstNative`), `BurstGuard::new(Option<native>, Option<now>)` with `tick`, `release`,
 //!   `recover_after_crash`, `capped_count` and the C# fields as setters `set_on`, `set_soft`, `set_state_path`,
@@ -32,11 +30,11 @@
 //!   `chart_top`, `classify`, `elapsed`, `spaced`).
 //! - [`check_stats`]: `CheckResult`, `CheckStats::{from, report}`.
 
-pub mod all_threads;
 pub mod burst_guard;
 #[cfg(windows)]
 pub mod burst_native;
 pub mod check_stats;
+pub mod diag;
 pub mod controller;
 pub mod hud;
 pub mod top5;
@@ -49,5 +47,4 @@ pub use check_stats::{CheckResult, CheckStats};
 pub use controller::{AutoController, AutoState, GameProbe, NativeProbe, NoFrames};
 pub use crate::etw::frames::IFrameSource;
 pub use hud::{CoreKind, FrameStats, HudMath};
-pub use all_threads::{AllCpus, AllEvent, AllPlan, AllPolicy, AllReason, AllThread};
-pub use top5::{AllView, Cand, Top5, Top5Plan, Top5Policy, Top5Slot};
+pub use top5::{Cand, Top5, Top5Plan, Top5Policy, Top5Slot};

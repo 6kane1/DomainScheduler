@@ -51,7 +51,6 @@ enum class PageId {
 	Masks,
 	GameThreads,
 	ThreadMap,   // native-only (no C# page): the Thread map, app/src/pages/thread_map.cpp
-	BlackBox,
 	Processes,
 	Changes,
 	Check,

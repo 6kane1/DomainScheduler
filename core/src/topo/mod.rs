@@ -18,7 +18,8 @@
 //! - [`reservation`]: `Reservation::{reg, set_reg, boot_utc, backup_path, unmix, mixes, reserved, refusals,
 //!   valid_original, import_backup, read, apply_calls, apply_non_game, revert}`, trait `IReservedRegistry`,
 //!   `WinReservedRegistry`, `State`, hooks `BOOT_UTC_HOOK`, `BACKUP_PATH_HOOK`; `FakeReserved` for tests.
-//! - [`irq_layout`]: `IrqLayout::{ranks, plan}`, `IrqRole`, `IrqSlot`.
+//! - [`irq_layout`]: `IrqLayout::{game_cores, plan, not_found}`, `IrqRole`, `IrqSlot` (the Toolbox's own device
+//!   layout; it asks `auto::top5::Top5::slot_candidates` for the game's cores).
 //! - `synth` (tests / feature "testsupport"): `symmetric`, `x7950x3d`, `x7950x`, `x7800x3d`, `i12400`, `six`,
 //!   `i13900k`, `MB`.
 

@@ -1,4 +1,4 @@
-//! etw: Windows' own kernel and DXGI traces, read-only (ports of EtwIrq.cs, EtwFrames.cs, ReadyProbe.cs, BlackBox.cs,
+//! etw: Windows' own kernel and DXGI traces, read-only (ports of EtwIrq.cs, EtwFrames.cs, ReadyProbe.cs,
 //! CheckTrace.cs), and the automatic interrupt layout of the devices (IrqAuto.cs).
 //!
 //! # API overview
@@ -16,15 +16,13 @@
 //!   AutoController.cs (auto area); it is declared here because auto builds on etw: auto re-exports it.
 //! - [`ready_probe::ReadyProbe`] + [`ready_probe::ProbePolicy`]: `start(pid)`, `stop()`, `tick()`, `running()`,
 //!   `game_pid()`, `error()`, `wait_p99_ms(tid)`, `hard_faults_per_sec()`; static `stop_orphan()`.
-//! - [`black_box::BlackBox`] (+ `BlackBoxPolicy`, `BlackBoxAnalyzer`, `BbWait`, `BbDpc`, `BbCause`, `BbReport`,
-//!   `Ring`): `start(pid, game)`, `stop()`, `tick() -> Option<BbReport>`, `reports()`, `set_folder`, `set_refresh_hz`,
-//!   `monitor_hz()`, `stop_orphan()`.
 //! - [`check_trace::CheckTrace`]: `new(pid)`, `start()`, `begin()`, `end()`, `snapshot()`, `lost()`, `dispose()`,
 //!   `ticks_per_second()`.
 //! - [`irq_auto::IrqAuto`] (+ `AutoKind`, `AutoDevice`): the pure rules (`excluded`, `is_storage`, `msi_allowed`,
 //!   `power_saving_allowed`, `classify`, `is_integrated_gpu`, `mark_integrated`, `is_wifi`, `is_display_audio_device`,
 //!   `is_display_endpoint`, `is_spdif`, `hid_role`, `parse_cppc`, `choose_nic_mode`, `assign`, `layout_in_place`,
-//!   `allowed_entry`, `valid_irq_value`, `import_backup`, `device_of_entry`, `INSTANCE_RX`, `BACKUP_NAME`) and the
+//!   `allowed_entry`, `valid_irq_value`, `import_backup`, `device_of_entry`, `affinity_entries`, `original_affinity`,
+//!   `INSTANCE_RX`, `BACKUP_NAME`) and the
 //!   Windows parts (`discover`, `plan_now`, `apply`, `revert_extras`, `redo_old_layout`, `cleanup_legacy`,
 //!   `has_backup`, `battery_or_modern_standby`, `cppc`). Hooks: `CPPC_HOOK` (tests), `MARK_PENDING_HOOK`
 //!   (`BootGuard.MarkPending` of the system area; unset = nothing is written).
@@ -35,7 +33,6 @@
 //!   the decoders (`parse_*`), the batching `Feeder` and the `Sink` trait. [`thread_map_demo`]: the synthetic feed
 //!   (DOS_TM_DEMO=1 / screenshots only).
 
-pub mod black_box;
 pub mod check_trace;
 pub mod drivers;
 pub mod frames;
@@ -51,12 +48,19 @@ pub mod thread_map_demo;
 #[cfg(windows)]
 mod wmi;
 
-pub use black_box::{BbCause, BbDpc, BbReport, BbWait, BlackBox, BlackBoxAnalyzer, BlackBoxPolicy, Ring};
 pub use check_trace::CheckTrace;
 pub use frames::{EtwFrames, IFrameSource};
 pub use irq::EtwIrq;
 pub use irq_auto::{AutoDevice, AutoKind, IrqAuto};
 pub use ready_probe::{ProbePolicy, ReadyProbe};
+
+/// The stutter recorder of 1.16.1 .. 1.17.4-test2 was removed in 1.17.4-test3. A copy of an older version that was
+/// killed while it recorded leaves its two trace sessions running until Windows restarts; they are stopped once at
+/// start, like the other orphan sessions. Nothing else of the recorder is left; its report folder is not touched.
+pub fn stop_orphan_recorder() {
+    raw::stop_by_name("DomainScheduler-BlackBox");
+    raw::stop_by_name("DomainScheduler-BlackBoxFrames");
+}
 
 #[cfg(all(test, windows))]
 mod win_smoke {
@@ -74,10 +78,6 @@ mod win_smoke {
         p.start(4);
         p.tick();
         p.stop();
-        let b = BlackBox::new();
-        b.start(4, "x.exe");
-        assert!(b.tick().is_none());
-        b.stop();
         let c = CheckTrace::new(4);
         let _ = c.start();
         c.begin();
@@ -88,13 +88,12 @@ mod win_smoke {
         f.watch(4);
         f.watch(0);
         f.dispose();
-        let _ = BlackBox::monitor_hz();
         let _ = IrqAuto::battery_or_modern_standby();
         let devs = IrqAuto::discover();
         assert!(devs.windows(2).all(|w| w[0].kind <= w[1].kind));
         EtwIrq::stop_orphan();
         EtwIrq::stop_orphan_sched();
-        BlackBox::stop_orphan();
+        stop_orphan_recorder();
         ReadyProbe::stop_orphan();
     }
 }

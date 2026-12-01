@@ -1,12 +1,11 @@
 //! The dynamic Top-5 mode (port of `Top5.cs`): the slot logic without any Windows call ([`Top5Plan`]) and the runner
 //! that keeps it in force on a game through the engine ([`Top5`]).
 
-use super::all_threads::{AllCounters, AllCpus, AllEvent, AllPlan, AllReason, AllRelease, AllThread};
+use super::diag::Diag;
 use crate::base::app_log::{AppLog, Sev};
-use crate::base::l::L;
 use crate::base::fmt::Culture;
 use crate::base::hooks::lock;
-use crate::base::model::ThreadSnap;
+use crate::base::model::{CpuSet, ThreadSnap};
 use crate::base::time::DateTime;
 use crate::engine::auto_logic::{AutoLogic, ThreadRole};
 use crate::engine::engine::Engine;
@@ -63,6 +62,9 @@ pub struct Top5Slot {
     pub role: ThreadRole,
     pub name: String,
     pub since: DateTime,
+    /// 1.17.4-test1: false when the slot's ideal processor is not written (setting "Top5Ideal" off): `lp` is then
+    /// only the slot's place in the plan, the thread keeps the processor Windows gave it.
+    pub placed: bool,
 }
 
 /// `Top5Plan.Cand`.
@@ -102,6 +104,12 @@ pub struct Top5Plan {
     spare: Vec<u32>,
     slots: usize,
     moves: i32,
+    /// 1.17.4-test1: the physical core of each processor the slots may use (from `set_core_ids`): a slot never moves
+    /// to a processor that shares a core (an SMT sibling) with another slot.
+    core_of: IndexMap<u32, u32>,
+    /// 1.17.4-test1: the slots keep their processors (no moves for busy, interrupt or wait reasons). Set when the ideal
+    /// processor is not written at all: moving a slot would only change a number nobody uses.
+    fixed_cores: bool,
     /// What happened in the last step, in words (for the page).
     pub events: Vec<String>,
 }
@@ -128,9 +136,25 @@ impl Top5Plan {
         self.slots as i32
     }
 
-    /// 1.17.1: the processors of every slot, filled or not (kept free for Top-5 by the all-threads layer).
-    pub fn slot_mask(&self) -> u64 {
-        self.lp.iter().take(self.slots).filter(|lp| **lp < 64).fold(0u64, |m, lp| m | 1u64 << lp)
+    /// 1.17.4-test1: the physical core of each processor (lp, core); processors not listed count as cores of their own.
+    pub fn set_core_ids(&mut self, ids: &[(u32, u32)]) {
+        self.core_of = ids.iter().copied().collect();
+    }
+
+    /// 1.17.4-test1: true = the slots keep their processors (see `fixed_cores`).
+    pub fn set_fixed_cores(&mut self, on: bool) {
+        self.fixed_cores = on;
+    }
+
+    /// The core of a processor (the processor itself when unknown).
+    fn core(&self, lp: u32) -> u32 {
+        self.core_of.get(&lp).copied().unwrap_or(1_000_000 + lp)
+    }
+
+    /// True when `lp` shares a physical core with a slot other than `slot` (or is that slot's processor).
+    fn shares_core(&self, slot: usize, lp: u32) -> bool {
+        let c = self.core(lp);
+        (0..self.slots).any(|j| j != slot && self.core(self.lp[j]) == c)
     }
 
     fn bonus(r: ThreadRole) -> f64 {
@@ -327,7 +351,7 @@ impl Top5Plan {
         let irq_of = |lp: u32| irq.map(|f| f(lp)).unwrap_or(0.0);
         let foreign_of = |lp: u32| foreign.map(|f| f(lp)).unwrap_or(0.0);
         let mut i = 0;
-        while i < self.slots && (foreign.is_some() || irq.is_some() || !self.wait.is_empty()) {
+        while !self.fixed_cores && i < self.slots && (foreign.is_some() || irq.is_some() || !self.wait.is_empty()) {
             if self.tid[i] == 0 {
                 self.foreign_hold[i] = 0;
                 i += 1;
@@ -348,11 +372,12 @@ impl Top5Plan {
                 i += 1;
                 continue;
             }
+            // 1.17.4-test1: never onto the SMT sibling of another slot (two leading threads would share one core).
             let mut quiet: Vec<(u32, f64)> = self
                 .spare
                 .iter()
                 .map(|lp| (*lp, foreign_of(*lp) + irq_of(*lp)))
-                .filter(|x| x.1 < Top5Policy::FOREIGN_QUIET && irq_of(x.0) <= Top5Policy::IRQ_BUSY)
+                .filter(|x| x.1 < Top5Policy::FOREIGN_QUIET && irq_of(x.0) <= Top5Policy::IRQ_BUSY && !self.shares_core(i, x.0))
                 .collect();
             quiet.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             if quiet.is_empty() {
@@ -410,6 +435,7 @@ impl Top5Plan {
                 role: self.role_of(t),
                 name: String::new(),
                 since: self.since.get(&t).copied().unwrap_or(DateTime::MIN),
+                placed: !self.fixed_cores,
             });
         }
         list
@@ -424,8 +450,6 @@ struct H {
     cycles: u64,
     cpu: u64,
     first: bool,
-    /// processors busy since the last tick (1.0 = one logical processor)
-    load: f64,
 }
 
 struct Meta {
@@ -437,7 +461,11 @@ struct Meta {
 struct St {
     h: IndexMap<u32, H>,
     meta: IndexMap<u32, Meta>,
-    applied: IndexMap<u32, (u32, Option<i32>)>,
+    /// what is written now per thread: ideal processor (None = not written) and priority
+    applied: IndexMap<u32, (Option<u32>, Option<i32>)>,
+    /// 1.17.4-test1: (ideal processors written, priorities written) the applied values were made with; a change of
+    /// the settings puts every thread back first and lets the next reconcile write the new way.
+    policy: (bool, bool),
     log: VecDeque<String>,
     /// every thread the last snapshot saw, candidate or not
     known: IndexSet<u32>,
@@ -451,42 +479,10 @@ struct St {
     failures: i32,
     running: bool,
     exe: String,
-    // 1.17.1: ideal cores for all game threads (auto::all_threads), on the same tick.
-    all: Option<AllPlan>,
-    all_topo: Option<Topo>,
-    all_buf: Vec<AllThread>,
-    all_items: Vec<(u32, Handle, i64, u32)>,
-    all_ok: Vec<bool>,
-    busy: Vec<f64>,
-    all_logged: bool,
-}
-
-/// What the all-threads layer shows on the Game threads page.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AllView {
-    /// the setting
-    pub on: bool,
-    /// the layer runs on a game now
-    pub running: bool,
-    /// threads the layer gave an ideal processor (written)
-    pub placed: i32,
-    /// threads whose ideal processor was already right (kept without a write)
-    pub kept: i32,
-    /// processors in use by those threads
-    pub cpus: u64,
-    /// driver-busy processors kept free
-    pub driver: u64,
-    pub counters: AllCounters,
-    /// newest first
-    pub events: Vec<AllEvent>,
 }
 
 pub type WaitOfFn = dyn Fn(u32) -> f64 + Send + Sync;
 pub type IrqSharesFn = dyn Fn() -> Option<Vec<f64>> + Send + Sync;
-/// 1.17.1: fills the DPC/ISR share of every processor (zeros when the live trace is off) and returns the
-/// graphics-driver cores (EtwIrq::shares, EtwIrq::gpu_cores).
-pub type DriverFn = dyn Fn(&Topo, &mut [f64; 64]) -> u64 + Send + Sync;
-
 /// Runs the plan on a game: keeps one handle per thread open (a thread is opened once, when it appears), reads the
 /// cycle counters every tick, and writes only the differences through the engine (baseline, birth check, revert,
 /// crash-safe session). Threads of denylisted modules and threads whose module is not known yet are never
@@ -497,8 +493,12 @@ pub struct Top5 {
     st: Mutex<St>,
     wait_of: RwLock<Option<Arc<WaitOfFn>>>,
     irq_shares: RwLock<Option<Arc<IrqSharesFn>>>,
-    drivers: RwLock<Option<Arc<DriverFn>>>,
-    all_on: AtomicBool,
+    /// 1.17.4-test1: setting "Top5Ideal" (the slots' ideal processors are written; default on, see
+    /// `AutoLogic::ideal_moves_default`).
+    ideal_on: AtomicBool,
+    /// 1.17.4-test1: setting "Top5Prio" (the slots' priorities are written; default on).
+    prio_on: AtomicBool,
+    diag: Arc<Diag>,
 }
 
 impl Top5 {
@@ -511,6 +511,7 @@ impl Top5 {
                 h: IndexMap::new(),
                 meta: IndexMap::new(),
                 applied: IndexMap::new(),
+                policy: (true, true),
                 log: VecDeque::new(),
                 known: IndexSet::new(),
                 plan: Top5Plan::new(),
@@ -523,19 +524,40 @@ impl Top5 {
                 failures: 0,
                 running: false,
                 exe: String::new(),
-                all: None,
-                all_topo: None,
-                all_buf: Vec::with_capacity(1024),
-                all_items: Vec::with_capacity(64),
-                all_ok: Vec::with_capacity(64),
-                busy: Vec::with_capacity(64),
-                all_logged: false,
             }),
             wait_of: RwLock::new(None),
             irq_shares: RwLock::new(None),
-            drivers: RwLock::new(None),
-            all_on: AtomicBool::new(true), // the app sets it from the setting at start (off by default since 1.17.2)
+            ideal_on: AtomicBool::new(true),
+            prio_on: AtomicBool::new(true),
+            diag: Arc::new(Diag::new()),
         }
+    }
+
+    /// 1.17.4-test1: the session counters (auto::diag), shared with the controller.
+    pub fn diag(&self) -> Arc<Diag> {
+        self.diag.clone()
+    }
+
+    /// 1.17.4-test1: setting "Top5Ideal". Off: the slots keep the processors Windows gives them; the next tick puts
+    /// back the ideal processors Top-5 wrote.
+    pub fn set_ideal(&self, on: bool) {
+        self.ideal_on.store(on, Ordering::SeqCst);
+    }
+    pub fn ideal(&self) -> bool {
+        self.ideal_on.load(Ordering::SeqCst)
+    }
+
+    /// 1.17.4-test1: setting "Top5Prio". Off: the slots keep their own priorities; the next tick puts back what
+    /// Top-5 raised.
+    pub fn set_prio(&self, on: bool) {
+        self.prio_on.store(on, Ordering::SeqCst);
+    }
+    pub fn prio(&self) -> bool {
+        self.prio_on.load(Ordering::SeqCst)
+    }
+
+    fn policy_now(&self) -> (bool, bool) {
+        (self.ideal(), self.prio())
     }
 
     /// 1.16.1 Test 2: p99 ready wait (ms) of a game thread from the wait probe; None or -1 = unknown.
@@ -545,36 +567,6 @@ impl Top5 {
     /// 1.16.1 Test 2: DPC/ISR share (0..1) per processor from the live interrupt trace; None = unknown.
     pub fn set_irq_shares(&self, f: Option<Arc<IrqSharesFn>>) {
         *self.irq_shares.write().unwrap_or_else(|e| e.into_inner()) = f;
-    }
-
-    /// 1.17.1: the driver-busy processors for the all-threads layer (the hub hands EtwIrq over).
-    pub fn set_drivers(&self, f: Option<Arc<DriverFn>>) {
-        *self.drivers.write().unwrap_or_else(|e| e.into_inner()) = f;
-    }
-
-    /// 1.17.1: setting "AllThreadsIdeal" (off by default since 1.17.2). Off: the next tick puts the layer's values back.
-    pub fn set_all_threads(&self, on: bool) {
-        self.all_on.store(on, Ordering::SeqCst);
-    }
-    pub fn all_threads(&self) -> bool {
-        self.all_on.load(Ordering::SeqCst)
-    }
-
-    /// The all-threads layer for the page.
-    pub fn all_view(&self) -> AllView {
-        let s = lock(&self.st);
-        let mut v = AllView { on: self.all_threads(), ..Default::default() };
-        if let Some(p) = s.all.as_ref() {
-            let (w, k, cpus) = p.tracked();
-            v.running = s.running && v.on;
-            v.placed = w;
-            v.kept = k;
-            v.cpus = cpus;
-            v.driver = p.driver_cpus();
-            v.counters = p.counters();
-            v.events = p.events();
-        }
-        v
     }
 
     pub fn running(&self) -> bool {
@@ -603,7 +595,21 @@ impl Top5 {
         lock(&self.st).log.iter().cloned().collect()
     }
 
-    /// Starts on a game: the slots take the best processors of the game's mask (never processor 0).
+    /// The processors the slots may take, best first: `Masks::ideal_candidates` of the game's mask (0 = every core).
+    /// 1.17.4-test2: processor 0 is left out only when these candidates span 6 or more physical cores; on a smaller
+    /// processor it stays a normal candidate (the slots cannot spare a core there).
+    pub fn slot_candidates(t: &Topo, mask: u64) -> Vec<CpuSet> {
+        let all = Masks::ideal_candidates(t, false, mask);
+        let cores: IndexSet<u8> = all.iter().map(|c| c.core).collect();
+        if cores.len() >= 6 {
+            Masks::ideal_candidates(t, true, mask)
+        } else {
+            all
+        }
+    }
+
+    /// Starts on a game: the slots take the best processors of the game's mask. Processor 0 is skipped only when
+    /// the game has 6 or more physical cores to choose from (see `slot_candidates`).
     pub fn start(&self, pid: u32, exe: &str, t: Option<&Topo>, mask: u64) -> bool {
         let mut s = lock(&self.st);
         self.stop_locked(&mut s, false);
@@ -611,9 +617,14 @@ impl Top5 {
         if self.e.gate(pid).is_some() {
             return false;
         }
-        let cores: Vec<u32> = Masks::ideal_candidates(t, true, mask).iter().map(|c| c.lp as u32).collect();
+        let cands = Self::slot_candidates(t, mask);
+        let cores: Vec<u32> = cands.iter().map(|c| c.lp as u32).collect();
         s.plan = Top5Plan::new();
         s.plan.set_cores(&cores);
+        s.plan.set_core_ids(&cands.iter().map(|c| (c.lp as u32, c.core as u32)).collect::<Vec<_>>());
+        s.policy = self.policy_now();
+        let fixed = !s.policy.0;
+        s.plan.set_fixed_cores(fixed);
         if s.plan.slot_count() == 0 {
             return false;
         }
@@ -626,9 +637,6 @@ impl Top5 {
         s.failures = 0;
         s.log.clear();
         s.running = true;
-        s.all = Some(AllPlan::new(AllCpus::new(t, mask)));
-        s.all_topo = Some(t.clone());
-        s.all_logged = false;
         true
     }
 
@@ -671,10 +679,27 @@ impl Top5 {
         let reverts = self.e.reverts();
         if reverts != s.reverts {
             s.applied.clear(); // the engine put everything back (a revert or the frame-time check)
-            if let Some(p) = s.all.as_mut() {
-                p.reset();
-            }
             s.reverts = reverts;
+        }
+        // 1.17.4-test1: a switched setting (Top5Ideal, Top5Prio): what was written the old way goes back first.
+        let pol = self.policy_now();
+        if pol != s.policy {
+            let tids_applied: Vec<u32> = s.applied.keys().copied().collect();
+            for tid in tids_applied {
+                if let Some(h) = s.h.get(&tid) {
+                    let (lp, pr) = s.applied[&tid];
+                    self.e.release_thread(s.pid, tid, h.handle);
+                    if lp.is_some() {
+                        Diag::add(&self.diag.ideal_writes, 1);
+                    }
+                    if pr.is_some() {
+                        Diag::add(&self.diag.prio_writes, 1);
+                    }
+                }
+            }
+            s.applied.clear();
+            s.policy = pol;
+            s.plan.set_fixed_cores(!pol.0);
         }
         // Handles: a thread is opened once; ended threads are closed.
         let live: IndexSet<u32> = tids.iter().copied().collect();
@@ -696,7 +721,7 @@ impl Top5 {
             }
             let (mut born, mut ku) = (0i64, 0u64);
             self.n.thread_times(th, &mut born, &mut ku);
-            s.h.insert(tid, H { handle: th, born, cycles: 0, cpu: 0, first: true, load: 0.0 });
+            s.h.insert(tid, H { handle: th, born, cycles: 0, cpu: 0, first: true });
         }
         let dt = if s.prev_at == DateTime::MIN { 0.0 } else { (now - s.prev_at).total_seconds() };
         s.prev_at = now;
@@ -712,7 +737,6 @@ impl Top5 {
             }
             let (mut c, mut cpu) = (0i64, 0u64);
             self.n.thread_times(h.handle, &mut c, &mut cpu);
-            h.load = if !h.first && dt > 0.0 && cpu >= h.cpu { (cpu - h.cpu) as f64 / 1e7 / dt } else { 0.0 };
             if !h.first && cycles >= h.cycles {
                 delta.insert(*tid, cycles - h.cycles);
                 total = total.wrapping_add(cycles - h.cycles);
@@ -755,11 +779,11 @@ impl Top5 {
                 let (d_tot, d_idle) = (tot[i] - pt[i], idle[i] - pi[i]);
                 busy[i] = if d_tot > 0 { (1.0 - d_idle as f64 / d_tot as f64).clamp(0.0, 1.0) } else { 0.0 };
             }
-            s.busy.clear();
-            s.busy.extend_from_slice(&busy);
             let mut own: HashMap<u32, f64> = HashMap::new();
             for (tid, a) in &s.applied {
-                *own.entry(a.0).or_insert(0.0) += cpu_share.get(tid).copied().unwrap_or(0.0);
+                if let Some(lp) = a.0 {
+                    *own.entry(lp).or_insert(0.0) += cpu_share.get(tid).copied().unwrap_or(0.0);
+                }
             }
             // 1.16.1 Test 2: DPC/ISR time is not idle time, so "busy" holds the interrupt tax too; it is taken out here
             // and handed to the plan as its own signal (a driver is not fixed the way a busy program is).
@@ -782,8 +806,6 @@ impl Top5 {
                     0.0
                 }
             }));
-        } else {
-            s.busy.clear();
         }
         s.idle = Some(idle);
         s.total = Some(tot);
@@ -798,100 +820,7 @@ impl Top5 {
             }
         }
         self.reconcile(&mut s);
-        self.all_tick(&mut s, now);
         moves
-    }
-
-    /// 1.17.1: the other game threads get their ideal processors (auto::all_threads), after Top-5 placed its five.
-    fn all_tick(&self, s: &mut St, now: DateTime) {
-        if !self.all_threads() {
-            if s.all.as_ref().map(|p| p.owned().next().is_some()).unwrap_or(false) {
-                let n = self.all_release(s);
-                AppLog::add(lf!("All game threads: off, {0} ideal processors put back", n));
-            }
-            s.all_logged = false;
-            return;
-        }
-        let Some(topo) = s.all_topo.as_ref() else { return };
-        let Some(plan) = s.all.as_mut() else { return };
-        s.all_buf.clear();
-        for (tid, h) in s.h.iter() {
-            let slot = s.applied.get(tid).map(|a| a.0 as i32);
-            let allowed = s.meta.get(tid).map(|m| m.born == h.born).unwrap_or(false);
-            let ideal = match slot {
-                Some(lp) => lp,
-                None if allowed => {
-                    let mut v = 0u32;
-                    if self.n.get_thread_ideal(h.handle, &mut v) && v < 64 {
-                        v as i32
-                    } else {
-                        -1
-                    }
-                }
-                None => -1,
-            };
-            s.all_buf.push(AllThread { tid: *tid, born: h.born, load: h.load, ideal, top5: slot.is_some(), allowed });
-        }
-        let mut irq = [0.0f64; 64];
-        let drivers = self.drivers.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let gpu = drivers.map(|f| f(topo, &mut irq)).unwrap_or(0);
-        plan.step(now, &s.all_buf, &s.busy, &irq, gpu, s.plan.slot_mask());
-        for k in 0..plan.releases.len() {
-            let (tid, how) = plan.releases[k];
-            match how {
-                AllRelease::Restore => {
-                    if let Some(h) = s.h.get(&tid) {
-                        self.e.release_ideal(s.pid, tid, h.handle);
-                    }
-                }
-                AllRelease::Forget => self.e.forget_ideal(s.pid, tid),
-            }
-        }
-        let first = plan.writes.iter().any(|w| w.reason == AllReason::New);
-        if !plan.writes.is_empty() {
-            if self.e.gate(s.pid).is_some() {
-                plan.cancel(); // nothing is written while the guard (anti-cheat, denylist) refuses the process
-                return;
-            }
-            s.all_items.clear();
-            for w in &plan.writes {
-                let h = &s.h[&w.tid];
-                s.all_items.push((w.tid, h.handle, h.born, w.to));
-            }
-            self.e.place_ideals(s.pid, &s.all_items, &mut s.all_ok);
-            for k in 0..plan.writes.len() {
-                plan.confirm(now, k, s.all_ok.get(k).copied().unwrap_or(false));
-            }
-        }
-        // One line once the first placement is done and Top-5 holds all its slots.
-        if !s.all_logged && !first && s.view.len() as i32 >= s.plan.slot_count() {
-            let (w, k, cpus) = plan.tracked();
-            if w + k > 0 {
-                s.all_logged = true;
-                let d = plan.driver_cpus();
-                let drivers = if d == 0 { L::t("none").to_string() } else { Masks::ranges(d) };
-                AppLog::add(lf!("All game threads: {0} threads on cpus {1} (driver cpus {2} avoided)", w + k, Masks::ranges(cpus), drivers));
-            }
-        }
-    }
-
-    /// Puts back every ideal processor the all-threads layer owns (only where the value is still ours); returns how
-    /// many were written.
-    fn all_release(&self, s: &mut St) -> i32 {
-        let Some(plan) = s.all.as_mut() else { return 0 };
-        let owned: Vec<u32> = plan.owned().map(|o| o.0).collect();
-        let mut n = 0;
-        for tid in owned {
-            if let Some(h) = s.h.get(&tid) {
-                if self.e.release_ideal(s.pid, tid, h.handle) {
-                    n += 1;
-                }
-            } else {
-                self.e.forget_ideal(s.pid, tid);
-            }
-        }
-        plan.reset();
-        n
     }
 
     /// Makes Windows match the plan: only the differences are written.
@@ -901,23 +830,35 @@ impl Top5 {
         let drop: Vec<u32> = s.applied.keys().copied().filter(|k| !keep.contains(k)).collect();
         for tid in drop {
             if let Some(h) = s.h.get(&tid) {
-                self.e.release_thread(s.pid, tid, h.handle); // back to its own priority and processor
+                let n = self.e.release_thread(s.pid, tid, h.handle); // back to its own priority and processor
+                if n > 0 {
+                    let (lp, pr) = s.applied[&tid];
+                    Diag::add(&self.diag.ideal_writes, lp.is_some() as u64);
+                    Diag::add(&self.diag.prio_writes, pr.is_some() as u64);
+                }
             }
             s.applied.shift_remove(&tid);
         }
+        let prio_on = s.policy.1;
         for w in want.iter_mut() {
             if let Some(m) = s.meta.get(&w.tid) {
                 w.name = m.name.clone();
             }
+            if !prio_on {
+                w.prio = None; // the page shows "own" priority
+            }
             let Some(h) = s.h.get(&w.tid) else { continue };
             let (handle, born) = (h.handle, h.born);
-            if let Some(a) = s.applied.get(&w.tid) {
-                if a.0 == w.lp && a.1 == w.prio {
-                    continue;
-                }
+            let lp = if w.placed { Some(w.lp) } else { None };
+            let had = s.applied.get(&w.tid).copied();
+            if had == Some((lp, w.prio)) {
+                continue;
             }
-            if self.e.place_thread(s.pid, w.tid, handle, born, w.prio, w.lp) {
-                s.applied.insert(w.tid, (w.lp, w.prio));
+            if self.e.place_thread(s.pid, w.tid, handle, born, w.prio, lp) {
+                let (old_lp, old_prio) = had.unwrap_or((None, None));
+                Diag::add(&self.diag.ideal_writes, (old_lp != lp) as u64);
+                Diag::add(&self.diag.prio_writes, (old_prio != w.prio) as u64);
+                s.applied.insert(w.tid, (lp, w.prio));
             } else {
                 s.failures += 1;
                 if s.failures == 1 {
@@ -936,7 +877,6 @@ impl Top5 {
 
     fn stop_locked(&self, s: &mut St, release: bool) {
         if release {
-            self.all_release(s);
             let tids: Vec<u32> = s.applied.keys().copied().collect();
             for tid in tids {
                 if let Some(h) = s.h.get(&tid) {
@@ -953,9 +893,6 @@ impl Top5 {
         s.known.clear();
         s.view = Vec::new();
         s.running = false;
-        s.all = None;
-        s.all_topo = None;
-        s.all_logged = false;
     }
 
     /// `Dispose()`.
@@ -972,6 +909,26 @@ mod tests {
 
     fn t0() -> DateTime {
         DateTime::from_parts(2026, 1, 1, 12, 0, 0, Kind::Utc).unwrap()
+    }
+
+    /// 1.17.4-test2: processor 0 is left out of the slots' candidates only with 6 or more physical cores to choose from.
+    #[test]
+    fn processor_0_is_skipped_only_with_6_or_more_cores() {
+        use crate::topo::synth;
+        let lps = |t: &Topo, mask: u64| Top5::slot_candidates(t, mask).iter().map(|c| c.lp).collect::<Vec<u8>>();
+        // 8 cores (16 processors), every core to the game: one processor per core, never processor 0
+        let big = synth::x7800x3d();
+        assert_eq!(vec![2u8, 4, 6, 8, 10, 12, 14], lps(&big, 0));
+        // exactly 6 cores: still skipped
+        assert_eq!(vec![1u8, 2, 3, 4, 5], lps(&synth::six(), 0)[..5]);
+        assert_eq!(vec![2u8, 4, 6, 8, 10], lps(&big, 0xFFF)[..5]); // a mask of 6 cores
+        // 4 cores with SMT: processor 0 is a normal candidate and comes first
+        let four = synth::symmetric(4, true, 4, &[8 << 20], "4c", 0);
+        assert_eq!(vec![0u8, 2, 4, 6], lps(&four, 0)[..4]);
+        // 8 cores, but the game's mask holds only 4 of them: processor 0 stays
+        assert_eq!(vec![0u8, 2, 4, 6], lps(&big, 0xFF)[..4]);
+        // the same mask without core 0 (processors 2-9): nothing to skip
+        assert_eq!(vec![2u8, 4, 6, 8], lps(&big, 0x3FC)[..4]);
     }
 
     fn c(tid: u32, share: f64, role: ThreadRole) -> Cand {
@@ -1160,6 +1117,39 @@ mod tests {
             plan.step(t, &cands, Some(&foreign), None);
         }
         assert_eq!(14, plan.desired()[1].lp);
+    }
+
+    #[test]
+    fn a_slot_never_moves_onto_the_smt_sibling_of_another_slot_and_fixed_cores_never_move() {
+        let mut plan = Top5Plan::new();
+        // slots on 2, 4, 6, 8, 10; spares 3 (sibling of 2) and 12
+        plan.set_cores(&[2, 4, 6, 8, 10, 3, 12]);
+        plan.set_core_ids(&[(2, 1), (3, 1), (4, 2), (6, 3), (8, 4), (10, 5), (12, 6)]);
+        let cands = vec![cw(1, 0.40), cw(2, 0.20), cw(3, 0.12), cw(4, 0.10), cw(5, 0.08)];
+        let mut t = t0();
+        let load: std::cell::RefCell<HashMap<u32, f64>> = Default::default();
+        let foreign = |lp: u32| load.borrow().get(&lp).copied().unwrap_or(0.0);
+        for _ in 0..6 {
+            t = t.add_seconds(1.0);
+            plan.step(t, &cands, Some(&foreign), None);
+        }
+        load.borrow_mut().insert(4, 0.5); // slot 2's processor is busy; 3 is quiet but shares a core with slot 1
+        for _ in 0..4 {
+            t = t.add_seconds(1.0);
+            plan.step(t, &cands, Some(&foreign), None);
+        }
+        assert_eq!(12, plan.desired()[1].lp);
+        assert!(plan.desired().iter().all(|s| s.placed));
+        // fixed cores: the same busy processor moves nothing
+        let mut fixed = Top5Plan::new();
+        fixed.set_cores(&[2, 4, 6, 8, 10, 12, 14]);
+        fixed.set_fixed_cores(true);
+        for _ in 0..10 {
+            t = t.add_seconds(1.0);
+            fixed.step(t, &cands, Some(&foreign), None);
+        }
+        assert_eq!(4, fixed.desired()[1].lp);
+        assert!(fixed.desired().iter().all(|s| !s.placed));
     }
 
     #[test]

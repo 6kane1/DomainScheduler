@@ -232,6 +232,8 @@ pub struct BurstGuard {
     logical: AtomicI32,
     log: RwLock<Arc<LogFn>>,
     game_hard_faults: RwLock<Option<Arc<HardFaultsFn>>>,
+    /// 1.17.4-test1: caps set since the start of the program (the session diagnostics count the difference).
+    caps_total: std::sync::atomic::AtomicU64,
 }
 
 impl BurstGuard {
@@ -261,6 +263,7 @@ impl BurstGuard {
             logical: AtomicI32::new(std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1)),
             log: RwLock::new(Arc::new(|m: &str, s: Sev| AppLog::add_sev(m, s))),
             game_hard_faults: RwLock::new(None),
+            caps_total: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -304,6 +307,11 @@ impl BurstGuard {
     fn log_(&self, m: &str, s: Sev) {
         let f = self.log.read().unwrap_or_else(|e| e.into_inner()).clone();
         f(m, s);
+    }
+
+    /// 1.17.4-test1: caps set since the start of the program.
+    pub fn caps_total(&self) -> u64 {
+        self.caps_total.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn capped_count(&self) -> i32 {
@@ -384,6 +392,7 @@ impl BurstGuard {
                 let (mut h, mut err) = (Handle::NULL, 0i32);
                 if self.n.cap(pid, &job, rate, if soft { BurstPolicy::SOFT_WEIGHT } else { 0 }, &mut h, &mut err) {
                     s.capped.insert(pid, Capped { created, name: name.clone(), job, handle: h, peak });
+                    self.caps_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.log_(
                         &if soft {
                             lf!("Burst guard: {0} used {1:0.0} processors in the background during the game; it now gives way to the game (lowest share)", name, peak)

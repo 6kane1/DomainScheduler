@@ -18,7 +18,7 @@ use crate::gpu::{AmdOc, AmdState, GpuOc, GpuOcLogic, GpuProfile, GpuProfiles, Gp
 use crate::lf;
 use crate::native::sys_exe::SysExe;
 use crate::system::Devices;
-use crate::topo::{GameMask, IrqRole, Masks, TopoBuilder};
+use crate::topo::{GameMask, IrqLayout, IrqRole, IrqSlot, Masks, TopoBuilder};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
@@ -76,13 +76,26 @@ fn want(d: &AutoDevice) -> u64 {
     d.slot.as_ref().map(|s| s.mask).unwrap_or(0)
 }
 
-/// One line of the confirmation: "Mouse · USB controller …: core 2".
+/// What the layout compares a device with on the page: (the processors now, the processors wanted). A device with
+/// a core: its processor. A device the layout leaves alone (1.17.4-test2): the pin it had before an older layout
+/// changed it, when the backup still holds one (applying puts it back); otherwise it counts as in place.
+fn now_and_want(d: &AutoDevice) -> (Option<u64>, u64) {
+    let now = Devices::read_irq(&d.id).assign;
+    let want = match want(d) {
+        0 => IrqAuto::original_affinity(&d.id).unwrap_or(now.unwrap_or(0)),
+        m => m,
+    };
+    (now, want)
+}
+
+/// One line of the confirmation: "Mouse · USB controller …: moved to processor 12: …" or "…: left alone: …".
 fn plan_line(d: &AutoDevice) -> String {
     let role = match &d.slot {
         Some(s) => role_text(s.role),
         None => kind_text(d.kind),
     };
     let wh = match &d.slot {
+        Some(s) if !s.why.is_empty() => s.why.clone(),
         Some(s) if s.mask != 0 => lf!("processor {0}", Masks::ranges(s.mask)),
         _ if d.kind == AutoKind::Net && d.wifi => L::t("not touched").to_string(),
         _ => L::t("Windows decides").to_string(),
@@ -94,14 +107,16 @@ fn plan_line(d: &AutoDevice) -> String {
 fn devices_plan() -> u64 {
     task(|| {
         let plan = IrqAuto::plan_now();
-        let now: Vec<(Option<u64>, u64)> = plan.iter().map(|d| (Devices::read_irq(&d.id).assign, want(d))).collect();
+        let now: Vec<(Option<u64>, u64)> = plan.iter().map(now_and_want).collect();
         let has_backup = IrqAuto::has_backup();
         let in_place = has_backup && IrqAuto::layout_in_place(&now);
         let own = plan.iter().filter(|d| d.slot.as_ref().map(|s| s.mask != 0).unwrap_or(false)).count();
-        let lines: Vec<String> = plan.iter().map(plan_line).collect();
+        let mut lines: Vec<String> = plan.iter().map(plan_line).collect();
+        let slots: Vec<IrqSlot> = plan.iter().filter_map(|d| d.slot.clone()).collect();
+        lines.extend(IrqLayout::not_found(&slots));
         let confirm = format!(
             "{}\n\n{}\n\n{}",
-            L::t("These devices get these processors:"),
+            L::t("The layout for these devices:"),
             lines.join("\n"),
             L::t("Works after a restart of Windows. Every original value is backed up; if Windows does not start, everything is undone by itself.")
         );

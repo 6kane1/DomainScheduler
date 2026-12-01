@@ -120,13 +120,11 @@ fn configure_reads_the_switches_and_clamps_the_reapply_time() {
     let h = hub_with(Arc::new(FakeNative::new()));
     Settings::set("ReapplyMs", "500").unwrap();
     Settings::set_bool("BgOn", true).unwrap();
-    Settings::set_bool("BlackBox", true).unwrap();
     Settings::set_bool("LiveIrq", false).unwrap();
     Settings::set_watch(&["cs2.exe", "CS2.EXE", "game.exe"]).unwrap();
     h.configure();
     assert_eq!(h.reapply_ticks(), 1);
     assert!(h.bg_on());
-    assert!(h.black_box_on());
     assert!(!h.live_irq_on());
     assert!(h.probe_on());
     assert_eq!(h.watch().len(), 2);

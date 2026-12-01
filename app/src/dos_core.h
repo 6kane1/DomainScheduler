@@ -258,10 +258,6 @@ char* dos_tm_status(void);
                              "results":[{"head","frames","waits"}]}
    do  "check_start" -> {"started"}; do "check_stop"
 
-   ---- black box (BlackBoxPage.cs) -----------------------------------------------------------------------------
-   get "blackbox"        -> {"state","count","summary","empty_note","reports":[{"when","badge","brush","text","advice"}]}
-   do  "blackbox_open"
-
    ---- drivers, power, changes, about ------------------------------------------------------------------------------
    start "drivers"       -> {"facts": ok, "steps":[{"name","state","bad","why","how":[..],"links":[{"text","url"}]}]}
    get "drivers_guide"   -> {"exists"};   do "drivers_guide_open"

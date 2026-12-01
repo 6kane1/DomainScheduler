@@ -1,13 +1,18 @@
 //! Port of `IrqAuto.cs`.
 //!
-//! The automatic interrupt layout on a real PC, following DEVICE-TWEAKER's AUTO mode (its behaviour re-implemented
-//! from its open-source description; no code was copied; its kernel-driver features are not part of it):
-//! the device list and filters, the roles of USB controllers from their HID devices, `IrqLayout` for the
-//! cores, then the writes per kind (MSI where the device supports it, priority, affinity policy, the network card's
-//! RSS, USB and network power saving off on desktops, the USB selective suspend of the power plan on mains power,
-//! ReservedCpuSets removed).
+//! The automatic interrupt layout ("Optimize devices") on a real PC: the device list and filters, the roles of USB
+//! controllers from their HID devices, `IrqLayout` (the Toolbox's own rules, topo area) for the cores, then the
+//! writes per kind (MSI where the device supports it, priority, the affinity policy of the devices that get a core,
+//! the network card's RSS, USB and network power saving off on desktops, the wired network card's interrupt
+//! moderation off on desktops (1.17.4-test2: the NDIS keyword `*InterruptModeration` = "0", only when the driver
+//! exposes it), the USB selective suspend of the power plan on mains power, ReservedCpuSets removed).
+//! 1.17.4-test2, the layout of its own: only the graphics card, the mouse's USB controller and the wired network
+//! card get a core (one physical core each, away from the game's cores and from core 0). No affinity policy is
+//! written for any other device, and a device that an older layout pinned gets its backed-up original affinity
+//! values back (`put_back_affinity`: the values come from the backup through the same allow-list as a full restore).
 //! Safety rules (1.12.0): storage controllers and the boot device are never touched; MSI is switched on only when the
-//! device already offers it; on a PC with a battery or Modern Standby no power-saving value is changed; no battery (DC)
+//! device already offers it; on a PC with a battery or Modern Standby no power-saving value and no interrupt moderation
+//! is changed; no battery (DC)
 //! power value is ever written; `BootGuard` reverts everything when Windows does not start fine afterwards.
 //! Every value is backed up before it is first changed; `revert_extras` puts all of it back.
 //! It takes effect after a restart of Windows; no device is restarted.
@@ -124,6 +129,10 @@ const CLASS_ROOT: &str = r"SYSTEM\CurrentControlSet\Control\Class\";
 const IM_SUB: &str = r"\Device Parameters\Interrupt Management";
 const KERNEL_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Kernel";
 const RSS_NAMES: [&str; 6] = ["*NumRssQueues", "*RssBaseProcNumber", "*RssBaseProcGroup", "*MaxRssProcessors", "*RSSMaxProcGroup", "*RssMaxProcNumber"];
+/// 1.17.4-test2: the standard NDIS keyword of a network driver's interrupt moderation (REG_SZ "0" off, "1" on) and the
+/// network adapter class its driver keys live under.
+const MODERATION: &str = "*InterruptModeration";
+const NET_CLASS: &str = r"{4d36e972-e325-11ce-bfc1-08002be10318}\";
 const RAW_MOUSE_ID: &str = r"HKCU|Control Panel\Mouse|RawMouseThrottleDuration";
 const I32_MIN: i64 = i32::MIN as i64;
 const I32_MAX: i64 = i32::MAX as i64;
@@ -440,8 +449,9 @@ impl IrqAuto {
         Ok(res)
     }
 
-    /// Gives each device its slot (USB with a role, discrete GPU, wired NIC) and plans the cores.
-    pub fn assign(devs: &mut [AutoDevice], topo: Option<&Topo>, perf: &HashMap<i32, i32>, ccx_pairs: bool) {
+    /// Gives each device its slot (USB with a role, discrete GPU, wired NIC) and plans the cores. `game_mask`: the
+    /// game's processor mask, 0 = every processor (see `IrqLayout::plan`).
+    pub fn assign(devs: &mut [AutoDevice], topo: Option<&Topo>, game_mask: u64) {
         for d in devs.iter_mut() {
             let r = match d.kind {
                 AutoKind::Usb => d.role,
@@ -452,8 +462,8 @@ impl IrqAuto {
             d.slot = r.map(|r| IrqSlot::new(&d.id, &d.name, r));
         }
         let slots: Vec<IrqSlot> = devs.iter().filter_map(|d| d.slot.clone()).collect();
-        let planned = IrqLayout::plan(topo, slots, Some(perf), ccx_pairs);
-        // C# plans the slot objects in place: the results go back to their devices (instance ids are unique).
+        let planned = IrqLayout::plan(topo, slots, game_mask);
+        // The results go back to their devices (instance ids are unique).
         let mut used = vec![false; planned.len()];
         for d in devs.iter_mut() {
             let Some(s) = d.slot.as_mut() else { continue };
@@ -462,6 +472,15 @@ impl IrqAuto {
                 *s = planned[i].clone();
             }
         }
+    }
+
+    /// 1.17.4-test2: whether the network card's interrupt moderation is switched off now (pure). Only when the driver
+    /// exposes the keyword (its Ndi\Params subkey exists), on a desktop (the rule of the power-saving values: no
+    /// battery, no Modern Standby), and when the value now is "1" or absent (`current` as the backup encodes it: ""
+    /// absent, "s:1"). Already "0": nothing to do. Anything else (another type, another text) is left alone: the
+    /// backup could not put it back.
+    pub fn moderation_off_wanted(exposed: bool, desktop: bool, current: &str) -> bool {
+        exposed && desktop && matches!(current, "" | "s:1")
     }
 
     pub fn choose_nic_mode(capable: bool, enabled: bool, configured: bool, queues: i32, max_proc: i32) -> String {
@@ -517,6 +536,10 @@ impl IrqAuto {
             }
             if name == "PnPCapabilities" {
                 return enc.is_empty() || dword(enc, I32_MIN, I32_MAX);
+            }
+            // 1.17.4-test2: interrupt moderation, only in a network adapter's driver key, only absent, "0" or "1".
+            if name == MODERATION {
+                return ci::starts_with(&skip_chars(path, CLASS_ROOT.chars().count()), NET_CLASS) && matches!(enc, "" | "s:0" | "s:1");
             }
             if RSS_NAMES.contains(&name) || name == "*NumaNodeId" {
                 return enc.is_empty() || dword(enc, I32_MIN, I32_MAX) || digits(enc, 10);
@@ -624,6 +647,43 @@ impl IrqAuto {
         any
     }
 
+    /// 1.17.4-test2: the backup entries that hold a device's original affinity values (its DevicePolicy and
+    /// AssignmentSetOverride and, for a network card, the RSS values of its driver key), in the order they are put
+    /// back (pure). Only entries the backup really holds and `allowed_entry` accepts: a device the layout never
+    /// changed gives an empty list and is not touched.
+    pub fn affinity_entries(bk: &Backup, device_id: &str, net_driver_key: Option<&str>) -> Vec<(String, String)> {
+        let ap = format!("{}{}{}\\Affinity Policy", ENUM_ROOT, device_id, IM_SUB);
+        let mut ids: Vec<String> = ["DevicePolicy", "AssignmentSetOverride"].iter().map(|n| format!("HKLM|{}|{}", ap, n)).collect();
+        if let Some(drv) = net_driver_key.filter(|d| ci::starts_with(d, NET_CLASS)) {
+            for n in RSS_NAMES.iter().copied().chain(std::iter::once("*NumaNodeId")) {
+                ids.push(format!("HKLM|{}{}|{}", CLASS_ROOT, drv, n));
+            }
+        }
+        ids.into_iter().filter_map(|id| bk.reg.get(&id).filter(|enc| Self::allowed_entry(&id, enc)).map(|enc| (id.clone(), enc.clone()))).collect()
+    }
+
+    /// 1.17.4-test2: the processors a device's interrupts were pinned to before the layout first changed it, from
+    /// the backup: None when the backup holds no affinity value of the device (the layout never changed it), Some(0)
+    /// when it had no pin. The Devices page compares it with the value now for the devices the layout leaves alone.
+    pub fn original_affinity(device_id: &str) -> Option<u64> {
+        Self::original_affinity_in(&Self::load(), device_id)
+    }
+
+    pub fn original_affinity_in(bk: &Backup, device_id: &str) -> Option<u64> {
+        let entries = Self::affinity_entries(bk, device_id, None);
+        if entries.is_empty() {
+            return None;
+        }
+        // The mask alone decides, as in the page's reader of the value now (`Devices::read_irq`).
+        let mask = entries.iter().find(|(id, _)| id.ends_with("|AssignmentSetOverride")).map(|(_, e)| e.as_str()).unwrap_or("");
+        let hex = mask.strip_prefix("b:").unwrap_or("");
+        let mut m = 0u64;
+        for i in 0..(hex.len() / 2).min(8) {
+            m |= (u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0) as u64) << (8 * i);
+        }
+        Some(m)
+    }
+
     fn backup_path() -> Result<PathBuf, String> {
         Ok(store_dir()?.join(Self::BACKUP_NAME))
     }
@@ -685,25 +745,6 @@ fn win_cppc() -> Option<HashMap<i32, i32>> {
 #[cfg(not(windows))]
 fn win_cppc() -> Option<HashMap<i32, i32>> {
     None
-}
-
-/// The CPU is AMD family 17h (Zen, Zen+, Zen 2): two L3 groups form one CCD.
-#[allow(unused_unsafe)]
-fn amd_family17() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: CPUID exists on every x86-64 processor.
-        let (l0, l1) = unsafe { (core::arch::x86_64::__cpuid(0), core::arch::x86_64::__cpuid(1)) };
-        let amd = l0.ebx == 0x68747541 && l0.edx == 0x69746E65 && l0.ecx == 0x444D4163;
-        let eax = l1.eax as i32;
-        let bas = (eax >> 8) & 0xF;
-        let ext = (eax >> 20) & 0xFF;
-        amd && (if bas == 0xF { bas + ext } else { bas }) == 0x17
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
 }
 
 // ---- the Windows parts: reading the PC, writing with the backup ---------------------------------------------------
@@ -1158,7 +1199,7 @@ mod win {
         false
     }
 
-    /// The device list in DEVICE-TWEAKER's order (USB, GPU, audio, network, storage), with roles and kinds.
+    /// The device list in the order of the kinds (USB, GPU, audio, network), with roles and kinds.
     pub fn discover() -> Vec<AutoDevice> {
         let all = all_present();
         let mut list: Vec<AutoDevice> = Vec::new();
@@ -1272,14 +1313,16 @@ mod win {
     pub fn plan_now() -> Vec<AutoDevice> {
         let mut devs = discover();
         let topo = TopoBuilder::live();
-        IrqAuto::assign(&mut devs, topo.as_deref(), &IrqAuto::cppc(), amd_family17());
+        // The game's processor mask is not an input: it steps around the device cores itself, so the layout plans
+        // against the game on every processor (mask 0), where the leading threads take the first cores.
+        IrqAuto::assign(&mut devs, topo.as_deref(), 0);
         for n in devs.iter_mut().filter(|d| d.kind == AutoKind::Net && !d.wifi && !d.net_cx) {
             n.nic_mode = nic_mode(n);
         }
         devs
     }
 
-    /// NDIS network card: RSS, IRQ or BOTH, as DEVICE-TWEAKER decides it (one queue planned).
+    /// NDIS network card: RSS, IRQ or BOTH (one queue planned).
     fn nic_mode(n: &AutoDevice) -> String {
         let (mut cap, mut configured, mut enabled) = (false, false, false);
         let (mut queues, mut max_proc) = (0i32, 0i32);
@@ -1355,6 +1398,24 @@ mod win {
         Ok(())
     }
 
+    /// 1.17.4-test2: a device the layout leaves alone gets back the affinity values it had before an older layout
+    /// changed them (DevicePolicy, AssignmentSetOverride; with `rss` also the RSS values of a network card's driver
+    /// key), so no pin of an older layout stays behind. The values come from the backup and go through
+    /// `restore_entry`, the allow-listed writer of the full restore. An entry is taken out of the backup only after
+    /// its value is back (the pattern of `cleanup_legacy`): what the registry holds then is the original, and a
+    /// later "Restore all devices" has nothing left to do for it. A device the backup does not know is not touched.
+    /// A value that cannot be put back keeps its entry and the error goes to the caller's line.
+    fn put_back_affinity(bk: &mut Backup, d: &AutoDevice, rss: bool) -> Result<(), RegErr> {
+        if IrqAuto::is_storage(&d.class, &d.name, &d.service) {
+            return Ok(());
+        }
+        for (id, enc) in IrqAuto::affinity_entries(bk, &d.id, if rss { Some(d.driver_key.as_str()) } else { None }) {
+            restore_entry(&id, &enc)?;
+            bk.reg.shift_remove(&id);
+        }
+        Ok(())
+    }
+
     fn msi(bk: &mut Backup, d: &AutoDevice, log: &mut LogLines) -> Result<(), RegErr> {
         if msi_capable(d) {
             set_d(bk, "HKLM", &format!("{}{}{}\\MessageSignaledInterruptProperties", ENUM_ROOT, d.id, IM_SUB), "MSISupported", 1)
@@ -1379,6 +1440,27 @@ mod win {
             del(bk, "HKLM", &c, n)?;
         }
         Ok(())
+    }
+
+    /// 1.17.4-test2: the wired network card's interrupt moderation off (`*InterruptModeration` = "0" in its driver key),
+    /// only when the driver exposes the keyword and the value is "1" or absent; the old value is backed up first. The
+    /// caller applies the desktop rule. The adapter is not restarted: it works after a restart of Windows. Returns
+    /// true when the value was written.
+    fn moderation_off(bk: &mut Backup, d: &AutoDevice) -> Result<bool, RegErr> {
+        if !ci::starts_with(&d.driver_key, NET_CLASS) {
+            return Ok(false);
+        }
+        let c = format!("{}{}", CLASS_ROOT, d.driver_key);
+        let Some(k) = lm(&c) else { return Ok(false) };
+        let exposed = k.open_sub(&format!(r"Ndi\Params\{}", MODERATION), false).is_some();
+        if !IrqAuto::moderation_off_wanted(exposed, true, &enc(k.get(MODERATION))) {
+            return Ok(false);
+        }
+        drop(k);
+        remember(bk, "HKLM", &c, MODERATION)?;
+        let w = create("HKLM", &c)?;
+        w.set(MODERATION, &RegValue::Sz("0".into())).map_err(|e| fail("HKEY_LOCAL_MACHINE", &c, e))?;
+        Ok(true)
     }
 
     /// Power saving off for one device: class-key PnPCapabilities bit 0x08 and WMI MSPower_DeviceEnable.
@@ -1465,8 +1547,9 @@ mod win {
         }
     }
 
-    /// Writes the plan in DEVICE-TWEAKER's order: ReservedCpuSets removed, every device (Wi-Fi and storage skipped),
-    /// the power plan's USB selective suspend (mains power, desktops only). The boot guard's marker is saved first;
+    /// Writes the plan: ReservedCpuSets removed, every device (Wi-Fi and storage skipped), the power plan's USB
+    /// selective suspend (mains power, desktops only). Only a device with a core gets an affinity policy; every
+    /// other one gets back the affinity values it had before an older layout changed them (`put_back_affinity`). The boot guard's marker is saved first;
     /// without it nothing is written. Returns lines for the log; Err where C# lets an exception out.
     pub fn apply(devs: &[AutoDevice]) -> Result<LogLines, String> {
         let mut lines: LogLines = Vec::new();
@@ -1491,37 +1574,44 @@ mod win {
                     let s = d.slot.as_ref();
                     let placed = s.is_some_and(|s| s.mask != 0);
                     let mask = s.map(|s| s.mask).unwrap_or(0);
+                    // The words of the plan for the three movable kinds ("moved to processor N: ..." / "left alone: ...").
+                    let why = s.map(|s| s.why.clone()).filter(|w| !w.is_empty());
                     let what: String = match d.kind {
                         AutoKind::Usb if placed => {
                             irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            lf!("processor {0}", Masks::ranges(mask))
+                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
                         }
                         AutoKind::Usb if s.is_some() => {
-                            irq(&mut bk, d, Some(3), Some(0), 0, &mut log, false)?;
-                            L::t("high priority, no core of its own").to_string()
+                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
+                            put_back_affinity(&mut bk, d, false)?;
+                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
                         }
                         AutoKind::Usb => {
-                            irq(&mut bk, d, None, Some(0), 0, &mut log, false)?;
+                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
+                            put_back_affinity(&mut bk, d, false)?;
                             L::t("Windows decides").to_string()
                         }
                         AutoKind::Gpu if d.igpu => {
-                            irq(&mut bk, d, None, Some(0), 0, &mut log, false)?;
+                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
+                            put_back_affinity(&mut bk, d, false)?;
                             L::t("integrated graphics: Windows decides").to_string()
                         }
                         AutoKind::Gpu if placed => {
                             irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            lf!("processor {0}", Masks::ranges(mask))
+                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
                         }
                         AutoKind::Gpu => {
-                            irq(&mut bk, d, Some(3), Some(0), 0, &mut log, false)?;
-                            L::t("high priority, no core of its own").to_string()
+                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
+                            put_back_affinity(&mut bk, d, false)?;
+                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
                         }
                         AutoKind::Audio if d.display_audio => {
                             msi(&mut bk, d, &mut log)?;
                             L::t("display audio: MSI only").to_string()
                         }
                         AutoKind::Audio => {
-                            irq(&mut bk, d, None, Some(0), 0, &mut log, false)?;
+                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
+                            put_back_affinity(&mut bk, d, false)?;
                             L::t("Windows decides").to_string()
                         }
                         AutoKind::Net if d.wifi => {
@@ -1530,11 +1620,13 @@ mod win {
                         }
                         AutoKind::Net if d.net_cx && placed => {
                             irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            lf!("processor {0}", Masks::ranges(mask))
+                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
                         }
                         AutoKind::Net if !placed => {
-                            irq(&mut bk, d, Some(3), Some(0), 0, &mut log, false)?;
-                            L::t("high priority, no core of its own").to_string()
+                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
+                            // also the receive queue (RSS) an older layout sent to the card's old core
+                            put_back_affinity(&mut bk, d, true)?;
+                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
                         }
                         AutoKind::Net => {
                             let lp = mask.trailing_zeros() as i32;
@@ -1548,7 +1640,10 @@ mod win {
                             } else {
                                 rss(&mut bk, d, lp)?;
                             }
-                            lf!("processor {0}, mode {1}", lp, d.nic_mode.as_str())
+                            match why {
+                                Some(w) => lf!("{0} (mode {1})", w.as_str(), d.nic_mode.as_str()),
+                                None => lf!("processor {0}, mode {1}", lp, d.nic_mode.as_str()),
+                            }
                         }
                         AutoKind::Stor => {
                             lines.push((lf!("{0}: storage, never touched", d.name.as_str()), true));
@@ -1567,6 +1662,10 @@ mod win {
                     }
                     if d.kind == AutoKind::Net && power {
                         power_off(&mut bk, &d.id, &d.driver_key, &mut log)?;
+                        // 1.17.4-test2 (Wi-Fi never gets here: it returned above)
+                        if moderation_off(&mut bk, d)? {
+                            log.push((lf!("{0}: network card, interrupt moderation off", d.name.as_str()), true));
+                        }
                     }
                     lines.push((lf!("{0}: {1}", d.name.as_str(), what.as_str()), true));
                     Ok(true)
@@ -1578,6 +1677,9 @@ mod win {
             if power && devs.iter().any(|d| d.kind == AutoKind::Usb) {
                 usb_suspend_plan(&mut bk, 0, None, true);
             }
+            // One line for each of the three movable kinds this PC does not have.
+            let slots: Vec<IrqSlot> = devs.iter().filter_map(|d| d.slot.clone()).collect();
+            lines.extend(IrqLayout::not_found(&slots).into_iter().map(|l| (l, true)));
             Ok(())
         })();
         let escaped = match body {
@@ -1963,6 +2065,19 @@ mod tests {
         assert!(IrqAuto::allowed_entry(&format!("HKLM|{}|AssignmentSetOverride", ap), "b:0400000000000000"));
         assert!(IrqAuto::allowed_entry(&format!("HKLM|{}|*RssBaseProcNumber", NIC), "s:2"));
         assert!(IrqAuto::allowed_entry(&format!("HKLM|{}|PnPCapabilities", NIC), "d:24"));
+        // 1.17.4-test2: interrupt moderation: absent, "0" or "1" as text, in a network adapter's driver key only
+        for enc in ["", "s:0", "s:1"] {
+            assert!(IrqAuto::allowed_entry(&format!("HKLM|{}|*InterruptModeration", NIC), enc), "{enc}");
+        }
+        for enc in ["s:2", "s:", "s:01", "s:1 ", "d:0", "d:1", "b:00", "s:evil.exe"] {
+            assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|*InterruptModeration", NIC), enc), "{enc}");
+        }
+        assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|*FlowControl", NIC), "s:0")); // another NDIS keyword
+        assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|InterruptModeration", NIC), "s:0"));
+        assert!(!IrqAuto::allowed_entry(&format!(r"HKLM|{}\Ndi\Params\*InterruptModeration|*InterruptModeration", NIC), "s:0"));
+        assert!(!IrqAuto::allowed_entry(r"HKLM|SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000|*InterruptModeration", "s:0")); // a display adapter's key
+        assert!(!IrqAuto::allowed_entry(&format!("HKCU|{}|*InterruptModeration", NIC), "s:0"));
+        assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|*InterruptModeration", ap), "s:0"));
         assert!(IrqAuto::allowed_entry(r"HKLM|SYSTEM\CurrentControlSet\Control\Session Manager\Kernel|ReservedCpuSets", "b:FEFF000000000000"));
         assert!(IrqAuto::allowed_entry(r"HKCU|Control Panel\Mouse|RawMouseThrottleDuration", "d:20"));
         assert!(IrqAuto::allowed_entry(&format!(r"HKLM|{}\Device Parameters\Interrupt Management\Priority|*", GPU), "s:key"));
@@ -1983,6 +2098,44 @@ mod tests {
         assert!(IrqAuto::valid_irq_value("AssignmentSetOverride", "b:04"));
         assert!(!IrqAuto::valid_irq_value("DevicePriority", "s:7"));
         assert!(IrqAuto::instance_rx_match(r"PCI\VEN_10DE&DEV_2D04&SUBSYS_00000000&REV_A1\4&2f9a8b1&0&0008"));
+    }
+
+    /// 1.17.4-test2: the network card's interrupt moderation is switched off only when the driver exposes the keyword,
+    /// on a desktop, and when it is on (or unset) now.
+    #[test]
+    fn interrupt_moderation_goes_off_only_when_exposed_on_a_desktop_and_not_off_already() {
+        assert!(IrqAuto::moderation_off_wanted(true, true, "s:1"));
+        assert!(IrqAuto::moderation_off_wanted(true, true, "")); // unset: the driver's default is in force
+        assert!(!IrqAuto::moderation_off_wanted(false, true, "s:1")); // the driver does not expose it
+        assert!(!IrqAuto::moderation_off_wanted(false, true, ""));
+        assert!(!IrqAuto::moderation_off_wanted(true, true, "s:0")); // already off
+        // battery or Modern Standby: the same rule as the power-saving values
+        for (flag, present, standby) in [(1u8, true, false), (128, true, false), (128, false, true), (255, false, false)] {
+            assert!(!IrqAuto::moderation_off_wanted(true, IrqAuto::power_saving_allowed(flag, present, standby), "s:1"));
+        }
+        assert!(IrqAuto::moderation_off_wanted(true, IrqAuto::power_saving_allowed(128, false, false), "s:1"));
+        // a value the backup could not put back is never overwritten
+        for cur in ["d:1", "s:2", "s:on", "b:01"] {
+            assert!(!IrqAuto::moderation_off_wanted(true, true, cur), "{cur}");
+        }
+    }
+
+    /// 1.17.4-test2: what the write backs up ("s:1", or "" for an absent value) survives the backup's validation, so
+    /// `revert_extras` (and the boot guard through it) puts it back; a widened entry next to it is dropped.
+    #[test]
+    fn the_interrupt_moderation_backup_is_kept_for_the_revert_and_nothing_wider() {
+        let id = format!("HKLM|{}|*InterruptModeration", NIC);
+        let other = r"HKLM|SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0002|*InterruptModeration";
+        let bk = serde_json::json!({ "Reg": { id.clone(): "s:1", other: "", format!("HKLM|{}|*FlowControl", NIC): "s:0",
+            r"HKLM|SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0003|*InterruptModeration": "s:7" } })
+        .to_string();
+        let mut dropped = Vec::new();
+        let json = IrqAuto::import_backup(&bk, None, Some(&mut dropped)).unwrap().expect("json");
+        let kept = IrqAuto::clean(Backup::parse(&json).unwrap(), None);
+        assert_eq!(Some(&"s:1".to_string()), kept.reg.get(&id)); // restored as REG_SZ "1"
+        assert_eq!(Some(&String::new()), kept.reg.get(other)); // restored as absent (the value is deleted)
+        assert_eq!(2, kept.reg.len());
+        assert_eq!(2, dropped.len());
     }
 
     /// SecurityTests.PlantedDeviceBackupEntriesAreDroppedWhenTakenOver
@@ -2036,13 +2189,86 @@ mod tests {
             AutoDevice { id: r"PCI\GPU".into(), name: "NVIDIA GeForce RTX 5060".into(), kind: AutoKind::Gpu, ..Default::default() },
             AutoDevice { id: r"PCI\WIFI".into(), name: "Wi-Fi".into(), kind: AutoKind::Net, wifi: true, ..Default::default() },
         ];
-        IrqAuto::assign(&mut devs, Some(&x), &HashMap::new(), false);
+        IrqAuto::assign(&mut devs, Some(&x), 0);
         assert_eq!(devs[0].slot.as_ref().map(|s| s.role), Some(IrqRole::Mouse));
         assert!(devs[1].slot.is_none());
         assert_eq!(devs[2].slot.as_ref().map(|s| s.role), Some(IrqRole::Gpu));
         assert!(devs[3].slot.is_none());
-        let expect = IrqLayout::plan(Some(&x), vec![IrqSlot::new(r"PCI\USB1", "USB", IrqRole::Mouse), IrqSlot::new(r"PCI\GPU", "NVIDIA GeForce RTX 5060", IrqRole::Gpu)], Some(&HashMap::new()), false);
+        let expect = IrqLayout::plan(Some(&x), vec![IrqSlot::new(r"PCI\USB1", "USB", IrqRole::Mouse), IrqSlot::new(r"PCI\GPU", "NVIDIA GeForce RTX 5060", IrqRole::Gpu)], 0);
         assert_eq!(devs[0].slot.as_ref().unwrap().mask, expect[0].mask);
         assert_eq!(devs[2].slot.as_ref().unwrap().mask, expect[1].mask);
+        // 8 cores, one CCD: the graphics card on core 7 (processor 14), the mouse controller on core 6 (processor 12)
+        assert_eq!((1u64 << 12, 1u64 << 14), (devs[0].slot.as_ref().unwrap().mask, devs[2].slot.as_ref().unwrap().mask));
+    }
+
+    /// 1.17.4-test2: a keyboard controller, a game controller, a second mouse controller and a second network card
+    /// keep their slot (the priority step stays theirs) but get no core.
+    #[test]
+    fn assign_moves_only_the_first_gpu_mouse_controller_and_wired_nic() {
+        let x = crate::topo::synth::x7950x3d();
+        let dev = |id: &str, kind: AutoKind, role: Option<IrqRole>| AutoDevice { id: id.into(), name: id.into(), kind, role, ..Default::default() };
+        let mut devs = vec![
+            dev(r"PCI\KB", AutoKind::Usb, Some(IrqRole::Keyboard)),
+            dev(r"PCI\MOUSE", AutoKind::Usb, Some(IrqRole::Mouse)),
+            dev(r"PCI\MOUSE2", AutoKind::Usb, Some(IrqRole::Mouse)),
+            dev(r"PCI\PAD", AutoKind::Usb, Some(IrqRole::Controller)),
+            dev(r"PCI\GPU", AutoKind::Gpu, None),
+            dev(r"PCI\AUDIO", AutoKind::Audio, None),
+            dev(r"PCI\NIC1", AutoKind::Net, None),
+            dev(r"PCI\NIC2", AutoKind::Net, None),
+        ];
+        IrqAuto::assign(&mut devs, Some(&x), 0);
+        let mask = |i: usize| devs[i].slot.as_ref().map(|s| s.mask);
+        assert_eq!(Some(0), mask(0));
+        assert_eq!(Some(1u64 << 28), mask(1));
+        assert_eq!(Some(0), mask(2));
+        assert_eq!(Some(0), mask(3));
+        assert_eq!(Some(1u64 << 30), mask(4));
+        assert_eq!(None, mask(5));
+        assert_eq!(Some(1u64 << 26), mask(6));
+        assert_eq!(Some(0), mask(7));
+    }
+
+    /// 1.17.4-test2: what is put back for a device the layout leaves alone: only the affinity values the backup
+    /// really holds (and the RSS values of a network card's driver key when asked), never another device's, never an
+    /// entry the allow-list refuses, never the priority, MSI, power or moderation values.
+    #[test]
+    fn affinity_entries_are_only_the_backed_up_affinity_values_of_that_device() {
+        let ap = ap();
+        let dev = &GPU[ENUM_ROOT.len()..];
+        let stranger = r"PCI\VEN_1022&DEV_43F7\5&3";
+        let other = format!(r"{}PCI\VEN_8086&DEV_15F3\6&2{}\Affinity Policy", ENUM_ROOT, IM_SUB);
+        let drv = &NIC[CLASS_ROOT.len()..];
+        let mut b = Backup::default();
+        b.reg.insert(format!("HKLM|{}|DevicePriority", ap), "".into());
+        b.reg.insert(format!("HKLM|{}|AssignmentSetOverride", ap), "b:0010000000000000".into());
+        b.reg.insert(format!("HKLM|{}|DevicePolicy", ap), "".into());
+        b.reg.insert(format!("HKLM|{}|DevicePolicy", other), "d:4".into());
+        b.reg.insert(format!("HKLM|{}|*RssBaseProcNumber", NIC), "s:2".into());
+        b.reg.insert(format!("HKLM|{}|*NumRssQueues", NIC), "".into());
+        b.reg.insert(format!("HKLM|{}|PnPCapabilities", NIC), "d:0".into());
+        b.reg.insert(format!("HKLM|{}|*InterruptModeration", NIC), "s:1".into());
+        let e = IrqAuto::affinity_entries(&b, dev, None);
+        assert_eq!(
+            vec![(format!("HKLM|{}|DevicePolicy", ap), String::new()), (format!("HKLM|{}|AssignmentSetOverride", ap), "b:0010000000000000".to_string())],
+            e
+        );
+        let with_rss = IrqAuto::affinity_entries(&b, dev, Some(drv));
+        assert_eq!(4, with_rss.len());
+        assert!(with_rss.iter().all(|(id, enc)| IrqAuto::allowed_entry(id, enc)));
+        assert!(with_rss.iter().any(|(id, _)| id.ends_with("|*RssBaseProcNumber")) && with_rss.iter().any(|(id, _)| id.ends_with("|*NumRssQueues")));
+        assert!(!with_rss.iter().any(|(id, _)| id.contains("PnPCapabilities") || id.contains("Moderation") || id.contains("DevicePriority")));
+        // a driver key outside the network class is not looked at; a device the backup does not know gives nothing
+        assert_eq!(2, IrqAuto::affinity_entries(&b, dev, Some(r"{36fc9e60-c465-11cf-8056-444553540000}\0001")).len());
+        assert!(IrqAuto::affinity_entries(&b, stranger, None).is_empty());
+        // an entry the allow-list refuses is never handed out
+        b.reg.insert(format!("HKLM|{}|DevicePolicy", ap), "s:evil".into());
+        assert_eq!(1, IrqAuto::affinity_entries(&b, dev, None).len());
+
+        // the original pin for the page: nothing known, processor 12, no pin
+        assert_eq!(None, IrqAuto::original_affinity_in(&b, stranger));
+        assert_eq!(Some(1u64 << 12), IrqAuto::original_affinity_in(&b, dev));
+        b.reg.insert(format!("HKLM|{}|AssignmentSetOverride", ap), "".into());
+        assert_eq!(Some(0), IrqAuto::original_affinity_in(&b, dev));
     }
 }

@@ -1,4 +1,4 @@
-//! Kernel driver load addresses (C# `Drivers()` / `DriverOf` of EtwIrq.cs and BlackBox.cs, the same code in both).
+//! Kernel driver load addresses (C# `Drivers()` / `DriverOf` of EtwIrq.cs).
 
 /// (load address, base name) of every loaded kernel driver (EnumDeviceDrivers); empty when Windows refuses.
 #[cfg(windows)]

@@ -135,7 +135,7 @@ private:
 		ui::Head(L::T("Interrupt layout"));
 		// 1.16.0 Test 1.9: no big plan table on the page any more. One line on what it does; the plan itself is shown in
 		// the confirmation of "Apply the layout", and nothing is offered when the layout is already in place.
-		ui::Note(L::T("The mouse, the graphics card and the network card get cores of their own. Works after a restart; every value is backed up and comes back by itself if Windows does not start."));
+		ui::Note(L::T("Only the graphics card, the mouse's USB controller and the wired network card are moved: one core each, away from the game's main cores and from core 0; everything else stays where Windows put it, and with 6 cores or fewer nothing is moved. On a desktop the wired network card's interrupt moderation is switched off when its driver offers the setting. Works after a restart; every value is backed up and comes back by itself if Windows does not start."));
 		if (autoState_ == Reading)
 		{
 			ui::Note(L::T("Reading the devices…"));

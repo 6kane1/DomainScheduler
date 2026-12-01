@@ -31,7 +31,6 @@ const Meta kMeta[(size_t)PageId::Count] = {
 	{"Masks", "Scheduler"},                 // MasksPage
 	{"Game threads", "Scheduler"},          // GameThreadsPage
 	{"Thread map", "Scheduler"},            // native-only
-	{"Black box", "Scheduler"},             // BlackBoxPage
 	{"Processes", "Scheduler"},             // ProcessesPage
 	{"System changes", "System"},           // ChangesPage
 	{"Check", "Scheduler"},                 // CheckPage

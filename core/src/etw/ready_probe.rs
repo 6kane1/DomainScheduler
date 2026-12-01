@@ -28,9 +28,15 @@ pub struct ProbePolicy;
 impl ProbePolicy {
     pub const WINDOW_MS: i32 = 250;
     pub const PERIOD_MS: i32 = 2000;
+    /// 1.17.4-test1: when Top-5 writes neither ideal processors nor priorities (both switches off), its waits are
+    /// only shown and the burst guard's hard-fault reading is all that is left: a window every 10 s is enough.
+    pub const PASSIVE_PERIOD_MS: i32 = 10000;
     /// fewer waits in a window: no p99 for that thread
     pub const MIN_WAITS: usize = 3;
 }
+
+/// 1.17.4-test1: windows opened since the start of the program (read by the session diagnostics, auto::diag).
+pub static WINDOWS: AtomicU64 = AtomicU64::new(0);
 
 const NAME: &str = "DomainScheduler-Probe";
 const SESSION_GUID: [u8; 16] = raw::guid_bytes(0x5e8b2d71_c4a9_4f36_b1d0_8a7e3c6f2b94);
@@ -69,6 +75,8 @@ pub(crate) struct Inner {
     run: Mutex<Run>,
     /// the closing timer of the current window (0 = none): a newer timer or Stop cancels the older one
     closer: AtomicU64,
+    /// 1.17.4-test1: ms between windows (ProbePolicy::PERIOD_MS, or PASSIVE_PERIOD_MS when Top-5 changes no thread)
+    period_ms: AtomicU64,
 }
 
 /// `ReadyProbe` (IDisposable: call `dispose`).
@@ -105,6 +113,7 @@ impl ReadyProbe {
                 now: RwLock::new(Arc::new(DateTime::utc_now)),
                 run: Mutex::new(Run { session: 0, trace: 0, thread: None, next_window: DateTime::default() }),
                 closer: AtomicU64::new(0),
+                period_ms: AtomicU64::new(ProbePolicy::PERIOD_MS as u64),
             }),
         }
     }
@@ -161,6 +170,14 @@ impl ReadyProbe {
         lock(&self.inner.run).next_window = self.now();
     }
 
+    /// 1.17.4-test1: the time between two windows (clamped to 1-60 s).
+    pub fn set_period_ms(&self, ms: u64) {
+        self.inner.period_ms.store(ms.clamp(1000, 60000), Ordering::SeqCst);
+    }
+    pub fn period_ms(&self) -> u64 {
+        self.inner.period_ms.load(Ordering::SeqCst)
+    }
+
     pub fn stop(&self) {
         if !self.running() {
             return;
@@ -206,7 +223,8 @@ impl ReadyProbe {
             }
             let session = lock(&self.inner.run).session;
             raw::set_flags(session, BASE_FLAGS | WINDOW_FLAGS);
-            lock(&self.inner.run).next_window = now.add_ms(ProbePolicy::PERIOD_MS as f64);
+            WINDOWS.fetch_add(1, Ordering::Relaxed);
+            lock(&self.inner.run).next_window = now.add_ms(self.period_ms() as f64);
             // The hub ticks once a second; a one-shot timer closes the window after WindowMs, so the heavy events flow
             // only ~250 ms of every 2 s.
             let id = self.inner.closer.fetch_add(1, Ordering::SeqCst) + 1;

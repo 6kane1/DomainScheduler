@@ -337,6 +337,13 @@ struct Cfg {
     soft: Option<Arc<SoftClose>>,
     burst: Option<Arc<BurstGuard>>,
     watch_list: Option<Arc<WatchFn>>,
+    // 1.17.4-test1: every Auto component on its own switch (false = the behaviour of 1.17.3).
+    /// setting "AutoThreads" off: Dynamic Top-5 does not run, no game thread is touched
+    no_threads: bool,
+    /// setting "GameClassAbove" off: the game's priority class is left as it is
+    no_class: bool,
+    /// setting "AutoBg" off: Auto lowers no background program (and the timer guard does nothing)
+    no_bg: bool,
 }
 
 struct St {
@@ -557,6 +564,52 @@ impl AutoController {
     pub fn set_watch_list(&self, f: Option<Arc<WatchFn>>) {
         self.cfg_mut().watch_list = f;
     }
+    /// 1.17.4-test1: setting "AutoThreads" (Dynamic Top-5; default on). Takes effect at the next layout (`relayout`).
+    pub fn set_threads_on(&self, on: bool) {
+        self.cfg_mut().no_threads = !on;
+    }
+    pub fn threads_on(&self) -> bool {
+        !self.cfg().no_threads
+    }
+    /// 1.17.4-test1: setting "GameClassAbove" (the game runs "above normal"; default on).
+    pub fn set_game_class(&self, on: bool) {
+        self.cfg_mut().no_class = !on;
+    }
+    pub fn game_class(&self) -> bool {
+        !self.cfg().no_class
+    }
+    /// 1.17.4-test1: setting "AutoBg" (Auto lowers background programs; default on). Off: the next pass puts the
+    /// background values back.
+    pub fn set_auto_bg(&self, on: bool) {
+        self.cfg_mut().no_bg = !on;
+    }
+    pub fn auto_bg(&self) -> bool {
+        !self.cfg().no_bg
+    }
+
+    /// 1.17.4-test1: the session counters (auto::diag) as one line; "" when no game is handled.
+    pub fn diag_line(&self) -> String {
+        let d = self.dynamic.diag();
+        if !d.active() {
+            return String::new();
+        }
+        d.snapshot().line()
+    }
+
+    fn diag_reading(&self) -> super::diag::Reading {
+        let (mut c, mut cpu) = (0i64, 0i64);
+        let me = self.probe.self_pid();
+        if me == 0 || !self.probe.cpu_time(me, &mut c, &mut cpu) {
+            cpu = 0;
+        }
+        super::diag::Reading {
+            cpu100ns: cpu,
+            events: crate::etw::raw::events(),
+            probe_windows: crate::etw::ready_probe::WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+            burst_caps: self.burst().map(|b| b.caps_total()).unwrap_or(0),
+            top5_moves: self.dynamic.moves() as i64,
+        }
+    }
 
     fn faceit_allowed(&self) -> bool {
         let f = self.cfg().faceit_allowed.clone();
@@ -598,6 +651,17 @@ impl AutoController {
         }
         self.s().top5_mode = on;
         note(if on { L::t("Thread mode: dynamic Top-5") } else { L::t("Thread mode: role plan") });
+        self.relayout_locked();
+    }
+
+    /// 1.17.4-test1: an active game is laid out anew (after a switch of the settings changed what Auto does): the
+    /// engine puts the game's values back and the next application writes only what the switches allow.
+    pub fn relayout(&self) {
+        let _g = self.gate.enter();
+        self.relayout_locked();
+    }
+
+    fn relayout_locked(&self) {
         {
             let s = self.s();
             if s.state != AutoState::Active || s.busy {
@@ -881,6 +945,9 @@ impl AutoController {
     }
 
     fn clear_game(&self) {
+        if let Some(d) = self.dynamic.diag().end() {
+            note(d.line());
+        }
         if let Some(b) = self.burst() {
             if let Err(p) = catch(|| b.release()) {
                 note_sev(lf!("Burst guard: {0}", ex_describe(p.as_ref())), Sev::Warn);
@@ -1003,6 +1070,7 @@ impl AutoController {
         // The changes stay while the game process lives, also when it is not in front (alt-tab):
         // they are reverted when the game ends, on the Revert button, or when Auto is switched off.
         self.s().absent_since = DateTime::MIN;
+        self.dynamic.diag().sample(now, self.diag_reading());
         if self.top5_mode() && self.dynamic.running() {
             let tids = self.e.threads_now(game);
             self.dynamic.tick(now, Some(&tids));
@@ -1204,6 +1272,7 @@ impl AutoController {
         }
         self.set_state(AutoState::Active);
         note(lf!("Game: {0} (PID {1})", &exe, pid));
+        self.dynamic.diag().begin(now, self.diag_reading());
         if self.timer_res() {
             self.e.timer_request();
         }
@@ -1384,7 +1453,10 @@ impl AutoController {
             let s = self.s();
             (s.plan.clone(), s.pins)
         };
-        let preset = AutoLogic::build_auto_preset(&exe, &plan, pins, &heat.0, &heat.1);
+        let mut preset = AutoLogic::build_auto_preset(&exe, &plan, pins, &heat.0, &heat.1);
+        if !self.game_class() {
+            preset.class.clear(); // 1.17.4-test1: the class is left as it is
+        }
         let o = ApplyOptions { do_mask: mask != 0, do_threads: true, warmup: false, game: true, ..Default::default() };
         let rep = self.e.apply_auto(game, &preset, mask, &o);
         if !rep.failures.is_empty() && rep.handle_level < 0 {
@@ -1437,16 +1509,28 @@ impl AutoController {
             s.pins = false;
         }
         let exe = self.s().game_exe.clone();
-        let preset = AutoLogic::build_auto_preset(&exe, &[], false, "none", "none");
+        let mut preset = AutoLogic::build_auto_preset(&exe, &[], false, "none", "none");
+        if !self.game_class() {
+            preset.class.clear(); // 1.17.4-test1: the class is left as it is
+        }
         let rep = self.e.apply_auto(game, &preset, mask, &ApplyOptions { do_mask: mask != 0, do_threads: false, warmup: false, game: true, ..Default::default() });
         if !rep.failures.is_empty() && rep.handle_level < 0 {
             return self.watchdog(L::t("The game process cannot be opened"));
+        }
+        if !self.threads_on() {
+            // 1.17.4-test1: setting "AutoThreads" off: no game thread is touched.
+            if self.dynamic.running() {
+                self.dynamic.stop(true);
+            }
+            self.s().apply_errors = 0;
+            self.set_status(lf!("Game: {0} · threads untouched", &exe));
+            return true;
         }
         if !self.dynamic.running() {
             if !self.dynamic.start(game, &exe, Some(t), mask) {
                 note_sev(L::t("Dynamic Top-5 could not start for this game: only the mask and the priority class are set"), Sev::Warn);
             } else {
-                note(lf!("Dynamic Top-5: {0} slots on processors of the game mask", Top5Policy::SLOTS.min(Masks::ideal_candidates(t, true, mask).len())));
+                note(lf!("Dynamic Top-5: {0} slots on processors of the game mask", Top5Policy::SLOTS.min(Top5::slot_candidates(t, mask).len())));
             }
         }
         if let Some(sn) = &snap {
@@ -1552,6 +1636,14 @@ impl AutoController {
 
     /// The background pass never stops Auto: a failure is logged (at most once a minute) and the game goes on.
     fn pass_background(&self, games: Option<&[u32]>, mask_override: Option<u64>) {
+        // 1.17.4-test1: setting "AutoBg" off: Auto lowers nothing (the standalone layer, games = Some, has BgOn).
+        if games.is_none() && !self.auto_bg() {
+            if self.e.background_count() > 0 {
+                let n = self.e.revert_background();
+                note(lf!("Background layer of Auto: off, {0} values put back", n));
+            }
+            return;
+        }
         if let Err(p) = catch(|| self.pass_background_core(games, mask_override)) {
             let now = self.now_();
             let last = self.s().bg_fail_logged;
@@ -1578,7 +1670,12 @@ impl AutoController {
                 bg = 0; // nothing to separate from
             }
         }
-        self.e.apply_background(&list, bg, true, Some(&timer_only));
+        let changed = self.e.apply_background(&list, bg, true, Some(&timer_only));
+        let d = self.dynamic.diag();
+        if d.active() {
+            super::diag::Diag::add(&d.bg_passes, 1);
+            super::diag::Diag::add(&d.bg_changes, changed.max(0) as u64);
+        }
     }
 
     /// The background programs of the user's session the background layer may change (pid, exe): the burst guard's

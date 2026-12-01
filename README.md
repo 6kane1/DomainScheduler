@@ -33,13 +33,6 @@ storage, the command-line switches and the scheduled task of the C# Toolbox 1.16
 - **Dynamic Top-5.** The five busiest threads of the game are re-ranked every second and moved
   between cores and priorities as the load changes. (The older "role plan" mode was removed in
   1.16.0 Test 1.9: in the developer's measurements it only made things worse.)
-- **Ideal cores for all game threads** (1.17.1, Settings and Game threads page; off by default since 1.17.2). With Auto, every other thread of
-  the game (DLL threads too) gets a preferred core: never core 0, never a Top-5 core (its SMT sibling only after every
-  quiet core), never a core drivers keep busy (DPC/ISR from the live trace, held 60 s), only P-cores on hybrid CPUs,
-  inside the core mask when one is in force. New threads get theirs within about 2 s; a thread moves only for a clear
-  reason (3 ticks of hysteresis, 2 s dwell, at most 2 moves per second). Only the ideal processor is written: no
-  affinity, no CPU Sets, no priority; the threads still migrate. A thread that enters Top-5 belongs to Top-5; a value
-  someone else set is left alone; Auto off puts back only the values that are still Toolbox's own.
 - **Watchlist and denylist.** Only programs you mark are tuned. System-critical processes and
   anti-cheat software are never opened or changed.
 - **Background layer.** While a watched game runs, other programs get Below-normal priority,
@@ -48,6 +41,11 @@ storage, the command-line switches and the scheduled task of the C# Toolbox 1.16
   import, export and profiles.
 - **Core masks** with a visual CPU map, interrupt-aware refinement and optional core reservation.
 - **Devices page**: interrupt pinning and the automatic layout (writing is open since 1.16.0 and asks for confirmation first).
+  The layout moves only the graphics card, the mouse's USB controller and the wired network card: one physical core
+  each, away from the game's five leading cores and from core 0 (1.17.4). Everything else stays where Windows
+  put it; with 6 cores or fewer nothing is moved.
+  On a desktop the layout also switches the wired network card's interrupt moderation off when its driver offers the
+  setting (1.17.4; backed up, back with "Restore all devices").
 - **Frame-time watchdog.** If p99 frame time gets worse after the changes, they are taken off,
   re-measured, and kept off if the regression is real.
 - **Check page** (1.16.0 Test 1.1): one 30-second run while you play — FPS, 1% / 0.1% low, longest frame, hitches and
@@ -162,6 +160,24 @@ offers a small, careful overclock with named profiles, one of which can be appli
 
 ## Project status
 
+Version **1.17.4** (shipped with playbook 2.3.10 and through Toolbox's own update). New since 1.17.3:
+
+- **Fix for processors with two cache dies (dual-CCD X3D).** When an interrupt core lay on the V-Cache die, the
+  game's set fell under half of the processor and the game silently got every processor back. The V-Cache die now
+  stays the game's set, whole. Found by reading the code and covered by a test; not yet confirmed on such a PC.
+- **"Ideal cores for all game threads" is removed** (switch and code): it never showed a gain in a measurement and
+  made the 1% low worse on a Ryzen 7 7800X3D. Top-5 for the leading threads is unchanged.
+- **The black box is removed** (page, switch, recorder). Files it wrote earlier stay where they are.
+- **Every Auto component has its own switch** in Settings: game threads, Top-5 priorities, Top-5 preferred cores,
+  the game's "above normal" class, background lowering. All on by default, as before.
+- **Optimize devices uses the Toolbox's own layout**: only the graphics card (one core), the mouse's USB controller
+  and the wired network card are moved, one physical core each, never onto the cores of the game's leading threads
+  or core 0. Other devices are no longer pinned; a pin of the older layout goes back to its backed-up value when the
+  new layout is applied. On a desktop the wired network card's interrupt moderation is switched off when the driver
+  offers the setting. Backup, "Restore all devices" and the boot guard work as before.
+- Top-5 skips processor 0 only when the game has 6 or more physical cores to choose from.
+- Session diagnostics on the Game threads page: what the Toolbox did during the game and what it cost.
+
 Version **1.17.3** (shipped with playbook 2.3.5 and through Toolbox's own update). New since 1.17.2:
 
 - **Playbook download lands in Downloads.** A playbook update downloaded in Toolbox is copied to your Downloads folder
@@ -206,7 +222,6 @@ Version **1.16.1** (shipped with playbook 2.3.1). New since 1.16.0:
 - **Core mask**: processors with one cache domain and no E-cores give the game every core at any core count (6 or fewer before). On the developer's 7800X3D the mask made the main game threads wait for a core 13 times per 30 s in CS2 deathmatch, the longest wait 940 µs (202 µs without), with 1% / 0.1% low equal. A **Core mask** button on the game threads page switches it off or on in one click (Auto picks it up within ~10 s), with a short guide on testing it.
 - **Graphics-driver and interrupt cores held 60 s**: a driver core stays marked until the driver was quiet on it for 60 s, a busy interrupt core is let go after 60 s of calm (taken after 20 s), so the game's threads are no longer moved every few seconds.
 - **Burst guard and memory**: the game's memory is held only when the game reads more than 30 of its own pages per second back from disk, and the hold is lifted after 10 s if it did not halve them.
-- **Black box** (page in the Scheduler section, switch in Settings, on): Windows' kernel trace and the game's frames stay in memory for about 30 s; a frame longer than 3x the median and two refreshes is explained in plain words (game or GPU, driver, another program, not enough free cores) with advice; frames of 100 ms and more are loading; Windows' own processes never get "close it" advice. Only reads, nothing on disk but small JSON reports (last 50).
 - Update feeds also come as one file with the signature inside (`*.signed`); the language switch no longer fails on the status panel.
 
 Measured on the developer's Ryzen 7 7800X3D + RTX 5060 (CS2 deathmatch, 3 runs of 30 s, mask off): 1% low 429, 0.1% low 230, the longest wait of a game thread for a core 183 µs, no wait of a main game thread over 0.5 ms.
@@ -238,7 +253,7 @@ core/                Rust crate dos_core: all the logic; a static library for th
   src/topo           processor topology, core masks, core split, interrupt layout, core reservation
   src/engine         priorities, background layer, guard (denylist, anti-cheats), session, built-in tables
   src/auto           Auto, Dynamic Top-5, burst guard, tuner, HUD, the Check page's statistics
-  src/etw            kernel traces: DPC/ISR, frames, wait probe, Black box, Check trace, Thread map trace
+  src/etw            kernel traces: DPC/ISR, frames, wait probe, Check trace, Thread map trace
   src/system         store, updater, autostart, boot guard, legacy import, system changes, devices, maintenance
   src/gpu            GPU overclock (NVIDIA, AMD) and its profiles
   src/ffi            the C ABI for the app (header app/src/dos_core.h): the long-lived objects, start-up, command line,
@@ -314,7 +329,7 @@ build-provenance attestation and an attested SPDX SBOM (`tools/make-sbom-native.
 the build tools). Check any copy with the GitHub CLI:
 
 ```
-gh attestation verify DomainOS-Toolbox-1.17.3.exe -R 6kane1/DomainOS
+gh attestation verify DomainOS-Toolbox-1.17.4.exe -R 6kane1/DomainOS
 ```
 
 ## Compatibility with the C# Toolbox

@@ -178,6 +178,21 @@ impl AutoLogic {
         !t.hybrid() && t.physical_count > 0 && t.llc_groups.len() <= 1
     }
 
+    /// Whether Dynamic Top-5 writes ideal processors by default (setting "Top5Ideal" unset): on every processor, as in
+    /// stable 1.17.3. 1.17.4-test1 and test2 defaulted to off on ONE cache domain without E-cores (a single-CCD Ryzen
+    /// such as the 7800X3D, an ordinary Intel without E-cores); 1.17.4-test3 took that back (owner's decision).
+    /// The switch stays: off leaves Top-5 without ideal processors and moves.
+    pub fn ideal_moves_default(_t: Option<&Topo>) -> bool {
+        true
+    }
+
+    /// Whether Dynamic Top-5 raises the priority of its leading slots by default (setting "Top5Prio" unset): on every
+    /// processor, as in stable 1.17.3 (1.17.4-test1 and test2: off on one cache domain without E-cores). The switch
+    /// stays: off puts the priorities back.
+    pub fn prio_boost_default(_t: Option<&Topo>) -> bool {
+        true
+    }
+
     pub fn all_cores(t: Option<&Topo>, mp: MaskPlan) -> MaskPlan {
         let Some(t) = t else { return mp };
         if !mp.satisfied {
@@ -210,6 +225,17 @@ impl AutoLogic {
         };
         let m = Reservation::unmix(irq.final_, reserved, false);
         mp.mask = Self::harden(t, m);
+        // 1.17.4: `harden` measures a mask against the WHOLE processor. A set that is exactly half of it (the V-Cache
+        // die of a 16-core dual-CCD X3D, the P-cores of some hybrids) fell under that half as soon as one interrupt
+        // core was cut out of it, and the game silently got every processor back: the one case the mask exists for.
+        // Now the set itself is kept whole (without the interrupt cut) when it is a valid mask on its own.
+        if mp.mask == t.full_mask() && m != resolved.mask {
+            let base = Self::harden(t, resolved.mask);
+            if base != t.full_mask() {
+                mp.mask = base;
+                mp.notes.push(L::t("IRQ exclusion ignored: it would leave the game less than half of the processor").to_string());
+            }
+        }
         if irq.irq_ignored {
             mp.notes.push(L::t("IRQ exclusion ignored: it would cut more than half of the mask").to_string());
         }
@@ -437,6 +463,38 @@ mod tests {
         }
     }
 
+    /// 1.17.4: an interrupt core inside a set that is exactly half of the processor must not hand the game every
+    /// processor back (dual-CCD X3D: the V-Cache die stays the game's set, whole).
+    #[test]
+    fn an_interrupt_core_on_the_vcache_die_keeps_the_game_on_that_die() {
+        let _g = static_hooks();
+        let t = Arc::new(synth::x7950x3d());
+        let t2 = t.clone();
+        LIVE_HOOK.set(Some(Arc::new(move || t2.clone())));
+        IRQ_HOOK.set(Some(Arc::new(Vec::new)));
+        let clean = AutoLogic::build_mask(&t, 0);
+        assert!(clean.satisfied);
+        assert_ne!(t.full_mask(), clean.mask);
+        let die = clean.mask;
+        // a device pinned to one processor of that die (the lowest one above processor 0's core)
+        let lp = (2..64).find(|b| (die >> b) & 1 != 0).unwrap();
+        IRQ_HOOK.set(Some(Arc::new(move || vec![("PCI\\TEST".to_string(), 1u64 << lp)])));
+        crate::topo::game_mask::GameMask::invalidate_irq();
+        let cut = AutoLogic::build_mask(&t, 0);
+        assert!(cut.satisfied);
+        assert_eq!(die, cut.mask, "the game stays on the V-Cache die");
+        // the live rule: a busy core on the die gives the same result
+        IRQ_HOOK.set(Some(Arc::new(Vec::new)));
+        crate::topo::game_mask::GameMask::invalidate_irq();
+        BUSY_HOOK.set(Some(Arc::new(move |_t: &Topo| Some(3u64 << (lp & !1)))));
+        let live = AutoLogic::build_mask(&t, 0);
+        BUSY_HOOK.set(None);
+        assert_eq!(die, live.mask);
+        LIVE_HOOK.set(None);
+        IRQ_HOOK.set(None);
+        crate::topo::game_mask::GameMask::invalidate_irq();
+    }
+
     /// AutoLogicTests.PickMaskByProcessor
     #[test]
     fn pick_mask_by_processor() {
@@ -494,6 +552,21 @@ mod tests {
     }
 
     /// SmallCpuMaskTests.SixCoresOrFewerKeepAllCores
+    #[test]
+    fn top5_ideal_and_priorities_default_on_everywhere() {
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::x7800x3d())));
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::i12400())));
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::six())));
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::x7950x3d())));
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::x7950x())));
+        assert!(AutoLogic::ideal_moves_default(Some(&synth::i13900k())));
+        assert!(AutoLogic::ideal_moves_default(None));
+        assert!(AutoLogic::prio_boost_default(Some(&synth::x7800x3d())));
+        assert!(AutoLogic::prio_boost_default(Some(&synth::i12400())));
+        assert!(AutoLogic::prio_boost_default(None));
+        assert!(AutoLogic::prio_boost_default(Some(&synth::x7950x3d())));
+    }
+
     #[test]
     fn six_cores_or_fewer_keep_all_cores() {
         assert!(AutoLogic::keeps_all_cores(Some(&synth::x7800x3d()), "auto"));

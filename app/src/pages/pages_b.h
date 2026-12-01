@@ -1,5 +1,5 @@
 // Small drawing and job helpers shared by the "pages B" files (GpuPage, SettingsPage, UpdatePage, CheckPage,
-// BlackBoxPage, DriversPage, ChangesPage, PowerPage). Owner: app pages B. Header only; nothing here
+// DriversPage, ChangesPage, PowerPage). Owner: app pages B. Header only; nothing here
 // decides anything: it only lays out what the core returned.
 #pragma once
 #include <windows.h>

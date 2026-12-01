@@ -1179,7 +1179,7 @@ impl Engine {
 
     /// What the thread had before the first change: priority, boost, selected CPU Sets.
     fn thread_baseline(&self, th: Handle, k: &str, born: i64) {
-        // 1.17.1: a baseline of the all-threads layer holds the original ideal processor only; when Top-5 (or a rule)
+        // 1.17.1: an ideal-only baseline (place_ideals) holds the original ideal processor only; when Top-5 (or a rule)
         // takes the thread, the rest is read now (the layer never changed it) and the original ideal is kept.
         let ideal_only = self.st().thr_before.get(k).map(|tb| (tb.ideal_only, tb.ideal, tb.ideal_set));
         if let Some((false, _, _)) = ideal_only {
@@ -1261,8 +1261,9 @@ impl Engine {
 
     /// Puts a thread on a processor (ideal, a hint) with a priority; prio = None gives the thread's own priority
     /// back. The baseline (priority, boost, ideal) is taken before the first change. Writes only what differs. Never
-    /// above "highest".
-    pub fn place_thread(&self, pid: u32, tid: u32, th: Handle, born: i64, prio: Option<i32>, lp: u32) -> bool {
+    /// above "highest". 1.17.4-test1: lp = None leaves the ideal processor alone (Top-5 without ideal-processor moves);
+    /// one this layer wrote before is put back.
+    pub fn place_thread(&self, pid: u32, tid: u32, th: Handle, born: i64, prio: Option<i32>, lp: Option<u32>) -> bool {
         let _g = self.gate.enter();
         let k = key(pid, tid);
         {
@@ -1295,12 +1296,22 @@ impl Engine {
             ok &= self.set(self.n.set_thread_prio(th, want));
         }
         let had = self.st().ideal.get(&k).copied();
-        if had != Some(lp) {
-            if self.set(self.n.set_thread_ideal(th, lp)) {
-                self.st().ideal.insert(k, lp);
-            } else {
-                ok = false;
+        match lp {
+            Some(lp) if had != Some(lp) => {
+                if self.set(self.n.set_thread_ideal(th, lp)) {
+                    self.st().ideal.insert(k, lp);
+                } else {
+                    ok = false;
+                }
             }
+            None if had.is_some() => {
+                if tb.ideal_set && !self.set(self.n.set_thread_ideal(th, tb.ideal)) {
+                    ok = false;
+                } else {
+                    self.st().ideal.shift_remove(&k);
+                }
+            }
+            _ => {}
         }
         ok
     }
@@ -1309,12 +1320,12 @@ impl Engine {
     pub fn release_thread(&self, pid: u32, tid: u32, th: Handle) -> i32 {
         let _g = self.gate.enter();
         let k = key(pid, tid);
-        let tb = {
+        let (tb, wrote_ideal) = {
             let mut st = self.st();
-            st.ideal.shift_remove(&k);
+            let wrote_ideal = st.ideal.shift_remove(&k).is_some();
             match st.thr_before.get(&k) {
                 None => return 0,
-                Some(tb) => tb.clone(),
+                Some(tb) => (tb.clone(), wrote_ideal),
             }
         };
         let mut n = 0;
@@ -1325,7 +1336,8 @@ impl Engine {
             if tb.prio_set && (!self.n.get_thread_prio(th, &mut cur) || cur != tb.prio) && self.set(self.n.set_thread_prio(th, tb.prio)) {
                 n += 1;
             }
-            if tb.ideal_set && self.set(self.n.set_thread_ideal(th, tb.ideal)) {
+            // 1.17.4-test1: only an ideal processor this layer wrote is put back (Top-5 may run without ideal moves).
+            if wrote_ideal && tb.ideal_set && self.set(self.n.set_thread_ideal(th, tb.ideal)) {
                 n += 1;
             }
         }
@@ -1333,7 +1345,8 @@ impl Engine {
         n
     }
 
-    // ---- 1.17.1: ideal processors of the other game threads (Dynamic Top-5's all-threads layer) ------------------
+    // ---- 1.17.1: ideal-only baselines. The layer that used them (ideal processors for the other game threads) was
+    // removed in 1.17.4-test2; nothing calls these three outside the tests, they stay with the session format. ----
 
     /// Sets only the ideal processor (SetThreadIdealProcessorEx: no affinity, no CPU Sets, no priority) of several
     /// threads of one process. A thread whose original ideal processor cannot be read (or is outside group 0) is
@@ -2062,7 +2075,7 @@ impl Engine {
                 let ours = self.st().ideal.get(&k).copied();
                 let mut has_ideal = ours.is_some();
                 if tb.ideal_only && has_ideal {
-                    // 1.17.1: the all-threads layer's value goes back only while it is still in force.
+                    // 1.17.1: an ideal-only value goes back only while it is still in force.
                     let mut now_lp = 0u32;
                     has_ideal = self.n.get_thread_ideal(th, &mut now_lp) && Some(now_lp) == ours;
                 }

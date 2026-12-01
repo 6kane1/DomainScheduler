@@ -1,29 +1,42 @@
-//! The automatic interrupt layout (port of `IrqLayout.cs`), the same rules as DEVICE-TWEAKER's AUTO mode (its
-//! AutoAffinityPlanner, re-written, not copied):
-//!  - a unit is one physical core and only its first logical processor is used;
-//!  - only P-cores of the target CCD take part: with two CCDs the one without 3D V-Cache (when its L3 is at least
-//!    32 MB smaller and the other at least 1.5x bigger), else the CCD with the best-ranked core, else the first;
-//!  - order of cores: the CPPC preferred-core rank Windows logs at boot (rank, then performance, then position);
-//!    without a ranking, by position;
-//!  - core 0 is avoided when there are enough other cores;
-//!  - order of placement: mouse, game controller, graphics card (two neighbouring cores, preferring no core 0, one
-//!    CCD, one CCX, then the highest pair), network card (away from the input CCX when a CCD has several), keyboard
-//!    (shares the mouse core through its SMT sibling when no core is left);
-//!  - after the graphics card, the network card and the keyboard (after the input only when there is no graphics
-//!    card) the next free core other than core 0 stays empty, as long as cores are left over;
-//!  - a final check takes back any slot that shares a core with the graphics card, a network card that shares an
-//!    input core, and a graphics card without two distinct P-cores.
+//! The automatic interrupt layout of "Optimize devices": the Toolbox's own rules ("Domain layout"). A pure planner:
+//! it gets the processor model and the devices and says which processor each device's interrupts go to. Nothing is
+//! read from Windows and nothing is written here (the etw area's `IrqAuto` does that, with its backup).
+//!
+//! The rules:
+//!  - Few changes. Only three devices are moved: the graphics card, the USB controller of the mouse and the wired
+//!    network card (the first one of each kind). Keyboard and game controllers, audio and everything else stay where
+//!    Windows put them. Storage never reaches this planner.
+//!  - Game cores first. The game's leading threads take the processors `Top5::slot_candidates` returns (one
+//!    processor per physical core, the V-Cache half first on a dual-CCD X3D, P-cores on a hybrid, processor 0 skipped
+//!    on 6+ cores). The first five of those physical cores are the game cores: no device goes onto a game core or its
+//!    SMT sibling.
+//!  - Physical core 0 is never a target: Windows' own timer and default interrupt work already lives there.
+//!  - Device cores come from what is left:
+//!      dual-CCD X3D: the cores of the half without V-Cache, from the highest core downwards;
+//!      Intel hybrid: the graphics card and the network card on E-cores (one each, in different 4-core E-clusters
+//!      when two exist); the mouse controller on a P-core that is not a game core, else on an E-core of its own;
+//!      everything else: the cores after the game cores, from the highest core downwards.
+//!  - One physical core per device, its first logical processor only; two devices never share a physical core.
+//!  - When cores run short the order is graphics card, mouse controller, network card. A device without a core is
+//!    left alone (Windows places its interrupts); it is never squeezed onto a shared core or a game core.
+//!  - 6 physical cores or fewer: no device is moved at all.
+//!  - A final check takes back any placement that breaks one of the rules above (it cannot happen; it is the net).
 
 use super::model::Topo;
+use crate::auto::top5::Top5;
 use crate::base::l::L;
 use crate::lf;
 use indexmap::{IndexMap, IndexSet};
-use std::collections::HashMap;
 
 /// `AutoLogic.SmallCpuCores` (engine area): no device cores on 6 cores or fewer.
 const SMALL_CPU_CORES: usize = 6;
+/// How many physical cores the game's leading threads keep for themselves (`Top5Policy::SLOTS`).
+const GAME_CORES: usize = 5;
+/// E-cores share their L2 cache in clusters of four.
+const E_CLUSTER: usize = 4;
 
-/// What a device is for the automatic interrupt layout (declaration order = placement order).
+/// What a device is for the automatic interrupt layout. The declaration order is the importance of an input role on
+/// a USB controller (mouse, game controller, keyboard: `IrqAuto::discover`), not the order of placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IrqRole {
     Mouse,
@@ -40,10 +53,11 @@ pub struct IrqSlot {
     pub key: String,
     pub name: String,
     pub role: IrqRole,
-    /// The result: the processors its interrupts go to (0 = no core: the device keeps the base settings).
+    /// The result: the processor its interrupts go to (0 = no core: the device is left alone).
     pub mask: u64,
-    /// Placed, but taken back by the final check (shares a core it must not share).
+    /// Placed, but taken back by the final check.
     pub blocked: bool,
+    /// The result in words: "moved to processor N: ..." or "left alone: ...".
     pub why: String,
 }
 
@@ -53,390 +67,512 @@ impl IrqSlot {
     }
 }
 
+/// One physical core.
 #[derive(Clone, Debug)]
 struct Unit {
-    /// core index
-    id: i32,
     /// first logical processor
-    lp: i32,
-    sibling: i32,
-    ccx: i32,
-    ccd: i32,
-    core0: bool,
+    lp: u8,
+    /// all its logical processors
+    mask: u64,
+    llc: u8,
+    /// an E-core of a hybrid processor
     e: bool,
+    /// its 4-core E-cluster (E-cores only)
+    cluster: usize,
+    core0: bool,
+    game: bool,
     used: bool,
-    rank: i32,
-    rating: i32,
+}
+
+/// Where a device core came from (decides the words of the result).
+#[derive(Clone, Copy)]
+enum Pool {
+    Plain,
+    NoVCache,
+    ECore,
+    PCore,
 }
 
 /// `IrqLayout` (static class).
 pub struct IrqLayout;
 
 impl IrqLayout {
-    /// Dense CPPC ranks (1 = best) per logical processor, or None when the ranking is missing or flat.
-    pub fn ranks(t: Option<&Topo>, perf: Option<&HashMap<i32, i32>>) -> Option<HashMap<i32, i32>> {
-        let (t, perf) = (t?, perf?);
-        let lps: Vec<i32> = t.sets.iter().filter(|s| s.group == 0 && s.lp < 64).map(|s| s.lp as i32).collect();
-        if lps.is_empty() || lps.iter().any(|lp| !perf.contains_key(lp)) {
-            return None;
-        }
-        let mut values: Vec<i32> = Vec::new();
-        for lp in &lps {
-            let v = perf[lp];
-            if !values.contains(&v) {
-                values.push(v);
-            }
-        }
-        values.sort_by(|a, b| b.cmp(a));
-        if values.len() < 2 {
-            return None;
-        }
-        let mut d = HashMap::new();
-        for lp in lps {
-            let r = values.iter().position(|v| *v == perf[&lp]).unwrap_or(0) as i32 + 1;
-            d.insert(lp, r);
-        }
-        Some(d)
+    /// The order in which the three devices get their cores.
+    pub const ORDER: [IrqRole; 3] = [IrqRole::Gpu, IrqRole::Mouse, IrqRole::Net];
+
+    /// The game cores of a processor as a mask of whole physical cores (both SMT threads): the first five physical
+    /// cores of `Top5::slot_candidates`. `game_mask` is the game's processor mask (0 = every processor).
+    pub fn game_cores(t: &Topo, game_mask: u64) -> u64 {
+        let cores: IndexSet<u8> = Top5::slot_candidates(t, game_mask).iter().map(|c| c.core).collect();
+        let game: IndexSet<u8> = cores.into_iter().take(GAME_CORES).collect();
+        t.sets.iter().filter(|s| s.group == 0 && s.lp < 64 && game.contains(&s.core)).fold(0u64, |m, s| m | 1u64 << s.lp)
     }
 
-    /// `ccx_pairs`: AMD family 17h (Zen / Zen 2): two L3 groups (CCX) form one CCD.
-    pub fn plan(t: Option<&Topo>, devices: Vec<IrqSlot>, perf: Option<&HashMap<i32, i32>>, ccx_pairs: bool) -> Vec<IrqSlot> {
+    /// Plans the layout. The slots come back in the order they were given, each with its processor (`mask`, 0 = left
+    /// alone) and the reason in words (`why`). `game_mask`: the game's processor mask, 0 = every processor.
+    pub fn plan(t: Option<&Topo>, devices: Vec<IrqSlot>, game_mask: u64) -> Vec<IrqSlot> {
         let mut slots = devices;
-        slots.sort_by_key(|s| s.role); // stable: equal roles keep their order
         for s in slots.iter_mut() {
             s.mask = 0;
             s.blocked = false;
             s.why.clear();
         }
+        if slots.is_empty() {
+            return slots;
+        }
         let t = match t {
-            Some(t) if !t.sets.is_empty() && !slots.is_empty() => t,
-            _ => return slots,
+            Some(t) if !t.sets.is_empty() => t,
+            _ => {
+                for s in slots.iter_mut() {
+                    s.why = L::t("left alone: the processor layout could not be read").to_string();
+                }
+                return slots;
+            }
         };
 
-        // ---- units -------------------------------------------------------------------------------------------
-        let ranks = Self::ranks(Some(t), perf);
+        // ---- the physical cores --------------------------------------------------------------------------------
+        let hybrid = t.hybrid();
         let top_eff = t.sets.iter().map(|s| s.eff).max().unwrap_or(0);
-        let hybrid = t.sets.iter().map(|s| s.eff).collect::<IndexSet<u8>>().len() > 1;
-        let mut llc_order: Vec<u8> = t.sets.iter().map(|s| s.llc).collect::<IndexSet<u8>>().into_iter().collect();
-        llc_order.sort();
+        let game = Self::game_cores(t, game_mask);
         let mut groups: IndexMap<u8, Vec<crate::base::model::CpuSet>> = IndexMap::new();
         for s in t.sets.iter().filter(|s| s.group == 0 && s.lp < 64) {
             groups.entry(s.core).or_default().push(*s);
         }
-        let mut all: Vec<Unit> = groups
-            .iter()
-            .map(|(core, g)| {
-                let mut lps: Vec<i32> = g.iter().map(|s| s.lp as i32).collect();
-                lps.sort();
-                let ccx = llc_order.iter().position(|l| *l == g[0].llc).map(|x| x as i32).unwrap_or(-1);
+        let mut units: Vec<Unit> = groups
+            .values()
+            .map(|g| {
+                let mask = g.iter().fold(0u64, |m, s| m | 1u64 << s.lp);
                 Unit {
-                    id: *core as i32,
-                    lp: lps[0],
-                    sibling: if lps.len() > 1 { lps[1] } else { -1 },
-                    ccx,
-                    ccd: if ccx_pairs { ccx / 2 } else { ccx },
-                    core0: lps.contains(&0),
+                    lp: g.iter().map(|s| s.lp).min().unwrap_or(0),
+                    mask,
+                    llc: g[0].llc,
                     e: hybrid && g[0].eff != top_eff,
+                    cluster: 0,
+                    core0: mask & 1 != 0,
+                    game: mask & game != 0,
                     used: false,
-                    rank: match &ranks {
-                        None => i32::MAX,
-                        Some(r) => lps.iter().map(|lp| r[lp]).min().unwrap_or(i32::MAX),
-                    },
-                    rating: match perf {
-                        None => 0,
-                        Some(p) => lps.iter().map(|lp| p.get(lp).copied().unwrap_or(0)).max().unwrap_or(0),
-                    },
                 }
             })
             .collect();
-        let p: Vec<usize> = (0..all.len()).filter(|i| !all[*i].e).collect();
-        if p.is_empty() {
+        units.sort_by_key(|u| u.lp);
+        let mut e_seen = 0;
+        for u in units.iter_mut().filter(|u| u.e) {
+            u.cluster = e_seen / E_CLUSTER;
+            e_seen += 1;
+        }
+        if units.len() <= SMALL_CPU_CORES {
             for s in slots.iter_mut() {
-                s.why = L::t("Left alone: no performance cores were found").to_string();
+                s.why = lf!("left alone: a processor with {0} cores gives every core to the game; Windows places the interrupts", units.len() as i32);
             }
             return slots;
         }
-        // The target CCD.
-        let mut ccds: Vec<i32> = p.iter().map(|i| all[*i].ccd).collect::<IndexSet<i32>>().into_iter().collect();
-        ccds.sort();
-        // 1.16.0-test1.7: a processor with 6 cores or fewer (one CCD, no E-cores) gives no device a core of its own;
-        // 8 cores and more keep the layout as before (owner's decision). On a tester's i5-10400F (6 cores) the cores
-        // taken from the game cost 6% of the 1% low. The devices keep high interrupt priority; Windows places their
-        // interrupts.
-        if !hybrid && ccds.len() == 1 && p.len() <= SMALL_CPU_CORES {
-            for s in slots.iter_mut() {
-                s.why = lf!("No core of its own: a processor with {0} cores gives every core to the game; Windows places the interrupts", p.len() as i32);
-            }
-            return slots;
+        // The V-Cache half of a dual-CCD X3D (the same test `Masks::ideal_candidates` uses to put it first).
+        let vcache = if !hybrid && t.split().family == "x3d" { t.big_cache_llc } else { None };
+
+        // ---- placement -----------------------------------------------------------------------------------------
+        // The highest free core that passes `ok`; never core 0, never a game core.
+        fn pick(units: &[Unit], ok: &dyn Fn(&Unit) -> bool) -> Option<usize> {
+            (0..units.len()).rev().find(|i| {
+                let u = &units[*i];
+                !u.used && !u.core0 && !u.game && ok(u)
+            })
         }
-        let mut target: i32 = -1;
-        if ccds.len() >= 2 {
-            let l3 = |ccd: i32| -> u64 {
-                let llcs: IndexSet<u8> = all.iter().filter(|u| u.ccd == ccd).map(|u| llc_order[u.ccx as usize]).collect();
-                llcs.iter().map(|l| t.l3_by_llc.get(l).copied().unwrap_or(0) as u128).sum::<u128>() as u64
-            };
-            if ccds.len() == 2 {
-                let (a, b) = (l3(ccds[0]), l3(ccds[1]));
-                let (big, small) = (a.max(b), a.min(b));
-                if small > 0 && big - small >= 32u64 << 20 && big.wrapping_mul(2) >= small.wrapping_mul(3) {
-                    target = if a < b { ccds[0] } else { ccds[1] };
-                }
+        let mut gpu_cluster: Option<usize> = None;
+        let mut first_seen: IndexSet<IrqRole> = IndexSet::new();
+        let mut order: Vec<usize> = Vec::new();
+        for role in Self::ORDER {
+            order.extend((0..slots.len()).filter(|i| slots[*i].role == role));
+        }
+        order.extend((0..slots.len()).filter(|i| !Self::ORDER.contains(&slots[*i].role)));
+        let mut unit_of: Vec<Option<usize>> = vec![None; slots.len()];
+        for si in order {
+            let role = slots[si].role;
+            if !Self::ORDER.contains(&role) {
+                slots[si].why = L::t("left alone: only the graphics card, the mouse controller and the wired network card are moved").to_string();
+                continue;
             }
-            if target < 0 {
-                target = if ranks.is_some() {
-                    let mut by: Vec<usize> = p.clone();
-                    by.sort_by_key(|i| (all[*i].rank, all[*i].ccd));
-                    all[by[0]].ccd
-                } else {
-                    ccds[0]
+            if !first_seen.insert(role) {
+                slots[si].why = L::t("left alone: only one device of each kind gets a core").to_string();
+                continue;
+            }
+            let found: Option<(usize, Pool)> = if hybrid {
+                let e_core = |units: &[Unit], avoid: Option<usize>| {
+                    avoid.and_then(|c| pick(units, &|u| u.e && u.cluster != c)).or_else(|| pick(units, &|u| u.e)).map(|u| (u, Pool::ECore))
                 };
-            }
-        }
-        let mut pref: Vec<usize> = if target >= 0 { p.iter().copied().filter(|i| all[*i].ccd == target).collect() } else { p.clone() };
-        if pref.is_empty() {
-            pref = p.clone();
-        }
-        if ranks.is_some() {
-            pref.sort_by(|x, y| {
-                let (a, b) = (&all[*x], &all[*y]);
-                a.rank.cmp(&b.rank).then(b.rating.cmp(&a.rating)).then(a.lp.cmp(&b.lp))
-            });
-        } else {
-            pref.sort_by_key(|i| all[*i].lp);
-        }
-
-        // ---- budget ------------------------------------------------------------------------------------------
-        let required: usize = slots.iter().map(|s| if s.role == IrqRole::Gpu { 2 } else { 1 }).sum();
-        let non_core0 = pref.iter().filter(|i| !all[**i].core0).count();
-        let avoid_core0 = non_core0 >= required.min(pref.len());
-        let eligible = if avoid_core0 { non_core0 } else { pref.len() };
-        let mut spare: i64 = eligible as i64 - eligible.min(required) as i64;
-        let has_gpu = slots.iter().any(|s| s.role == IrqRole::Gpu);
-        let ccx_visible = {
-            let mut by_ccd: IndexMap<i32, IndexSet<i32>> = IndexMap::new();
-            for i in &pref {
-                by_ccd.entry(all[*i].ccd).or_default().insert(all[*i].ccx);
-            }
-            by_ccd.values().any(|s| s.len() > 1)
-        };
-
-        fn next(all: &[Unit], order: &[usize], avoid_core0: bool) -> Option<usize> {
-            let mut free = order.iter().copied().filter(|i| !all[*i].used);
-            if avoid_core0 {
-                let first_free: Vec<usize> = free.collect();
-                first_free.iter().copied().find(|i| !all[*i].core0).or_else(|| first_free.first().copied())
+                match role {
+                    IrqRole::Gpu => e_core(&units, None),
+                    IrqRole::Net => e_core(&units, gpu_cluster),
+                    _ => pick(&units, &|u| !u.e).map(|u| (u, Pool::PCore)).or_else(|| {
+                        // An E-core of its own: first in a cluster no device sits in yet.
+                        let taken: IndexSet<usize> = units.iter().filter(|u| u.e && u.used).map(|u| u.cluster).collect();
+                        pick(&units, &|u| u.e && !taken.contains(&u.cluster)).or_else(|| pick(&units, &|u| u.e)).map(|u| (u, Pool::ECore))
+                    }),
+                }
+            } else if let Some(big) = vcache {
+                pick(&units, &|u| u.llc != big).map(|u| (u, Pool::NoVCache))
             } else {
-                free.next()
-            }
-        }
-        fn spacer(all: &mut [Unit], pref: &[usize], spare: &mut i64) {
-            if *spare <= 0 {
-                return;
-            }
-            let Some(u) = pref.iter().copied().find(|i| !all[*i].used && !all[*i].core0) else { return };
-            all[u].used = true;
-            *spare -= 1;
-        }
-        fn take(all: &mut [Unit], s: &mut IrqSlot, units: &mut Vec<usize>, u: usize) {
-            all[u].used = true;
-            s.mask |= 1u64 << all[u].lp;
-            units.push(u);
-        }
-
-        // ---- placement ---------------------------------------------------------------------------------------
-        let mut input: Option<usize> = None;
-        let mut units_of: Vec<Option<Vec<usize>>> = vec![None; slots.len()];
-        for (si, s) in slots.iter_mut().enumerate() {
-            match s.role {
-                IrqRole::Mouse | IrqRole::Controller => {
-                    if let Some(one) = next(&all, &pref, avoid_core0) {
-                        input.get_or_insert(one);
-                        s.why = if s.role == IrqRole::Mouse {
-                            L::t("Mouse controller: a core of its own, the best one").to_string()
-                        } else {
-                            L::t("Game controller: a core of its own").to_string()
-                        };
-                        take(&mut all, s, units_of[si].get_or_insert_with(Vec::new), one);
-                        if !has_gpu {
-                            spacer(&mut all, &pref, &mut spare);
-                        }
-                    }
-                }
-                IrqRole::Gpu => {
-                    let mut line: Vec<usize> = pref.iter().copied().filter(|i| !all[*i].e).collect();
-                    line.sort_by_key(|i| all[*i].id);
-                    let mut best: Option<(usize, usize)> = None;
-                    let mut best_score = (-1i32, -1i32, -1i32, -1i32, -1i32);
-                    for k in 0..line.len().saturating_sub(1) {
-                        let (a, b) = (&all[line[k]], &all[line[k + 1]]);
-                        if a.used || b.used {
-                            continue;
-                        }
-                        let score = (
-                            if avoid_core0 && (a.core0 || b.core0) { 0 } else { 1 },
-                            if a.ccd == b.ccd { 1 } else { 0 },
-                            if !ccx_visible || a.ccx == b.ccx { 1 } else { 0 },
-                            a.lp.max(b.lp),
-                            a.lp.min(b.lp),
-                        );
-                        if score > best_score {
-                            best_score = score;
-                            best = Some((line[k], line[k + 1]));
-                        }
-                    }
-                    match best {
-                        None => s.why = L::t("No two neighbouring free cores: the graphics card keeps the base settings").to_string(),
-                        Some((a, b)) => {
-                            s.why = L::t("Graphics card: two neighbouring cores of its own").to_string();
-                            let units = units_of[si].get_or_insert_with(Vec::new);
-                            take(&mut all, s, units, a);
-                            take(&mut all, s, units, b);
-                            spacer(&mut all, &pref, &mut spare);
-                        }
-                    }
-                }
-                IrqRole::Net => {
-                    let order: Vec<usize> = match input {
-                        Some(inp) if ccx_visible => {
-                            let ic = all[inp].ccx;
-                            pref.iter().copied().filter(|i| all[*i].ccx != ic).chain(pref.iter().copied().filter(|i| all[*i].ccx == ic)).collect()
-                        }
-                        _ => pref.clone(),
-                    };
-                    if let Some(one) = next(&all, &order, avoid_core0) {
-                        s.why = L::t("Network card: a core of its own; its receive queue (RSS) goes to the same core").to_string();
-                        take(&mut all, s, units_of[si].get_or_insert_with(Vec::new), one);
-                        spacer(&mut all, &pref, &mut spare);
-                    }
-                }
-                IrqRole::Keyboard => {
-                    if let Some(one) = next(&all, &pref, avoid_core0) {
-                        s.why = L::t("Keyboard controller: a core of its own").to_string();
-                        take(&mut all, s, units_of[si].get_or_insert_with(Vec::new), one);
-                        spacer(&mut all, &pref, &mut spare);
-                    } else if let Some(inp) = input {
-                        let u = &all[inp];
-                        s.mask = 1u64 << (if u.sibling >= 0 { u.sibling } else { u.lp });
-                        units_of[si] = Some(vec![inp]);
-                        s.why = L::t("Keyboard controller: no free core left, shares the mouse core through its second thread").to_string();
-                    }
-                }
-            }
-            if s.mask == 0 && s.why.is_empty() {
-                s.why = L::t("No free core: the device keeps the base settings").to_string();
-            }
-        }
-
-        // ---- final check -------------------------------------------------------------------------------------
-        let gpu_units: IndexSet<usize> = slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| s.role == IrqRole::Gpu && units_of[*i].is_some())
-            .flat_map(|(i, _)| units_of[i].clone().unwrap_or_default())
-            .collect();
-        let input_units: IndexSet<usize> = slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| matches!(s.role, IrqRole::Mouse | IrqRole::Controller | IrqRole::Keyboard) && units_of[*i].is_some())
-            .flat_map(|(i, _)| units_of[i].clone().unwrap_or_default())
-            .collect();
-        for (i, s) in slots.iter_mut().enumerate() {
-            let Some(us) = &units_of[i] else { continue };
-            let distinct: IndexSet<usize> = us.iter().copied().collect();
-            let why: Option<&str> = if s.role == IrqRole::Gpu && (distinct.len() < 2 || us.iter().any(|u| all[*u].e)) {
-                Some(L::t("needs two distinct performance cores"))
-            } else if s.role != IrqRole::Gpu && us.iter().any(|u| gpu_units.contains(u)) {
-                Some(L::t("would share a core with the graphics card"))
-            } else if s.role == IrqRole::Net && us.iter().any(|u| input_units.contains(u)) {
-                Some(L::t("would share a core with an input device"))
-            } else {
-                None
+                pick(&units, &|_| true).map(|u| (u, Pool::Plain))
             };
-            let Some(why) = why else { continue };
+            let Some((u, pool)) = found else {
+                slots[si].why = L::t("left alone: no free core next to the game's cores; Windows places the interrupts").to_string();
+                continue;
+            };
+            units[u].used = true;
+            if role == IrqRole::Gpu && units[u].e {
+                gpu_cluster = Some(units[u].cluster);
+            }
+            unit_of[si] = Some(u);
+            let lp = units[u].lp as i32;
+            slots[si].mask = 1u64 << units[u].lp;
+            slots[si].why = match pool {
+                Pool::Plain => lf!("moved to processor {0}: a core of its own behind the game's cores", lp),
+                Pool::NoVCache => lf!("moved to processor {0}: a core of its own on the half without V-Cache; the V-Cache half stays with the game", lp),
+                Pool::ECore => lf!("moved to processor {0}: an E-core of its own; the P-cores stay with the game", lp),
+                Pool::PCore => lf!("moved to processor {0}: a P-core of its own that the game's leading threads do not use", lp),
+            };
+        }
+
+        // ---- final check ---------------------------------------------------------------------------------------
+        let mut seen: IndexSet<usize> = IndexSet::new();
+        for (si, s) in slots.iter_mut().enumerate() {
+            let Some(u) = unit_of[si] else { continue };
+            let unit = &units[u];
+            if !unit.core0 && !unit.game && s.mask.count_ones() == 1 && s.mask & unit.mask != 0 && seen.insert(u) {
+                continue;
+            }
             s.mask = 0;
             s.blocked = true;
-            s.why = lf!("Taken back: {0}; the device keeps the base settings", why);
+            s.why = L::t("left alone: the planned core is not free; Windows places the interrupts").to_string();
         }
         slots
+    }
+
+    /// One line for each of the three devices the PC does not have (nothing was found to move).
+    pub fn not_found(slots: &[IrqSlot]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for role in Self::ORDER {
+            if slots.iter().any(|s| s.role == role) {
+                continue;
+            }
+            lines.push(
+                match role {
+                    IrqRole::Gpu => L::t("Graphics card: no separate graphics card was found; nothing to move"),
+                    IrqRole::Mouse => L::t("Mouse: its USB controller was not found; nothing to move"),
+                    _ => L::t("Network card: no wired network card was found; nothing to move"),
+                }
+                .to_string(),
+            );
+        }
+        lines
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::model::{CpuSet, L3Cache};
+    use crate::topo::builder::TopoBuilder;
     use crate::topo::synth::{self, MB};
+    use std::collections::HashMap;
 
     fn s(r: IrqRole) -> IrqSlot {
         let n = format!("{:?}", r);
         IrqSlot::new(&n, &n, r)
     }
 
-    fn plan(t: &Topo, perf: Option<&HashMap<i32, i32>>, slots: Vec<IrqSlot>) -> HashMap<String, u64> {
-        IrqLayout::plan(Some(t), slots, perf, false).into_iter().map(|s| (s.name, s.mask)).collect()
+    fn three() -> Vec<IrqSlot> {
+        vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net)]
     }
 
-    /// IrqLayoutTests.Ryzen7800X3D_mouse_gpu_nic_get_the_layout_of_the_original
-    #[test]
-    fn ryzen7800x3d_mouse_gpu_nic_get_the_layout_of_the_original() {
-        let m = plan(&synth::x7800x3d(), None, vec![s(IrqRole::Gpu), s(IrqRole::Net), s(IrqRole::Mouse)]);
-        assert_eq!(0x4, m["Mouse"]); // LP2
-        assert_eq!(0x5000, m["Gpu"]); // LP12 + LP14
-        assert_eq!(0x40, m["Net"]); // LP6 (LP4 stays empty after the GPU)
+    /// name -> processor (-1 = left alone)
+    fn plan(t: &Topo, slots: Vec<IrqSlot>) -> HashMap<String, i32> {
+        IrqLayout::plan(Some(t), slots, 0).into_iter().map(|s| (s.name, if s.mask == 0 { -1 } else { s.mask.trailing_zeros() as i32 })).collect()
     }
 
-    /// IrqLayoutTests.A_separate_keyboard_controller_takes_the_next_core_after_the_nic_spacer
-    #[test]
-    fn a_separate_keyboard_controller_takes_the_next_core_after_the_nic_spacer() {
-        let m = plan(&synth::x7800x3d(), None, vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net), s(IrqRole::Keyboard)]);
-        assert_eq!(0x400, m["Keyboard"]); // LP10
-        assert_eq!(0x40, m["Net"]);
+    /// p P-cores with SMT (processors 0..2p, class 1), then e E-cores (class 0), one L3.
+    fn hybrid(p: u32, e: u32, name: &str) -> Topo {
+        let mut sets = Vec::new();
+        for c in 0..p {
+            sets.push(CpuSet { id: 256 + 2 * c, lp: (2 * c) as u8, core: (2 * c) as u8, eff: 1, ..Default::default() });
+            sets.push(CpuSet { id: 257 + 2 * c, lp: (2 * c + 1) as u8, core: (2 * c) as u8, eff: 1, ..Default::default() });
+        }
+        for i in 0..e {
+            let lp = 2 * p + i;
+            sets.push(CpuSet { id: 256 + lp, lp: lp as u8, core: lp as u8, eff: 0, ..Default::default() });
+        }
+        let n = 2 * p + e;
+        let c3 = L3Cache { size: 30 * MB, masks: vec![(0, (1u64 << n) - 1)] };
+        TopoBuilder::build(sets, &[c3], name, n as i32)
     }
 
-    /// IrqLayoutTests.Six_cores_or_fewer_give_no_device_a_core_of_its_own
+    fn x7900x3d() -> Topo {
+        synth::symmetric(12, true, 6, &[96 * MB, 32 * MB], "AMD Ryzen 9 7900X3D 12-Core Processor", 0)
+    }
+    fn eight_no_smt() -> Topo {
+        synth::symmetric(8, false, 8, &[16 * MB], "8-core no SMT", 0)
+    }
+    /// V-Cache on the second CCD (the upper half of the processor numbers).
+    fn x3d_upper() -> Topo {
+        synth::symmetric(16, true, 8, &[32 * MB, 96 * MB], "AMD Ryzen 9 7950X3D 16-Core Processor", 0)
+    }
+
+    fn all_topologies() -> Vec<Topo> {
+        vec![
+            synth::x7800x3d(),
+            x7900x3d(),
+            synth::x7950x3d(),
+            x3d_upper(),
+            synth::x7950x(),
+            synth::i13900k(),
+            hybrid(6, 8, "13th Gen Intel(R) Core(TM) i5-13600K"),
+            hybrid(4, 8, "12th Gen Intel(R) Core(TM) i5-12500H-like 4P+8E"),
+            hybrid(8, 4, "8P+4E"),
+            hybrid(2, 8, "2P+8E"),
+            synth::i12400(),
+            synth::six(),
+            eight_no_smt(),
+            synth::symmetric(7, true, 7, &[16 * MB], "7 cores", 0),
+            synth::symmetric(4, true, 4, &[8 * MB], "4 cores", 0),
+        ]
+    }
+
     #[test]
-    fn six_cores_or_fewer_give_no_device_a_core_of_its_own() {
+    fn eight_cores_one_ccd_game_cores_1_to_5_gpu_on_core_7_mouse_on_core_6_network_card_left_alone() {
         let _g = crate::base::hooks::static_hooks(); // the texts are compared in English
-        // 1.16.0-test1.7: 6 cores or fewer, one CCD, no E-cores: every core stays with the game (8+ keep the layout).
+        let t = synth::x7800x3d();
+        // the game cores: physical cores 1-5 = processors 2-11
+        assert_eq!(0xFFC, IrqLayout::game_cores(&t, 0));
+        let m = plan(&t, three());
+        assert_eq!(14, m["Gpu"]); // core 7, first thread
+        assert_eq!(12, m["Mouse"]); // core 6, first thread
+        assert_eq!(-1, m["Net"]); // cores 6 and 7 are taken, core 0 is never a target
+        let slots = IrqLayout::plan(Some(&t), three(), 0);
+        assert!(slots.iter().find(|x| x.role == IrqRole::Gpu).unwrap().why.starts_with("moved to processor 14: a core of its own"));
+        assert!(slots.iter().find(|x| x.role == IrqRole::Net).unwrap().why.starts_with("left alone: no free core"));
+        // the slots come back in the order they were given
+        assert_eq!(vec![IrqRole::Mouse, IrqRole::Gpu, IrqRole::Net], slots.iter().map(|x| x.role).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn eight_cores_without_smt_gpu_on_core_7_mouse_on_core_6_network_card_left_alone() {
+        let m = plan(&eight_no_smt(), three());
+        assert_eq!((7, 6, -1), (m["Gpu"], m["Mouse"], m["Net"]));
+    }
+
+    #[test]
+    fn twelve_core_dual_ccd_x3d_devices_go_to_the_top_cores_of_the_half_without_vcache() {
+        let t = x7900x3d();
+        assert_eq!(0xFFC, IrqLayout::game_cores(&t, 0)); // cores 1-5 of the V-Cache half
+        let m = plan(&t, three());
+        assert_eq!((22, 20, 18), (m["Gpu"], m["Mouse"], m["Net"])); // cores 11, 10, 9
+    }
+
+    #[test]
+    fn sixteen_core_dual_ccd_x3d_devices_go_to_the_top_cores_of_the_half_without_vcache() {
+        let _g = crate::base::hooks::static_hooks();
+        let m = plan(&synth::x7950x3d(), three());
+        assert_eq!((30, 28, 26), (m["Gpu"], m["Mouse"], m["Net"])); // cores 15, 14, 13
+        let slots = IrqLayout::plan(Some(&synth::x7950x3d()), three(), 0);
+        assert!(slots.iter().all(|x| x.why.contains("half without V-Cache")));
+    }
+
+    #[test]
+    fn x3d_with_vcache_on_the_upper_half_keeps_the_devices_on_the_lower_half_without_core_0() {
+        let t = x3d_upper();
+        assert_eq!(0x03FF_0000, IrqLayout::game_cores(&t, 0)); // cores 8-12
+        let m = plan(&t, three());
+        assert_eq!((14, 12, 10), (m["Gpu"], m["Mouse"], m["Net"])); // cores 7, 6, 5
+    }
+
+    #[test]
+    fn sixteen_core_dual_ccd_without_vcache_takes_the_cores_from_the_top() {
+        let m = plan(&synth::x7950x(), three());
+        assert_eq!((30, 28, 26), (m["Gpu"], m["Mouse"], m["Net"]));
+    }
+
+    #[test]
+    fn intel_8p_16e_gpu_and_network_card_on_e_cores_of_different_clusters_mouse_on_a_free_p_core() {
+        let _g = crate::base::hooks::static_hooks();
+        let t = synth::i13900k();
+        assert_eq!(0xFFC, IrqLayout::game_cores(&t, 0)); // P-cores 1-5
+        let m = plan(&t, three());
+        assert_eq!(31, m["Gpu"]); // the last E-core (cluster 28-31)
+        assert_eq!(27, m["Net"]); // the last E-core of the next cluster (24-27)
+        assert_eq!(14, m["Mouse"]); // P-core 7: not a game core
+        let slots = IrqLayout::plan(Some(&t), three(), 0);
+        assert!(slots.iter().find(|x| x.role == IrqRole::Mouse).unwrap().why.contains("a P-core of its own"));
+        assert!(slots.iter().find(|x| x.role == IrqRole::Gpu).unwrap().why.contains("an E-core of its own"));
+    }
+
+    #[test]
+    fn intel_6p_8e_has_no_free_p_core_so_the_mouse_takes_an_e_core_of_its_own() {
+        let t = hybrid(6, 8, "13th Gen Intel(R) Core(TM) i5-13600K");
+        assert_eq!(0xFFC, IrqLayout::game_cores(&t, 0)); // P-cores 1-5; P-core 0 is core 0
+        let m = plan(&t, three());
+        assert_eq!(19, m["Gpu"]); // E-cluster 16-19
+        assert_eq!(15, m["Mouse"]); // the cluster no device sits in yet (12-15)
+        assert_eq!(14, m["Net"]); // not the graphics card's cluster
+    }
+
+    #[test]
+    fn intel_4p_8e_every_p_core_is_a_game_core_and_the_devices_take_e_cores() {
+        let t = hybrid(4, 8, "4P+8E");
+        assert_eq!(0xFF, IrqLayout::game_cores(&t, 0)); // all four P-cores (processor 0 is not skipped under 6 cores)
+        let m = plan(&t, three());
+        assert_eq!((15, 11, 10), (m["Gpu"], m["Mouse"], m["Net"]));
+    }
+
+    #[test]
+    fn one_e_cluster_gives_the_network_card_another_core_of_the_same_cluster() {
+        let m = plan(&hybrid(8, 4, "8P+4E"), three());
+        assert_eq!((19, 14, 18), (m["Gpu"], m["Mouse"], m["Net"]));
+    }
+
+    #[test]
+    fn six_cores_or_fewer_move_no_device() {
+        let _g = crate::base::hooks::static_hooks();
         for t in [synth::i12400(), synth::six(), synth::symmetric(4, true, 4, &[8 * MB], "4 cores", 0)] {
-            let slots = IrqLayout::plan(Some(&t), vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net), s(IrqRole::Keyboard)], None, false);
+            let slots = IrqLayout::plan(Some(&t), vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net), s(IrqRole::Keyboard)], 0);
             assert!(slots.iter().all(|x| x.mask == 0));
-            assert!(slots.iter().all(|x| x.why.contains("No core of its own")));
+            assert!(slots.iter().all(|x| x.why.starts_with("left alone: a processor with")));
         }
     }
 
-    /// IrqLayoutTests.Ryzen7950X3D_devices_go_to_the_ccd_without_vcache
     #[test]
-    fn ryzen7950x3d_devices_go_to_the_ccd_without_vcache() {
-        let m = plan(&synth::x7950x3d(), None, vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net)]);
-        assert_eq!(1u64 << 16, m["Mouse"]);
-        assert_eq!((1u64 << 28) | (1u64 << 30), m["Gpu"]);
-        assert_eq!(1u64 << 20, m["Net"]);
+    fn seven_cores_leave_one_core_and_the_graphics_card_gets_it() {
+        let m = plan(&synth::symmetric(7, true, 7, &[16 * MB], "7 cores", 0), three());
+        assert_eq!((12, -1, -1), (m["Gpu"], m["Mouse"], m["Net"]));
     }
 
-    /// IrqLayoutTests.Intel_hybrid_uses_only_p_cores
     #[test]
-    fn intel_hybrid_uses_only_p_cores() {
-        let m = plan(&synth::i13900k(), None, vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net)]);
-        assert_eq!(0x4, m["Mouse"]);
-        assert_eq!(0x5000, m["Gpu"]);
-        assert_eq!(0x40, m["Net"]);
-        assert!(m.values().all(|v| *v < (1u64 << 16)));
+    fn a_pc_without_a_discrete_graphics_card_moves_the_mouse_and_the_network_card_and_says_so() {
+        let _g = crate::base::hooks::static_hooks();
+        let slots = IrqLayout::plan(Some(&synth::x7800x3d()), vec![s(IrqRole::Mouse), s(IrqRole::Net)], 0);
+        assert_eq!(1u64 << 14, slots[0].mask); // the mouse is first in line now: core 7
+        assert_eq!(1u64 << 12, slots[1].mask); // the network card: core 6
+        let lines = IrqLayout::not_found(&slots);
+        assert_eq!(1, lines.len());
+        assert!(lines[0].starts_with("Graphics card: no separate graphics card was found"));
+        assert_eq!(3, IrqLayout::not_found(&[]).len());
+        assert!(IrqLayout::not_found(&three()).is_empty());
     }
 
-    /// IrqLayoutTests.Cppc_ranking_puts_the_mouse_on_the_best_core
     #[test]
-    fn cppc_ranking_puts_the_mouse_on_the_best_core() {
-        let perf: HashMap<i32, i32> = (0..16).map(|lp| (lp, if lp == 6 || lp == 7 { 100 } else { 90 })).collect();
-        let m = plan(&synth::x7800x3d(), Some(&perf), vec![s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net)]);
-        assert_eq!(0x40, m["Mouse"]); // LP6, the best-ranked core
-        assert_eq!(0x5000, m["Gpu"]);
-        assert_eq!(0x10, m["Net"]); // LP4 (LP2 is the spacer after the GPU)
+    fn two_network_cards_only_the_first_wired_one_gets_a_core() {
+        let _g = crate::base::hooks::static_hooks();
+        let devs = vec![IrqSlot::new("N1", "N1", IrqRole::Net), IrqSlot::new("N2", "N2", IrqRole::Net), s(IrqRole::Gpu), s(IrqRole::Mouse)];
+        let slots = IrqLayout::plan(Some(&synth::x7950x3d()), devs, 0);
+        assert_eq!(1u64 << 26, slots[0].mask);
+        assert_eq!(0, slots[1].mask);
+        assert_eq!("left alone: only one device of each kind gets a core", slots[1].why);
     }
 
-    /// IrqLayoutTests.A_flat_ranking_is_ignored
     #[test]
-    fn a_flat_ranking_is_ignored() {
-        let perf: HashMap<i32, i32> = (0..16).map(|lp| (lp, 100)).collect();
-        assert!(IrqLayout::ranks(Some(&synth::x7800x3d()), Some(&perf)).is_none());
+    fn keyboard_and_game_controllers_are_never_moved() {
+        let _g = crate::base::hooks::static_hooks();
+        let slots = IrqLayout::plan(Some(&synth::x7950x3d()), vec![s(IrqRole::Keyboard), s(IrqRole::Controller), s(IrqRole::Mouse)], 0);
+        assert_eq!((0, 0), (slots[0].mask, slots[1].mask));
+        assert!(slots[0].why.starts_with("left alone: only the graphics card"));
+        assert_eq!(1u64 << 30, slots[2].mask);
+    }
+
+    #[test]
+    fn a_game_mask_moves_the_game_cores_and_the_devices_stay_off_them() {
+        // the game on processors 4-15 (cores 2-7): its five cores are 2-6, so only core 1 and core 7 are left
+        let t = synth::x7800x3d();
+        assert_eq!(0x3FF0, IrqLayout::game_cores(&t, 0xFFF0));
+        let m = plan_mask(&t, 0xFFF0);
+        assert_eq!((14, 2, -1), (m["Gpu"], m["Mouse"], m["Net"]));
+    }
+
+    fn plan_mask(t: &Topo, mask: u64) -> HashMap<String, i32> {
+        IrqLayout::plan(Some(t), three(), mask).into_iter().map(|s| (s.name, if s.mask == 0 { -1 } else { s.mask.trailing_zeros() as i32 })).collect()
+    }
+
+    #[test]
+    fn no_processor_model_leaves_everything_alone() {
+        let slots = IrqLayout::plan(None, three(), 0);
+        assert!(slots.iter().all(|x| x.mask == 0 && !x.why.is_empty()));
+        assert!(IrqLayout::plan(Some(&synth::x7800x3d()), Vec::new(), 0).is_empty());
+    }
+
+    /// The invariants on every test topology and several device sets: never core 0, never a game core or its SMT
+    /// sibling, never two devices on one physical core, one processor per device and always the first thread of its
+    /// core, only the three movable kinds, every slot has its reason. Storage has no role at all (`IrqRole` has no
+    /// such value): a storage controller cannot be handed to the planner.
+    #[test]
+    fn invariants_hold_on_every_topology() {
+        let sets: Vec<Vec<IrqSlot>> = vec![
+            three(),
+            vec![s(IrqRole::Gpu)],
+            vec![s(IrqRole::Mouse), s(IrqRole::Net)],
+            vec![s(IrqRole::Keyboard), s(IrqRole::Controller), s(IrqRole::Mouse), s(IrqRole::Gpu), s(IrqRole::Net)],
+            vec![
+                IrqSlot::new("M1", "M1", IrqRole::Mouse),
+                IrqSlot::new("M2", "M2", IrqRole::Mouse),
+                IrqSlot::new("G1", "G1", IrqRole::Gpu),
+                IrqSlot::new("G2", "G2", IrqRole::Gpu),
+                IrqSlot::new("N1", "N1", IrqRole::Net),
+                IrqSlot::new("N2", "N2", IrqRole::Net),
+                IrqSlot::new("K", "K", IrqRole::Keyboard),
+            ],
+        ];
+        for t in all_topologies() {
+            let core_of = |lp: u32| t.sets.iter().find(|x| x.lp as u32 == lp).unwrap().core;
+            let whole = |core: u8| t.sets.iter().filter(|x| x.core == core).fold(0u64, |m, x| m | 1u64 << x.lp);
+            let cores: IndexSet<u8> = t.sets.iter().map(|x| x.core).collect();
+            for mask in [0u64, t.full_mask() & !0xF, t.full_mask() >> 4] {
+                let game = IrqLayout::game_cores(&t, mask);
+                for devs in &sets {
+                    let slots = IrqLayout::plan(Some(&t), devs.clone(), mask);
+                    assert_eq!(devs.len(), slots.len());
+                    let mut taken: IndexSet<u8> = IndexSet::new();
+                    for (d, x) in devs.iter().zip(&slots) {
+                        assert_eq!((&d.key, d.role), (&x.key, x.role), "{}: order", t.name);
+                        assert!(!x.why.is_empty() && !x.blocked, "{}: {:?}", t.name, x);
+                        if x.mask == 0 {
+                            continue;
+                        }
+                        assert!(cores.len() > 6, "{}: a small processor moved a device", t.name);
+                        assert!(IrqLayout::ORDER.contains(&x.role), "{}: {:?} was moved", t.name, x.role);
+                        assert_eq!(1, x.mask.count_ones(), "{}: one processor", t.name);
+                        let lp = x.mask.trailing_zeros();
+                        let core = whole(core_of(lp));
+                        assert_eq!(0, core & 1, "{}: core 0", t.name);
+                        assert_eq!(0, core & game, "{}: a game core (processor {})", t.name, lp);
+                        assert_eq!(lp, core.trailing_zeros(), "{}: the first thread of the core", t.name);
+                        assert!(taken.insert(core_of(lp)), "{}: two devices on one core", t.name);
+                    }
+                    // at most one device of each kind
+                    for r in IrqLayout::ORDER {
+                        assert!(slots.iter().filter(|x| x.role == r && x.mask != 0).count() <= 1);
+                    }
+                    // the order when cores run short: a network card never has a core while the mouse has none, etc.
+                    let has = |r: IrqRole| slots.iter().any(|x| x.role == r);
+                    let got = |r: IrqRole| slots.iter().any(|x| x.role == r && x.mask != 0);
+                    if !t.hybrid() {
+                        assert!(!(has(IrqRole::Gpu) && !got(IrqRole::Gpu) && (got(IrqRole::Mouse) || got(IrqRole::Net))), "{}", t.name);
+                        assert!(!(has(IrqRole::Mouse) && !got(IrqRole::Mouse) && got(IrqRole::Net)), "{}", t.name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The game cores are exactly the cores of the first five slot candidates of Top-5.
+    #[test]
+    fn game_cores_follow_the_top5_candidates() {
+        for t in all_topologies() {
+            let cands = Top5::slot_candidates(&t, 0);
+            let mut cores: Vec<u8> = Vec::new();
+            for c in &cands {
+                if !cores.contains(&c.core) {
+                    cores.push(c.core);
+                }
+            }
+            cores.truncate(5);
+            let want = t.sets.iter().filter(|x| cores.contains(&x.core)).fold(0u64, |m, x| m | 1u64 << x.lp);
+            assert_eq!(want, IrqLayout::game_cores(&t, 0), "{}", t.name);
+        }
     }
 }

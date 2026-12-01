@@ -1,4 +1,4 @@
-//! MasksPage.cs, ProcessesPage.cs, SettingsPage.cs, UpdatePage.cs (+ UpdateCard), CheckPage.cs, BlackBoxPage.cs,
+//! MasksPage.cs, ProcessesPage.cs, SettingsPage.cs, UpdatePage.cs (+ UpdateCard), CheckPage.cs,
 //! ChangesPage.cs and AboutPage.cs.
 
 use super::{b, did, hex, i, mask, s, task, worker};
@@ -11,8 +11,8 @@ use crate::base::hooks::lock;
 use crate::base::l::L;
 use crate::base::settings::Settings;
 use crate::base::time::DateTime;
+use crate::engine::auto_logic::AutoLogic;
 use crate::engine::Tables;
-use crate::etw::black_box::BbCause;
 use crate::etw::CheckTrace;
 use crate::ffi::hub::Hub;
 use crate::ffi::update_service::{tester_json, UpdateService, SITE_EN, SITE_RU};
@@ -265,10 +265,13 @@ fn toggles() -> Vec<(&'static str, &'static str, &'static str, bool)> {
         ("BurstGuard", L::t("Burst guard: background programs that load the processor give way to the game"), L::t("Only a program that keeps using a third of a processor or more; it is limited to half a processor until the game ends or you switch to it. When free memory is low, the game keeps its memory. On a clean PC it does nothing."), true),
         ("BurstGuardSoft", L::t("Burst guard: soft mode"), L::t("On: a busy background program only gives way to the game and is never stopped. Off: a hard limit of half a processor, which can pause that program for a moment."), true),
         ("WaitProbe", L::t("Rank the game's threads by how long they wait (wait probe)"), L::t("While Auto handles a game, Windows' trace is switched on for a quarter of a second every 2 seconds: Top-5 then helps the threads that wait for a core, keeps off processors busy with drivers, and the game's memory is held only when it really reads pages back from disk. Only reads."), true),
-        // 1.17.1: Dynamic Top-5's other threads.
-        ("AllThreadsIdeal", L::t("Ideal cores for all game threads"), L::t("With Auto, every other thread of the game (DLL threads too) gets a preferred core away from core 0, the Top-5 cores and the cores drivers keep busy, and is moved only for a clear reason. Only a hint: the threads still migrate. Off puts the values back."), false),
+        // 1.17.4-test1: every Auto component on its own switch, to test them one by one with DomainSchedTest.
+        ("AutoThreads", L::t("Auto: tune the game's threads (Dynamic Top-5)"), L::t("Off: Auto touches no thread of the game; only the game's priority class and the background are handled (each by its own switch). Changing it lays the running game out anew."), true),
+        ("Top5Prio", L::t("Top-5: raise the priority of the leading threads"), L::t("The two leading threads get \"above normal\", the audio thread \"highest\". Default: on. Off puts the priorities back."), AutoLogic::prio_boost_default(TopoBuilder::live().as_deref())),
+        ("Top5Ideal", L::t("Top-5: preferred cores (ideal processor) for the leading threads"), L::t("Each of the five threads gets its own preferred core and is moved away from cores busy with drivers or other programs. Default: on. Off puts the cores back. An ideal processor is a hint for Windows, not a pin: the threads still migrate. Judge its effect by a frame-time measurement."), AutoLogic::ideal_moves_default(TopoBuilder::live().as_deref())),
+        ("GameClassAbove", L::t("Auto: the game runs with \"above normal\" priority"), L::t("The priority class of the whole game process. Off: the game keeps the class it started with. Changing it lays the running game out anew."), true),
+        ("AutoBg", L::t("Auto: lower background programs while the game runs"), L::t("Lower priority, low I/O and memory priority and power-saving mode for background programs (the timer guard works through this layer too). Off puts everything back. The burst guard has its own switch."), true),
         ("FaceitCs2", L::t("CS2 under FACEIT: tune the game too"), L::t("FACEIT confirmed in writing (25.11.2026) that their anti-cheat allows it: priorities and cores of CS2's threads. Only CS2 and only FACEIT; other anti-cheats stay untouched. Off: under FACEIT only the background is quieted."), true),
-        ("BlackBox", L::t("Black box: explain every stutter of the game"), L::t("While Auto handles a game, the last 30 seconds of the system trace stay in memory; a stutter is explained on the Black box page. Only reads, changes nothing."), false),
         ("LiveIrq", L::t("Watch driver latency while a game runs (live DPC/ISR)"), L::t("While the game runs, Windows measures how long each driver works. Drivers that took 1 ms or more go to the log. Nothing is changed."), true),
         ("LiveIrqMask", L::t("Keep the game off cores busy with interrupts"), L::t("Needs the line above. A core busy with interrupts more than 4% of the time (for 20 s) is taken away from the game until it calms down under 2%."), true),
     ]
@@ -318,6 +321,13 @@ fn setting_toggle(a: &Value) -> Value {
     let _ = Settings::set_bool(&key, v);
     configure();
     did(on_off(label, v), Sev::Info);
+    // 1.17.4-test1: switches that change what is written to the game lay a running game out anew.
+    if matches!(key.as_str(), "AutoThreads" | "GameClassAbove") {
+        if let Some(ap) = app::app() {
+            let h = ap.hub.clone();
+            ap.opt.queue(Box::new(move || h.auto.relayout()), false, true);
+        }
+    }
     if !v {
         if let (Some(ap), true) = (app::app(), key == "BgOn" || key == "TimerGuard") {
             let h = ap.hub.clone();
@@ -599,74 +609,6 @@ fn check() -> Value {
     })
 }
 
-// ---- black box (BlackBoxPage.cs) ---------------------------------------------------------------------------------
-
-fn cause_badge(c: BbCause) -> &'static str {
-    match c {
-        BbCause::Game => L::t("game or graphics card"),
-        BbCause::Driver => L::t("driver"),
-        BbCause::Other => L::t("another program"),
-        BbCause::Loading => L::t("loading"),
-        BbCause::Cores => L::t("not enough free cores"),
-    }
-}
-
-fn blackbox() -> Value {
-    let Some(h) = app::hub() else { return Value::Null };
-    let state = if !h.black_box_on() {
-        L::t("Off (Settings, Black box).").to_string()
-    } else if h.bbox.running() {
-        lf!("Recording {0}. Play as usual.", h.auto.game_exe())
-    } else {
-        L::t("Waiting for a game: turn Auto on and start the game.").to_string()
-    };
-    let reports = h.bbox.reports();
-    if reports.is_empty() {
-        return json!({"state": state, "count": 0, "summary": L::t("No stutters recorded yet."),
-            "empty_note": L::t("When a frame takes more than three times the usual and longer than two refreshes of the monitor, it appears here."), "reports": []});
-    }
-    let ru = L::lang() == "ru";
-    let n = reports.len();
-    let inv = Culture::invariant();
-    let part = |c: BbCause, name: &str| -> Option<String> {
-        let k = reports.iter().filter(|r| r.cause == c).count();
-        (k > 0).then(|| format!("{} {} ({}%)", name, k, num(k as f64 * 100.0 / n as f64, "0", &inv)))
-    };
-    let parts: Vec<String> = [
-        part(BbCause::Game, L::t("game or graphics card")),
-        part(BbCause::Driver, L::t("driver")),
-        part(BbCause::Other, L::t("another program")),
-        part(BbCause::Cores, L::t("not enough free cores")),
-        part(BbCause::Loading, L::t("loading")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let list: Vec<Value> = reports
-        .iter()
-        .take(30)
-        .map(|r| {
-            json!({
-                "when": format!("{}   {} ms", r.when.format("HH:mm:ss", &inv), num(r.frame_ms, "0.0", &inv)),
-                "badge": cause_badge(r.cause),
-                "brush": match r.cause { BbCause::Game | BbCause::Loading => "Dim", BbCause::Cores => "Warn", _ => "Accent" },
-                "text": if ru { &r.text_ru } else { &r.text_en },
-                "advice": format!("{}{}", if ru { "Что сделать: " } else { "What to do: " }, if ru { &r.advice_ru } else { &r.advice_en }),
-            })
-        })
-        .collect();
-    json!({"state": state, "count": n, "summary": lf!("{0} stutters: ", n as i32) + &parts.join(", ") + ".", "empty_note": "", "reports": list})
-}
-
-fn blackbox_open() -> Value {
-    if let Ok(d) = Store::dir() {
-        let f = d.join("blackbox");
-        let _ = std::fs::create_dir_all(&f);
-        let _ = win::shell_open("explorer.exe", Some(&format!("\"{}\"", f.to_string_lossy())));
-    }
-    json!({})
-}
-
 // ---- changes (ChangesPage.cs) ------------------------------------------------------------------------------------
 
 fn describe(c: &RegChange) -> String {
@@ -792,7 +734,6 @@ pub fn get(name: &str, a: &Value) -> Option<Value> {
         "settings" => settings(),
         "update" => update(),
         "check" => check(),
-        "blackbox" => blackbox(),
         "changes" => changes(),
         "about" => about(),
         _ => return None,
@@ -901,7 +842,6 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
             check_st(|c| c.cancel.store(true, Ordering::SeqCst));
             json!({})
         }
-        "blackbox_open" => blackbox_open(),
         "tweak_toggle" => tweak_toggle(&s(a, "id")),
         "tweaks_recommended" => tweaks_recommended(),
         _ => return None,

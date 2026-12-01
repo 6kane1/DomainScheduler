@@ -3,8 +3,8 @@
 //! One private real-time system-logger session ("DomainScheduler-ThreadMap") with process, thread, image, context
 //! switch and dispatcher (ReadyThread) events feeds a `threadmap` map (crate `threadmap`, C ABI `tm_*`, header
 //! threadmap/threadmap.h). The session runs ONLY while the page is on screen: the page opens it (`dos_tm_open`) and
-//! closes it when it is left or the window hides (`dos_tm_close`). It is a session of its own like the black box
-//! ("DomainScheduler-BlackBox") and the wait probe ("DomainScheduler-Probe"): Windows runs several private system
+//! closes it when it is left or the window hides (`dos_tm_close`). It is a session of its own like the wait probe
+//! ("DomainScheduler-Probe"): Windows runs several private system
 //! loggers side by side (up to 8 with the NT Kernel Logger and the Circular Kernel Context Logger), so none of them is
 //! paused while the page is open.
 //!

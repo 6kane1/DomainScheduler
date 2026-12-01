@@ -1,7 +1,7 @@
 //! Port of `EtwFrames.cs`: the game's frames from the DXGI provider's "Present start" event (42) in a private
 //! real-time session, filtered to the watched process. The C# class uses Microsoft.Diagnostics.Tracing.TraceEvent;
 //! the port makes the same session with the raw ETW API (see the report: the session buffers are the ones of the
-//! owner's other DXGI sessions, CheckTrace and BlackBox, not TraceEvent's defaults).
+//! owner's other DXGI session, CheckTrace, not TraceEvent's defaults).
 
 use super::qpc;
 use super::raw::{self, SessionSpec, DXGI_GUID, DXGI_U128};

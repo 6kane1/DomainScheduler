@@ -15,7 +15,7 @@ use crate::base::settings::Settings;
 use crate::base::state_dir::StateDir;
 use crate::base::time::TimeSpan;
 use crate::engine::{AutoLogic, DefenderGameExclusion, Engine, GamePower, Guard, SessionFile, SysLayer, Tables, ThreadIni};
-use crate::etw::{BlackBox, EtwFrames, EtwIrq, IFrameSource, IrqAuto, ReadyProbe};
+use crate::etw::{EtwFrames, EtwIrq, IFrameSource, IrqAuto, ReadyProbe};
 use crate::lf;
 use crate::native::INative;
 use crate::system::{deps, Autostart, BootGuard, Devices, LegacyImport, Maintenance, Store, Tweaks};
@@ -313,7 +313,7 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
     }
     crate::topo::game_mask::IRQ_SOURCE.set(Some(Arc::new(Devices::pinned_irqs)));
     EtwIrq::stop_orphan();
-    BlackBox::stop_orphan();
+    crate::etw::stop_orphan_recorder(); // sessions of the recorder removed in 1.17.4-test3, left by a killed older copy
     ReadyProbe::stop_orphan();
     crate::etw::thread_map::ThreadMapTrace::stop_orphan();
     EtwIrq::stop_orphan_sched();
@@ -569,7 +569,6 @@ pub fn clean_up() -> bool {
         f.dispose();
     }
     a.hub.irq.dispose();
-    a.hub.bbox.dispose();
     a.hub.waits.dispose();
     crate::etw::thread_map::ThreadMapTrace::global().stop();
     let d = DefenderGameExclusion::remove_all();

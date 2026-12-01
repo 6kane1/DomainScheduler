@@ -274,18 +274,22 @@ mod tests {
             }
         }
         keys.extend(["wakes", "takes the core", "waits for a lock", "calls"].map(String::from));
-        for f in ["etw/thread_map.rs", "ffi/thread_map.rs", "auto/top5.rs"] {
+        for f in ["etw/thread_map.rs", "ffi/thread_map.rs", "auto/top5.rs", "auto/diag.rs"] {
             keys.extend(literals(&std::fs::read_to_string(format!("{root}/src/{f}")).unwrap()));
         }
-        // 1.17.1: the all-threads block of the Game threads page.
         let home = std::fs::read_to_string(format!("{root}/src/ffi/pages/home.rs")).unwrap();
-        let (a, b) = (home.find("fn gt_all(").unwrap(), home.find("fn mask_on()").unwrap());
-        keys.extend(literals(&home[a..b]));
-        keys.push("Other threads".into());
         let other = std::fs::read_to_string(format!("{root}/src/ffi/pages/other.rs")).unwrap();
-        let a = other.find("(\"AllThreadsIdeal\"").unwrap();
-        keys.extend(literals(&other[a..a + other[a..].find('\n').unwrap()]));
-        assert!(keys.iter().any(|k| k.starts_with("All game threads: {0} threads")) && keys.iter().any(|k| k.starts_with("With Auto, every")));
+        // 1.17.4-test1: the Auto component switches too.
+        for k in ["AutoThreads", "Top5Prio", "Top5Ideal", "GameClassAbove", "AutoBg"] {
+            let a = other.find(&format!("(\"{k}\"")).unwrap();
+            keys.extend(literals(&other[a..a + other[a..].find('\n').unwrap()]));
+        }
+        // and the page lines of 1.17.4-test1
+        let (a, b) = (home.find("fn game_threads()").unwrap(), home.len());
+        keys.extend(literals(&home[a..b]).into_iter().filter(|k| k.starts_with("Preferred cores") || k.starts_with("Priorities are")));
+        let ctl = std::fs::read_to_string(format!("{root}/src/auto/controller.rs")).unwrap();
+        keys.extend(literals(&ctl).into_iter().filter(|k| k.contains("threads untouched") || k.starts_with("Background layer of Auto")));
+        assert!(keys.iter().any(|k| k.starts_with("Top-5: preferred cores")) && keys.iter().any(|k| k.starts_with("Each of the five threads")));
         assert!(keys.len() > 50, "only {} texts found: the scan is broken", keys.len());
         let missing: Vec<&String> = keys.iter().filter(|k| !ru.map.get(*k).is_some_and(|v| !v.trim().is_empty())).collect();
         assert!(missing.is_empty(), "no Russian text for: {missing:?}");

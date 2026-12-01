@@ -148,11 +148,21 @@ pub struct Rec {
     pub context: *const core::ffi::c_void,
 }
 
+/// 1.17.4-test1: every event the Toolbox's own sessions handed to a callback (each callback reads its record through
+/// [`rec`] once). One relaxed add per event; read by the session diagnostics (auto::diag) as events per second.
+pub static EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The events counted so far (see [`EVENTS`]).
+pub fn events() -> u64 {
+    EVENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reads the header fields of an EVENT_RECORD.
 ///
 /// # Safety
 /// `r` must be the EVENT_RECORD pointer ETW passes to the callback.
 pub unsafe fn rec(r: *const u8) -> Rec {
+    EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let flags: u16 = rd(r, 4);
     let cpu = if flags & 0x200 != 0 { rd::<u16>(r, 80) } else { rd::<u8>(r, 80) as u16 };
     Rec {
