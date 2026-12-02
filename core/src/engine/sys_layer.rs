@@ -24,6 +24,13 @@ struct St {
     mask: String,
     last_targets: i32,
     passes: i32,
+    /// 1.17.4-test2: processes another layer handles now (the strict profile while a game runs): left alone here.
+    yield_to: CiSet,
+    /// 1.17.4-test2: thread baselines are saved to the session once per process (strict profile: many threads).
+    batch: bool,
+    /// At most this many processes are taken in one pass (0 = no limit); the rest follow in the next passes. The
+    /// first pass of a big profile otherwise holds the worker for seconds while the game waits for its own rules.
+    batch_limit: usize,
 }
 
 /// `SysLayer`.
@@ -47,6 +54,9 @@ impl SysLayer {
                 mask: "auto".into(),
                 last_targets: 0,
                 passes: 0,
+                yield_to: CiSet::new(),
+                batch: false,
+                batch_limit: 0,
             }),
         }
     }
@@ -84,6 +94,42 @@ impl SysLayer {
         lock(&self.st).done.clear();
     }
 
+    /// 1.17.4-test2: the processes this layer has applied a preset to and that still run (for a targeted revert).
+    pub fn handled(&self) -> Vec<u32> {
+        lock(&self.st).done.keys().copied().collect()
+    }
+
+    /// 1.17.4-test2: forgets what was handled (after the caller reverted those processes).
+    pub fn forget(&self) {
+        let mut st = lock(&self.st);
+        st.done.clear();
+        st.refused.clear();
+    }
+
+    /// 1.17.4-test2: processes (exe names) this layer leaves to another layer until the list is cleared. A change
+    /// makes the next pass apply everything again.
+    pub fn set_yield_to(&self, exes: &[String]) {
+        let mut st = lock(&self.st);
+        let mut n = CiSet::new();
+        for e in exes {
+            n.ci_add(e);
+        }
+        if n.len() != st.yield_to.len() || n.iter().any(|e| !st.yield_to.ci_contains(&e.0)) {
+            st.yield_to = n;
+            st.done.clear();
+        }
+    }
+
+    /// See `St::batch_limit`.
+    pub fn set_batch_limit(&self, n: usize) {
+        lock(&self.st).batch_limit = n;
+    }
+
+    /// 1.17.4-test2: see `St::batch`.
+    pub fn set_batch(&self, on: bool) {
+        lock(&self.st).batch = on;
+    }
+
     fn signature(tids: &[u32]) -> u64 {
         let mut s = tids.to_vec();
         s.sort();
@@ -117,12 +163,18 @@ impl SysLayer {
             do_threads: true,
             sys: p.builtin,
             game: watched && !p.builtin,
+            batch_baselines: st.batch,
             ..Default::default()
         })
     }
 
     /// One pass; skip = the process Auto is laying out itself (0 = none). Returns how many processes were applied.
     pub fn pass(&self, skip: u32) -> i32 {
+        self.pass_skipping(skip, 0)
+    }
+
+    /// 1.17.4-test2: a pass that leaves two processes alone (the game and this program; 0 = none).
+    pub fn pass_skipping(&self, skip: u32, skip2: u32) -> i32 {
         let mut st = lock(&self.st);
         st.passes += 1;
         if self.e.reverts() != st.reverts {
@@ -139,7 +191,10 @@ impl SysLayer {
                     st.refused.retain(|p| procs.contains_key(p));
                     for (pid, pr) in procs {
                         let pid = *pid;
-                        if pid == 0 || pid == 4 || pid == skip || st.refused.contains(&pid) {
+                        if pid == 0 || pid == 4 || pid == skip || (skip2 != 0 && pid == skip2) || st.refused.contains(&pid) {
+                            continue;
+                        }
+                        if !st.yield_to.is_empty() && st.yield_to.ci_contains(&pr.0) {
                             continue;
                         }
                         let preset = match st.presets.ci_get(&pr.0) {
@@ -164,6 +219,9 @@ impl SysLayer {
                         let sig = Self::signature(tids.get(&pid).map(|v| v.as_slice()).unwrap_or(&[]));
                         if st.done.get(&pid) == Some(&sig) {
                             continue;
+                        }
+                        if st.batch_limit > 0 && list.len() >= st.batch_limit {
+                            continue; // left for the next pass
                         }
                         st.done.insert(pid, sig);
                         list.push(Target { pid, preset, options: o });

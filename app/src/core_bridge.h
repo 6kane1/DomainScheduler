@@ -23,6 +23,8 @@ public:
 	Args& Add(const char* key, double v);
 	/// A 64-bit mask as "0x..".
 	Args& Mask(const char* key, uint64_t v);
+	/// The key with a JSON text as it is (an object or array the caller built).
+	Args& Raw(const char* key, const std::string& jsonText);
 	/// The key with JSON null.
 	Args& Null(const char* key);
 	std::string Json() const { return "{" + body_ + "}"; }
@@ -84,6 +86,29 @@ inline uint64_t DevicesList() { return Start("devices_list"); }
 inline uint64_t DeviceFacts(int index) { return Start("device_facts", Args().Add("index", index)); }
 inline uint64_t DeviceWrite(int index, const std::string& lp, const std::string& prio) { return Start("device_write", Args().Add("index", index).Add("lp", lp).Add("prio", prio)); }
 
+// ---- the two core tools of the game (ffi/pages/opt.rs)
+inline json::Value Cores() { return Get("cores"); }
+inline json::Value CoresSet(const char* tool, bool on, uint64_t mask) { return Do("cores_set", Args().Add("tool", tool).Add("on", on).Mask("mask", mask)); }
+
+inline json::Value ProgramRules() { return Get("program_rules"); }
+inline json::Value ProgramRuleSet(const std::string& exe, uint64_t mask) { return Do("program_rule_set", Args().Add("exe", exe).Mask("mask", mask)); }
+inline void ProgramRuleRemove(const std::string& exe) { Do("program_rule_remove", Args().Add("exe", exe)); }
+
+inline json::Value Reserve() { return Get("reserve"); }
+
+inline uint64_t IrqCheck(int index) { return Start("irq_check", Args().Add("index", index)); }
+inline uint64_t IrqWriteAll(const std::string& itemsJson) { return Start("irq_write_all", Args().Raw("items", itemsJson)); }
+
+inline void OpenLog() { Do("open_log"); }
+
+inline json::Value Startup() { return Get("startup"); }
+inline json::Value StartupDo(const char* what, const std::string& id, bool on = false) { return Do(what, Args().Add("id", id).Add("on", on)); }
+
+inline json::Value Snapshots() { return Get("snapshots"); }
+inline json::Value SnapshotDo(const char* what, const std::string& name, const std::string& file = "") { return Do(what, Args().Add("name", name).Add("file", file)); }
+
+inline json::Value Journal() { return Get("journal"); }
+
 // ---- masks
 inline json::Value MasksStored() { return Get("masks_stored"); }
 inline Args MaskDraft(const std::string& spec, const std::string& irq, bool nosmt, bool nocore0, uint64_t add, uint64_t drop)
@@ -122,6 +147,15 @@ inline json::Value GpuProfileLoad() { return Do("gpu_profile_load"); }
 inline json::Value GpuProfileAtStart(bool confirmed, bool declined = false) { return Do("gpu_profile_at_start", Args().Add("confirmed", confirmed).Add("declined", declined)); }
 inline json::Value GpuProfileRename(const std::string& to) { return Do("gpu_profile_rename", Args().Add("to", to)); }
 inline json::Value GpuProfileDelete() { return Do("gpu_profile_delete"); }
+
+// ---- optimization (the two optimizers, the games and their profiles)
+inline json::Value Opt(const std::string& exe) { return Get("opt", Args().Add("exe", exe)); }
+inline json::Value OptPrograms() { return Get("opt_programs"); }
+inline void OptSys(bool on) { Do("opt_sys", Args().Add("on", on)); }
+inline json::Value OptGameAdd(const std::string& exe) { return Do("opt_game_add", Args().Add("exe", exe)); }
+inline void OptGameRemove(const std::string& exe) { Do("opt_game_remove", Args().Add("exe", exe)); }
+inline json::Value OptProfileSave(const std::string& profileJson) { return Do("opt_profile_save", Args().Raw("profile", profileJson)); }
+inline void OptProfileReset(const std::string& exe) { Do("opt_profile_reset", Args().Add("exe", exe)); }
 
 // ---- settings
 inline json::Value SettingsState() { return Get("settings"); }

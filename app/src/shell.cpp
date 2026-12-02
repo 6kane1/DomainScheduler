@@ -12,13 +12,14 @@ namespace {
 
 Shell* g_shell = nullptr;
 
-constexpr const char* kSections[] = {"Scheduler", "System", "Hardware", "Settings"};
+// The sections of the top bar (owner, 02.12.2026: the website's header instead of a page list at the side).
+constexpr const char* kSections[] = {"Cores", "System", "Settings"};
 
 std::string SectionTitle(const std::string& section)
 {
-	if (section == "Scheduler") return "DomainScheduler";
+	if (section == "Optimization") return L::T("Optimization");
+	if (section == "Cores") return L::T("Cores");
 	if (section == "System") return L::T("System");
-	if (section == "Hardware") return L::T("Hardware");
 	return L::T("Settings");
 }
 
@@ -46,31 +47,6 @@ void ArcTo(std::vector<ImVec2>& pts, ImVec2 a, ImVec2 b, float r, bool large, bo
 	}
 }
 
-/// The settings gear of the mockup: a ring with eight short rays, thin strokes (20x20 Uniform, scaled 0.75).
-void Gear(ImDrawList* dl, ImRect inner, ImU32 col)
-{
-	std::vector<std::vector<ImVec2>> figs;
-	std::vector<ImVec2> ring;
-	ring.emplace_back(10, 6.5f);
-	ArcTo(ring, ImVec2(10, 6.5f), ImVec2(9.99f, 6.5f), 3.5f, true, true);
-	figs.push_back(ring);
-	const float rays[8][4] = {{10, 0.5f, 10, 3.5f}, {10, 16.5f, 10, 19.5f}, {0.5f, 10, 3.5f, 10}, {16.5f, 10, 19.5f, 10},
-	                          {3.3f, 3.3f, 5.4f, 5.4f}, {14.6f, 14.6f, 16.7f, 16.7f}, {3.3f, 16.7f, 5.4f, 14.6f}, {14.6f, 5.4f, 16.7f, 3.3f}};
-	for (const auto& r : rays) figs.push_back({ImVec2(r[0], r[1]), ImVec2(r[2], r[3])});
-	// Stretch.Uniform into 20x20 minus the 1.4 pen, then the 0.75 layout scale (the pen scales too).
-	ImVec2 mn(1e9f, 1e9f), mx(-1e9f, -1e9f);
-	for (auto& f : figs)
-		for (ImVec2 p : f) { mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); }
-	float sc = std::min((20 - 1.4f) / (mx.x - mn.x), (20 - 1.4f) / (mx.y - mn.y));
-	ImVec2 off((20 - (mx.x - mn.x) * sc) / 2 - mn.x * sc, (20 - (mx.y - mn.y) * sc) / 2 - mn.y * sc);
-	ImVec2 o(std::round(inner.GetCenter().x - ui::S(7.5f)), std::round(inner.GetCenter().y - ui::S(7.5f)));
-	for (auto& f : figs)
-	{
-		std::vector<ImVec2> pts;
-		for (ImVec2 p : f) pts.push_back(o + ImVec2(ui::S((off.x + p.x * sc) * 0.75f), ui::S((off.y + p.y * sc) * 0.75f)));
-		dl->AddPolyline(pts.data(), (int)pts.size(), col, ImDrawFlags_None, ui::S(1.4f * 0.75f));
-	}
-}
 
 /// The undo arrow of the simple footer: "M1,2 L1,7 L6,7 M1.5,7 A6,6 0 1 1 3.2,10.8", 14x14 Uniform, pen 1.6.
 void UndoIcon(ImDrawList* dl, ImVec2 o, ImU32 col)
@@ -107,7 +83,7 @@ Shell::Shell(HWND hwnd) : hwnd_(hwnd)
 	facts_ = core::TakeJson(dos_facts());
 	Texts();
 	Show(0);
-	SetSimple(!core::SettingBool("Advanced"), false);
+	SetSimple(false, false);   // one layout only: the top bar with the sections
 	OnCoreChanged();
 	Refresh();
 }
@@ -413,7 +389,7 @@ void Shell::Pill()
 		dotColor_ = color;
 		haloColor_ = s == 2 ? "AccentSoft" : "None";
 		wordColor_ = s == 0 ? "Dim" : color;
-		pillWord_ = ui::Spaced(s == 1 ? L::T("Waiting for the game") : s == 2 ? L::T("Working") : s == 3 ? L::T("Putting things back") : s == 4 ? L::T("Error") : L::T("turned off"));
+		pillWord_ = s == 1 ? L::T("Waiting for the game") : s == 2 ? L::T("Working") : s == 3 ? L::T("Putting things back") : s == 4 ? L::T("Error") : L::T("Off");
 		pillLine_ = s == 2 ? "AccentLine" : "Line";
 		if (s == 2) activeSince_ = NowSec();
 	}
@@ -570,235 +546,31 @@ void Shell::Draw()
 
 void Shell::DrawHeader(ImRect r)
 {
+	// The reference's top bar: the mark, "Toolbox" and the version; the three views in the middle; search and
+	// settings at the right, then the window buttons.
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	ui::DrawEdges(dl, r, ui::C("Line"), ui::Thick(0, 0, 0, 1));
 	float line = std::max(1.0f, std::round(ui::S(1)));
-	float cy = r.Min.y + (r.GetHeight() - line) / 2;   // the items are centred in the row above the line
-	// ---- brand: the logo, then "DOMAIN OS TOOLBOX" (spaced, invariant culture), mono 12.5 SemiBold Strong.
+	float cy = r.Min.y + (r.GetHeight() - line) / 2;
 	float x = r.Min.x + ui::S(16);
 	chrome::Logo(dl, ImVec2(std::round(x), std::round(cy - ui::S(9))), 18);
-	x += ui::S(18) + ui::S(12);
-	std::string brand = ui::Spaced("Domain OS Toolbox", true);
-	ImVec2 bs = ui::Measure(ui::Face::Mono, ui::Weight::Semi, 12.5f, brand);
-	ui::TextAt(dl, ImVec2(x, cy - bs.y / 2), ui::Face::Mono, ui::Weight::Semi, 12.5f, ui::C("Strong"), brand);
-	x += bs.x;
-	// ---- the right side, from the right edge: caption buttons, gear, mode switch, back.
+	x += ui::S(18) + ui::S(10);
+	ImVec2 bs = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 13, "Toolbox");
+	ui::TextAt(dl, ImVec2(x, cy - bs.y / 2), ui::Face::Ui, ui::Weight::Medium, 13, ui::C("Strong"), "Toolbox");
+	x += bs.x + ui::S(10);
+	std::string ver = facts_["version"].Str();
+	ImVec2 vs = ui::LblSize(ver, 10, 0.08f);
+	ui::LblAt(dl, ImVec2(x, cy - vs.y / 2 + ui::S(1)), ver, ui::C("Faint"), 10, 0.08f, ui::Weight::Normal);
+	x += vs.x;
 	float capW = std::round(ui::S(44));
 	float right = r.Max.x - 3 * capW;
 	chrome::CapButton(hwnd_, chrome::Cap::Minimize, ImVec2(right, r.Min.y), L::T("Minimize"));
 	chrome::CapButton(hwnd_, chrome::Cap::Maximize, ImVec2(right + capW, r.Min.y), Maximized() ? L::T("Restore") : L::T("Maximize"));
 	chrome::CapButton(hwnd_, chrome::Cap::Close, ImVec2(right + 2 * capW, r.Min.y), L::T("Close to the tray"));
-	right -= ui::S(10);   // the caption buttons' Margin left 10
-	// gear: 32 x 30, no padding
-	{
-		ui::ButtonStyle gs;
-		gs.width = 32;
-		gs.height = 30;
-		gs.padding = ui::Thick(0);
-		gs.margin = ui::Thick(0);
-		gs.fg = "Silver";
-		gs.tip = nullptr;
-		float gx = right - std::round(ui::S(32));
-		ImGui::SetCursorScreenPos(ImVec2(gx, std::round(cy - ui::S(15))));
-		bool clicked = ui::ButtonCustom("##gear", ImVec2(15, 15), gs, [&](ImRect in, bool) { Gear(dl, in, ui::C("Silver")); });
-		ui::Tip(L::T("Settings"));
-		chrome::AddHit(ui::LastRect());
-		if (clicked)
-		{
-			if (simple_) ShowSimpleSettings(!simpleSettings_);
-			else ShowPage(PageId::Settings);
-		}
-		right = gx;
-	}
-	// mode: the switch (26x14, margin right 9) and "Advanced mode"; padding 10,0,12,0, margin right 8, Silver.
-	{
-		std::string modeText = L::T("Advanced mode");
-		ImVec2 ts = ui::Measure(ui::Face::Ui, ui::Weight::Normal, ui::FsBody, modeText);
-		float content = ui::S(26) + ui::S(9) + ts.x;
-		float w = std::round(content + ui::S(10) + ui::S(12));
-		right -= ui::S(8);
-		float mx = right - w;
-		ui::ButtonStyle ms;
-		ms.height = 30;
-		ms.padding = ui::Thick(10, 0, 12, 0);
-		ms.margin = ui::Thick(0);
-		ms.fg = "Silver";
-		ImGui::SetCursorScreenPos(ImVec2(mx, std::round(cy - ui::S(15))));
-		bool simple = simple_;
-		bool clicked = ui::ButtonCustom("##mode", ImVec2(content / ui::Dpi(), ts.y / ui::Dpi()), ms, [&](ImRect in, bool) {
-			float sy = std::round(in.GetCenter().y - ui::S(7));
-			ImRect sw(ImVec2(std::round(in.Min.x), sy), ImVec2(std::round(in.Min.x + ui::S(26)), sy + std::round(ui::S(14))));
-			ui::DrawBorder(dl, sw, 0, ui::C(simple ? "Dim" : "Accent"), 1, 2);
-			float kb = std::max(1.0f, std::round(ui::S(1)));
-			float kx = simple ? sw.Min.x + kb + ui::S(2) : sw.Max.x - kb - ui::S(2) - ui::S(8);
-			float ky = std::round(sw.GetCenter().y - ui::S(4));
-			dl->AddRectFilled(ImVec2(std::round(kx), ky), ImVec2(std::round(kx + ui::S(8)), ky + std::round(ui::S(8))), ui::C(simple ? "Dim" : "Accent"));
-			ui::TextAt(dl, ImVec2(in.Min.x + ui::S(35), in.GetCenter().y - ts.y / 2), ui::Face::Ui, ui::Weight::Normal, ui::FsBody, ui::C("Silver"), modeText);
-		});
-		ui::Tip(simple_ ? L::T("Advanced mode") : L::T("Simple mode"));
-		chrome::AddHit(ui::LastRect());
-		if (clicked) SetSimple(!simple_);
-		right = mx;
-	}
-	// back: only in the simple settings
-	if (simple_ && simpleSettings_)
-	{
-		std::string t = "\xE2\x86\x90 " + L::T("Back");
-		ImVec2 ts = ui::Measure(ui::Face::Ui, ui::Weight::Normal, ui::FsBody, t);
-		float w = std::round(ts.x + ui::S(24));
-		right -= ui::S(8);
-		float bx = right - w;
-		ui::ButtonStyle bs2;
-		bs2.height = 30;
-		bs2.margin = ui::Thick(0);
-		ImGui::SetCursorScreenPos(ImVec2(bx, std::round(cy - ui::S(15))));
-		bool clicked = ui::Button(t + "##back", bs2);
-		chrome::AddHit(ui::LastRect());
-		if (clicked) ShowSimpleSettings(false);
-		right = bx;
-	}
-	// ---- crumb (advanced only): "ADVANCED  /  " Dim, then the page title in Accent; margin left 28.
-	if (!simple_)
-	{
-		x += ui::S(28);
-		std::vector<ui::Run> runs(2);
-		runs[0].text = ui::Spaced(L::T("Advanced")) + "  /  ";
-		runs[0].brush = "Dim";
-		runs[0].face = ui::Face::Mono;
-		runs[0].weight = ui::Weight::Semi;
-		runs[1].text = ui::Spaced(pages_[(size_t)current_]->Title());
-		runs[1].brush = "Accent";
-		runs[1].face = ui::Face::Mono;
-		runs[1].weight = ui::Weight::Semi;
-		ImVec2 cs = ui::MeasureRuns(runs, ui::FsSmall);
-		ImGui::SetCursorScreenPos(ImVec2(x, cy - cs.y / 2));
-		ui::Runs(runs, ui::FsSmall, {}, 100000);
-		x += cs.x;
-	}
-	// ---- status pill: "OPTIMIZATION WORKING | 00:42:17" in the star column (margin 22,0,12,0, left).
-	{
-		float px0 = x + ui::S(22), px1 = right - ui::S(12);
-		std::vector<ui::Run> runs(4);
-		runs[0].text = ui::Spaced(L::T("Optimization")) + " ";
-		runs[0].brush = "Dim";
-		runs[1].text = pillWord_;
-		runs[1].brush = wordColor_;
-		runs[1].weight = ui::Weight::Semi;
-		runs[2].text = pillSep_;
-		runs[2].brush = "Faint";
-		runs[3].text = pillTime_;
-		runs[3].brush = "Silver";
-		for (auto& rr : runs)
-		{
-			rr.face = ui::Face::Mono;
-			if (rr.weight == ui::Weight::Normal) rr.weight = ui::Weight::Medium;
-		}
-		ImVec2 ts = ui::MeasureRuns(runs, ui::FsSmall);
-		float bw = std::max(1.0f, std::round(ui::S(1)));
-		float inH = std::max(ui::S(13), ts.y);
-		float h = std::round(inH + ui::S(10) + 2 * bw);
-		float w = std::round(bw + ui::S(10) + ui::S(13) + ui::S(8) + ts.x + ui::S(12) + bw);
-		if (px1 > px0 + ui::S(40))
-		{
-			w = std::min(w, px1 - px0);
-			ImRect pr(ImVec2(std::round(px0), std::round(cy - h / 2)), ImVec2(std::round(px0 + w), std::round(cy - h / 2) + h));
-			ui::DrawBorder(dl, pr, 0, ui::C(pillLine_), 1, 3);
-			float hx = pr.Min.x + bw + ui::S(10);
-			float hy = std::round(pr.GetCenter().y - ui::S(6.5f));
-			ImRect halo(ImVec2(std::round(hx), hy), ImVec2(std::round(hx + ui::S(13)), hy + std::round(ui::S(13))));
-			dl->AddRectFilled(halo.Min, halo.Max, ui::C(haloColor_));
-			ImVec2 dc = halo.GetCenter();
-			float d = std::round(ui::S(7));
-			ImVec2 d0(std::round(dc.x - d / 2), std::round(dc.y - d / 2));
-			dl->AddRectFilled(d0, d0 + ImVec2(d, d), ui::C(dotColor_));
-			float tx = halo.Max.x + ui::S(8);
-			ImGui::SetCursorScreenPos(ImVec2(tx, pr.GetCenter().y - ts.y / 2));
-			ui::Runs(runs, ui::FsSmall, {}, std::max(0.0f, (pr.Max.x - bw - ui::S(12) - tx) / ui::Dpi()));
-			ui::TipRect(pr, pillTip_, ImGui::GetID("##pill"));
-		}
-	}
+	DrawTopTools(r, x, right - ui::S(12));
 }
 
-void Shell::DrawAdvanced(ImRect r)
-{
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	// Native-only: in a window narrower than the start size (1340 DIP) the page list and the right column give up
-	// some width (216 -> 180, 288 -> 240 at 1000 DIP and below), so the page keeps room for names.
-	float wide = std::clamp((r.GetWidth() / ui::Dpi() - 1000.0f) / 340.0f, 0.0f, 1.0f);
-	float sideW = std::round(ui::S(180 + 36 * wide)), rightW = std::round(ui::S(240 + 48 * wide));
-	if (pages_[(size_t)current_]->Wide()) rightW = 0;   // native-only: a wide page (Thread map) takes the right column
-	ImRect side(r.Min, ImVec2(r.Min.x + sideW, r.Max.y));
-	ImRect rightCol(ImVec2(r.Max.x - rightW, r.Min.y), r.Max);
-	ImRect page(ImVec2(side.Max.x, r.Min.y), ImVec2(rightCol.Min.x, r.Max.y));
-	float line = std::max(1.0f, std::round(ui::S(1)));
-	// ---- the page list with the machine at the bottom
-	ui::DrawEdges(dl, side, ui::C("Line"), ui::Thick(0, 0, 1, 0));
-	{
-		ui::TextStyle fs;
-		fs.size = ui::FsSmall * 0.95f;
-		fs.brush = "Dim";
-		fs.face = ui::Face::Mono;
-		fs.wrap = true;
-		fs.lineHeight = ui::FsSmall * 1.6f;
-		float fx0 = side.Min.x + ui::S(18), fx1 = side.Max.x - line - ui::S(14);
-		// Measure: the same wrap the text uses.
-		float px = ui::FontPx(ui::Face::Mono, fs.size);
-		float lh = std::max(ui::S(fs.lineHeight), px);
-		ImFont* f = ui::Font(ui::Face::Mono, ui::Weight::Normal);
-		int lines = 0;
-		size_t start = 0;
-		while (true)
-		{
-			size_t nl = foot_.find('\n', start);
-			std::string part = foot_.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
-			const char* b = part.c_str();
-			const char* e = b + part.size();
-			if (b == e) lines++;
-			while (b < e)
-			{
-				const char* brk = f->CalcWordWrapPosition(px, b, e, fx1 - fx0);
-				if (brk == b) brk = b + 1;
-				lines++;
-				b = brk;
-				while (b < e && *b == ' ') b++;
-			}
-			if (nl == std::string::npos) break;
-			start = nl + 1;
-		}
-		float footH = ui::S(10) + lh * (float)lines + ui::S(14);
-		ImRect foot(ImVec2(side.Min.x, side.Max.y - footH), ImVec2(side.Max.x - line, side.Max.y));
-		ImGui::SetCursorScreenPos(ImVec2(fx0, foot.Min.y + ui::S(10)));
-		{
-			ui::Box b(fx0, fx1);
-			ui::TextEx(foot_, fs);
-		}
-		DrawNav(ImRect(side.Min, ImVec2(side.Max.x - line, foot.Min.y)));
-	}
-	// ---- the page: padding 20,14,20,8
-	DrawPage(ImRect(page.Min + ui::S(20, 14), page.Max - ui::S(20, 8)));
-	// ---- the right column: Panel, a line at the left, padding 16,14,12,12
-	if (rightW <= 0) return;
-	dl->AddRectFilled(rightCol.Min, rightCol.Max, ui::C("Panel"));
-	ui::DrawEdges(dl, rightCol, ui::C("Line"), ui::Thick(1, 0, 0, 0));
-	ImRect in(rightCol.Min + ImVec2(line + ui::S(16), ui::S(14)), rightCol.Max - ui::S(12, 12));
-	float used = 0;
-	if (std::string(pages_[(size_t)current_]->Section()) == "Scheduler") DrawStatus(in, used);
-	ImRect sys(ImVec2(in.Min.x, in.Min.y + used), in.Max);
-	if (sys.GetHeight() > 1 && sysAdv_)
-	{
-		ImGui::SetCursorScreenPos(sys.Min);
-		ImGui::BeginChild("##sysadv", sys.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		try
-		{
-			sysAdv_->Draw(ImRect(sys.Min, sys.Max));
-		}
-		catch (const std::exception& ex)
-		{
-			core::Log(L::F("Error: {0}", {ex.what()}), core::Sev::Error);
-		}
-		ImGui::EndChild();
-	}
-}
+void Shell::DrawAdvanced(ImRect r) { DrawTools(r); }
 
 void Shell::DrawStatus(ImRect r, float& usedH)
 {

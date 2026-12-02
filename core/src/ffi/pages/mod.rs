@@ -5,6 +5,7 @@
 
 mod home;
 mod hw;
+mod opt;
 mod other;
 
 pub use hw::parse_plans as hw_parse_plans;
@@ -152,10 +153,18 @@ pub fn shell_state() -> Value {
     let applied = a.applied_at();
     let now = DateTime::utc_now();
     let age = if applied == DateTime::MIN || applied > now { -1.0 } else { (now - applied).total_seconds() };
-    let threads = if a.top5_mode() { a.dynamic().view().len() } else { a.plan_view().iter().filter(|p| p.4).count() };
+    let threads = if a.top5_mode() || a.rules_mode() { a.threads_view().len() } else { a.plan_view().iter().filter(|p| p.4).count() };
+    // The header shows one state for both optimizers: with the game optimizer idle, the system one alone still
+    // waits for a game (1) or works (2).
+    let mut shown = st as i32;
+    if st == AutoState::Idle && h.strict_enabled() {
+        shown = if h.strict.active() { 2 } else { 1 };
+    }
     json!({
-        "state": st as i32,
+        "state": shown,
         "on": a.on(),
+        "sys_on": h.strict_enabled(),
+        "version": AppVersion::display(),
         "button_enabled": a.button_enabled(),
         "applied_age_s": age,
         "status": a.status(),
@@ -211,13 +220,13 @@ fn unknown(name: &str) -> Value {
 }
 
 pub fn get(name: &str, a: &Value) -> Value {
-    home::get(name, a).or_else(|| hw::get(name, a)).or_else(|| other::get(name, a)).unwrap_or_else(|| unknown(name))
+    home::get(name, a).or_else(|| opt::get(name, a)).or_else(|| hw::get(name, a)).or_else(|| other::get(name, a)).unwrap_or_else(|| unknown(name))
 }
 
 pub fn do_(name: &str, a: &Value) -> Value {
-    home::do_(name, a).or_else(|| hw::do_(name, a)).or_else(|| other::do_(name, a)).unwrap_or_else(|| unknown(name))
+    home::do_(name, a).or_else(|| opt::do_(name, a)).or_else(|| hw::do_(name, a)).or_else(|| other::do_(name, a)).unwrap_or_else(|| unknown(name))
 }
 
 pub fn start(name: &str, a: Arc<Value>) -> u64 {
-    home::start(name, &a).or_else(|| hw::start(name, &a)).or_else(|| other::start(name, &a)).unwrap_or(0)
+    home::start(name, &a).or_else(|| opt::start(name, &a)).or_else(|| hw::start(name, &a)).or_else(|| other::start(name, &a)).unwrap_or(0)
 }

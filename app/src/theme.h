@@ -26,14 +26,18 @@ ImU32 Fade(ImU32 c, float opacity);
 
 // ---- metrics (Ui.cs); font sizes are WPF em sizes in DIP: Pt(x) = x * 96 / 72
 constexpr float Pt(float pt) { return pt * 96.0f / 72.0f; }
-constexpr float FsSmall = Pt(8.5f);
-constexpr float FsNote = Pt(8.75f);
-constexpr float FsBody = Pt(10.0f);
+// The reference's sizes in DIP: labels 10, notes 11, controls 12, text 13.
+constexpr float FsLbl = 10.0f;
+constexpr float FsSmall = 10.5f;
+constexpr float FsNote = 11.5f;
+constexpr float FsBody = 13.0f;
 constexpr float FsHero = Pt(48.0f);
 constexpr float RowH = 32.0f;
 constexpr float Gap = 12.0f;
 constexpr float IconScale = 0.46f;
-constexpr float Radius = 4.0f;
+constexpr float Radius = 8.0f;     // panels (--r4)
+constexpr float RadiusCtl = 6.0f;  // buttons, fields (--r3)
+constexpr float RadiusSm = 4.0f;   // small boxes (--r2)
 
 struct Thick {
 	float l = 0, t = 0, r = 0, b = 0;
@@ -48,6 +52,7 @@ constexpr Thick MRow{0, 0, 0, 6};
 
 // ---- fonts (embedded Inter and JetBrains Mono, SIL OFL; Segoe UI / Segoe UI Symbol merged in as the fallback
 // for glyphs the two do not have, like WPF's font fallback)
+/// Ui: Golos Text. Mono: JetBrains Mono (labels, numbers, states).
 enum class Face { Ui, Mono };
 enum class Weight { Normal, Medium, Semi };
 /// The ImGui font for a face and weight.

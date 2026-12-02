@@ -25,40 +25,45 @@ struct Entry {
 #define RGB_(r, g, b) IM_COL32(r, g, b, 255)
 #define ARGB_(a, r, g, b) IM_COL32(r, g, b, a)
 const Entry kPalette[] = {
-	{"Bg", RGB_(6, 6, 8)},
-	{"Pop", RGB_(19, 20, 25)},
-	{"Ink", RGB_(42, 24, 32)},
-	{"Panel", ARGB_(190, 18, 17, 24)},   // 27.11.2026: translucent so the Aurora background shows through
-	{"Panel2", ARGB_(10, 255, 255, 255)},
-	{"Well", ARGB_(90, 0, 0, 0)},
-	{"Line", RGB_(34, 35, 42)},
-	{"Line2", RGB_(23, 24, 29)},
-	{"Hover", ARGB_(14, 244, 182, 203)},
-	{"Sel", ARGB_(30, 244, 182, 203)},
-	{"Strong", RGB_(230, 232, 236)},
-	{"Text", RGB_(201, 206, 214)},
-	{"Dim", RGB_(125, 131, 141)},
-	{"Faint", RGB_(93, 99, 108)},
-	{"Silver", RGB_(201, 206, 214)},
-	{"Steel", RGB_(143, 147, 160)},
-	{"Accent", RGB_(244, 182, 203)},
-	{"AccentText", RGB_(247, 198, 214)},
-	{"AccentSoft", ARGB_(33, 244, 182, 203)},
-	{"AccentLine", ARGB_(90, 244, 182, 203)},
-	{"Bracket", ARGB_(204, 244, 182, 203)},
-	{"On", RGB_(244, 182, 203)},
+	// The owner's reference v6 (02.12.2026): near-black surfaces, hairlines of white at low opacity, zinc greys for
+	// text, the project's rose as the only accent. Names in comments are the reference's tokens.
+	{"Bg", RGB_(8, 8, 10)},                  // --bg
+	{"Pop", RGB_(20, 20, 23)},               // --raise
+	{"Ink", RGB_(11, 11, 12)},               // --ink (text on the accent and on white)
+	{"Panel", RGB_(16, 16, 19)},             // --panel
+	{"Panel2", RGB_(15, 15, 18)},            // --panel2
+	{"Well", RGB_(12, 12, 14)},              // --field
+	{"Line", ARGB_(18, 255, 255, 255)},      // --line  .07
+	{"Line2", ARGB_(33, 255, 255, 255)},     // --line2 .13
+	{"Hover", RGB_(15, 15, 18)},
+	{"Sel", RGB_(16, 16, 19)},
+	{"Strong", RGB_(244, 244, 245)},         // --t1
+	{"Text", RGB_(161, 161, 170)},           // --t2
+	{"Dim", RGB_(139, 139, 148)},            // --t3
+	{"Faint", RGB_(82, 82, 91)},             // --t4
+	{"Silver", RGB_(161, 161, 170)},
+	{"Steel", RGB_(139, 139, 148)},
+	{"Accent", RGB_(244, 182, 203)},         // the project's rose
+	{"AccentText", RGB_(244, 182, 203)},
+	{"AccentSoft", ARGB_(36, 244, 182, 203)},
+	{"AccentLine", ARGB_(110, 244, 182, 203)},
+	{"Bracket", ARGB_(0, 244, 182, 203)},
+	{"On", RGB_(244, 244, 245)},
 	{"Warn", RGB_(232, 194, 122)},
-	{"WarnSoft", ARGB_(22, 232, 194, 122)},
-	{"WarnLine", ARGB_(64, 232, 194, 122)},
+	{"WarnSoft", ARGB_(26, 232, 194, 122)},
+	{"WarnLine", ARGB_(80, 232, 194, 122)},
 	{"Error", RGB_(239, 138, 138)},
 	{"CloseHover", RGB_(122, 46, 54)},
-	{"Game", ARGB_(92, 244, 182, 203)},
-	{"NonGame", ARGB_(56, 143, 147, 160)},
+	{"Game", RGB_(244, 244, 245)},
+	{"NonGame", ARGB_(60, 139, 139, 148)},
 	{"Irq", RGB_(232, 194, 122)},
-	{"Overlay", ARGB_(200, 6, 6, 8)},
+	{"Overlay", ARGB_(190, 0, 0, 0)},
 	{"None", ARGB_(0, 0, 0, 0)},
-	{"HazePink", ARGB_(33, 244, 182, 203)},
-	{"HazeSilver", ARGB_(26, 190, 198, 214)},
+	{"HazePink", ARGB_(0, 244, 182, 203)},
+	{"HazeSilver", ARGB_(0, 190, 198, 214)},
+	{"Hair", ARGB_(13, 255, 255, 255)},      // --hair  .05
+	{"Edge", RGB_(63, 63, 70)},              // --edge
+	{"T5", RGB_(39, 39, 42)},                // --t5
 };
 #undef RGB_
 #undef ARGB_
@@ -223,7 +228,7 @@ void ApplyTheme()
 	io.LogFilename = nullptr;
 	// The Mono family is "JetBrains Mono, Inter, Consolas": Inter covers the narrow spaces of the captions.
 	// Inter is "Inter, <language fonts>, Segoe UI". Segoe UI Symbol covers the rest (arrows, check marks).
-	Blob inter[3] = {Resource(L"INTER_REGULAR"), Resource(L"INTER_MEDIUM"), Resource(L"INTER_SEMIBOLD")};
+	Blob inter[3] = {Resource(L"GOLOS_REGULAR"), Resource(L"GOLOS_MEDIUM"), Resource(L"GOLOS_SEMIBOLD")};   // the UI face: Golos Text
 	Blob mono[3] = {Resource(L"MONO_REGULAR"), Resource(L"MONO_MEDIUM"), Resource(L"MONO_SEMIBOLD")};
 	Blob segoe = SystemFont(L"segoeui.ttf");
 	Blob symbol = SystemFont(L"seguisym.ttf");

@@ -1,4 +1,9 @@
 #include "tray.h"
+#include "tray_panel.h"
+#include "core.h"
+#include "core_bridge.h"
+#include "dos_core.h"
+#include "json.h"
 
 #include <shellapi.h>
 
@@ -9,7 +14,6 @@
 
 namespace {
 constexpr UINT kId = 1;
-constexpr UINT kOpen = 1001, kExit = 1002;
 const wchar_t* kText = L"Domain OS Toolbox";
 
 void Copy(wchar_t* dst, size_t cap, const std::wstring& s)
@@ -74,18 +78,10 @@ void Tray::Info(const std::string& text) { Balloon(text, NIIF_INFO); }
 
 void Tray::Menu()
 {
-	HMENU m = CreatePopupMenu();
-	if (m == nullptr) return;
-	AppendMenuW(m, MF_STRING, kOpen, ui::Wide(L::T("Open")).c_str());
-	AppendMenuW(m, MF_STRING, kExit, ui::Wide(L::T("Exit")).c_str());
+	// The panel in the look of the tools view (tray_panel.cpp): the session, both optimizers, Open / Put all back / Exit.
 	POINT pt;
 	GetCursorPos(&pt);
-	SetForegroundWindow(hwnd_);
-	UINT cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd_, nullptr);
-	PostMessageW(hwnd_, WM_NULL, 0, 0);
-	DestroyMenu(m);
-	if (cmd == kOpen && open_) open_();
-	else if (cmd == kExit && exit_) exit_();
+	traypanel::Show(hwnd_, pt, open_, exit_);
 }
 
 bool Tray::Handle(UINT msg, WPARAM wp, LPARAM lp)
@@ -101,6 +97,7 @@ bool Tray::Handle(UINT msg, WPARAM wp, LPARAM lp)
 	case WM_LBUTTONDBLCLK:
 		if (open_) open_();
 		break;
+	case WM_LBUTTONUP:
 	case WM_RBUTTONUP:
 		Menu();
 		break;

@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-![Domain OS Toolbox: Auto finds the game, places its busiest threads and shows frame times live](docs/media/toolbox-en.gif)
+![Domain OS Toolbox 2.0.0: the list of tools and the thread rules of a game](docs/media/toolbox-en.png)
 
 **Website:** [6kane1.github.io/DomainOS](https://6kane1.github.io/DomainOS/) · **Guides:** [CS2 stutters](https://6kane1.github.io/DomainOS/guide-cs2-stutter.html) · [1% low and 0.1% low](https://6kane1.github.io/DomainOS/guide-1-percent-low.html) · [DPC latency](https://6kane1.github.io/DomainOS/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
 
@@ -27,16 +27,18 @@ storage, the command-line switches and the scheduled task of the C# Toolbox 1.16
 
 ## What it does
 
-- **One-button Auto mode.** Finds a game from your watchlist, picks cores for it (cache-aware on
-  dual-CCD X3D and hybrid P/E CPUs), raises its priority class to Above normal, gives its key
-  threads a preferred core each and lowers background programs.
-- **Dynamic Top-5.** The five busiest threads of the game are re-ranked every second and moved
-  between cores and priorities as the load changes. (The older "role plan" mode was removed in
-  1.16.0 Test 1.9: in the developer's measurements it only made things worse.)
-- **Watchlist and denylist.** Only programs you mark are tuned. System-critical processes and
-  anti-cheat software are never opened or changed.
-- **Background layer.** While a watched game runs, other programs get Below-normal priority,
-  lowest I/O priority, low memory priority, EcoQoS and (where it makes sense) the non-game cores.
+- **One-button Auto mode, nothing to set up.** A game the rules know (CS2, Dota 2) is recognised by its process name
+  as soon as it runs. Its threads get the priority their rule names: `MainThrd` two steps up, `GlobPool` and
+  `D3D11RenderThread` one step up, the threads of `embree3.dll` and `phonon.dll` two steps down, of `video64.dll` one
+  step down. The first rule that fits wins; the rules are applied again every 2 seconds. The game's power-saving mode
+  is switched off. The game's priority class, cores and preferred cores are not changed.
+- **Background layer, always on with Auto.** While Auto handles a game, other programs get Below-normal priority,
+  lowest I/O priority, low memory priority and EcoQoS. Audio, voice, streaming, VR, launchers and Explorer are never
+  touched. Everything goes back when the game ends.
+- **Two optional switches in Settings, both off by default:** the driver latency watch (drivers that took 1 ms or
+  more go to the log; nothing is changed) and "Optimization (testing)", which lowers threads of Windows itself (dwm,
+  Explorer, svchost, input programs and others) while a game runs.
+- System-critical processes and anti-cheat software are never opened or changed.
 - **Built-in presets** for Windows components and common background apps; your own presets with
   import, export and profiles.
 - **Core masks** with a visual CPU map, interrupt-aware refinement and optional core reservation.
@@ -70,36 +72,8 @@ priority, EcoQoS). Nothing leaves the machine.
 ## Quick start
 
 1. Run `DomainScheduler.exe`.
-2. Make sure your game is on the watchlist (`cs2.exe` is there by default; add others on the
-   **Processes** or **Settings** page).
-3. Press **Turn on** and start the game. Keep it in the foreground for a few seconds.
-4. To undo everything: **Turn off**, **Revert**, or exit from the tray icon.
-
-## Recommended settings by CPU
-
-The defaults are meant to be safe. Auto picks the mask by itself; the table shows what it picks
-and what is worth trying by hand.
-
-| CPU | What Auto does | Worth trying | Expectation |
-|---|---|---|---|
-| **Dual-CCD X3D** — 7900X3D, 7950X3D, 9900X3D, 9950X3D | Game on the big-cache CCD (`vcache`), background on the other CCD | Core reservation of the non-game CCD (Masks page, needs a reboot) — only after you have measured the default | The CPU family with the most to gain |
-| **Intel hybrid** — 12th–14th gen, Core Ultra | Game on P-cores (`pcores`), background on E-cores | `nosmt` (one thread per P-core) — test both | Usually noticeable on lows when background load is real |
-| **Single-CCD X3D** — 5800X3D, 7800X3D, 9800X3D | Nothing to split: mask `auto`, threads spread over physical cores, background lowered | `nocore0` | Small; mostly from the background layer |
-| **Ryzen with two equal CCDs** — 5900X, 5950X, 7900X, 7950X, 9900X, 9950X | No automatic split (the caches are equal) | Mask `ccd0` or `ccd1` by hand to keep the game inside one CCD — test both | Depends on the game; can go either way |
-| **Ordinary single-domain CPUs** — Ryzen 5600 / 5700X / 7600 / 7700, Intel up to 11th gen | Mask `auto`, priorities, background lowered | `nocore0` on 8+ cores | Small; do not expect much |
-| **Fewer than 6 cores** | Priorities and background only; the mask is never cut below 4 logical processors | Leave the defaults | Often none: there is no spare core to move work to |
-| **More than 64 logical processors or several processor groups** | Works in group 0 only; no split, no reservation | — | Not a target platform |
-
-Settings that apply to every CPU:
-
-| Setting | Recommendation |
-|---|---|
-| Auto | **On** — this is the main mode |
-| Built-in system presets, background layer (`BgOn`), warm-up | **On** (default) |
-| Thread CPU Sets (hard limit of a thread to one core) | **Off**. Free migration is usually better |
-| SMT / Hyper-Threading | Leave **enabled** in the BIOS; use `nosmt` in the mask if you want to test without it |
-| Feature flags | Device policy write and GPU overclocking **open** since 1.16.0 (both ask before writing); timer resolution, live DPC/ISR flag and soft close **closed** unless you know why you need one |
-| Heat policy in presets | `none` |
+2. Press **Turn on** and start the game.
+3. To undo everything: **Turn off**, **Revert**, or exit from the tray icon.
 
 ## How to check the effect
 
@@ -112,13 +86,11 @@ Settings that apply to every CPU:
 
 ## Honest limits
 
-- The ideal processor is a hint: Windows may ignore it.
-- Thread recognition is a heuristic; games without thread names fall back to the mask and priorities.
+- Thread rules exist for CS2 and Dota 2 only.
 - On dual-CCD X3D the big-cache CCD is the better choice for most games, not for every game.
 - If the GPU is the bottleneck, CPU scheduling has little to change.
-- While an anti-cheat client that protects the game is running (for example FACEIT with CS2), the
-  game itself is not touched at all; only the background layer works. Games under kernel
-  anti-cheats (Vanguard, EasyAntiCheat, BattlEye and others) are never opened. Check the rules of
+- CS2 under FACEIT is handled (FACEIT confirmed in writing on 25.11.2026 that their anti-cheat allows thread
+  priorities). Games under other kernel anti-cheats (Vanguard, EasyAntiCheat, BattlEye and others) are never opened. Check the rules of
   your league or platform before using any third-party tool.
 - The built-in presets are a starting point; review them for your own software.
 - The program runs with administrator rights (without a UAC prompt only if that playbook option was ticked; off by
@@ -159,6 +131,95 @@ offers a small, careful overclock with named profiles, one of which can be appli
   Radeon cards: please report your card, driver version and what the page showed.
 
 ## Project status
+
+**Release 2.0.0** (02.12.2026). The stable release of the new Toolbox: everything described below for the test builds
+1.17.6-test9 and test10, with a new program icon. The Network card tool of test9 is not in the release (taken out
+before it). On the author's PC (Ryzen 7 7800X3D, CS2, three runs of 30 seconds each) the rules by thread name gave a
+steadier game than the dynamic Top-5 mode of 1.17.x, which kept moving the game's threads between cores: 12 hitches
+against 24, the longest frame 7.8 ms against 14-18 ms. One PC; other machines will differ; no FPS gain is promised.
+The system threads optimizer showed no gain there and stays off by default.
+
+**Test build 1.17.6-test10** (testers only, 02.12.2026). One fix found on a real PC: with the window open the list
+asked the core for the state of every tool on every frame, which cost about half a processor (the log said "Own
+load: threads outside the list use 48.68% of one core"). A state is now asked for at most once a second. Also fixed: the right
+panels (and the journal in one of them) did not scroll.
+
+**Test build 1.17.6-test9** (testers only, 02.12.2026). The window is a list of tools now: sections at the left,
+the tools in the middle, everything about the chosen tool at the right; search (Ctrl+K), favourites, recent.
+24 tools in 6 sections:
+
+- **Optimization**: Game threads, System threads, Game profile, Thread rules.
+- **Cores** (everything off by default): Game mask (processor sets, soft), Process affinity (hard), Programs (own
+  cores for single programs while a game runs), Interrupts (a core per device, a 5 second check that only measures,
+  write with a backup, put all back), Core reserve (only the non-game cores of a checked split), Network card (the
+  receive queue of one card on one processor: four documented driver settings, a plan first, a check after the
+  restart of the card, everything put back by itself when the check fails), CPU topology.
+- **Cleanup**: six kinds of files, only by a button, never while a game runs.
+- **System**: Power plan, Graphics card (the overclock window: profiles, offsets with a mark of what is on the
+  card, the card now), System changes, Autostart (switch off like Task Manager, delete with a kept copy; entries
+  of Windows, security, anti-cheats and of Toolbox itself are locked).
+- **Profiles**: snapshots of the Toolbox settings, to a file in Downloads and back.
+- **Journal**: Action journal, Put everything back.
+
+Parameters are one block (program, updates and test builds, reset and playbook). The tray icon opens a small
+window with the session, both optimizers and Open / Put all back / Exit.
+
+Fixed after runs on a Windows machine (the lab test, `lab/Run-Lab.ps1`): the system optimizer no longer delays the
+game's rules; a thread the game names a moment after creating it gets its rule at the next pass (the name was read
+only once before); no false "could not be put back" for programs and threads that have ended; a thread whose own
+priority is not a level a program may set is still changed, and when Windows refuses to put that value back it is
+said once in the journal; ordinary journal lines reach the file within 2 seconds. Removed: the old pages (masks,
+programs, devices, graphics card, settings, updates, overview).
+
+Not verified on a real gaming PC yet: the Cores tools (the Network card tool among them: it was never run against
+a real card), the overclock window on a real card, Autostart, Profiles
+and the tray window were checked by tests and by screenshots only.
+
+**Test build 1.17.6-test8** (testers only, 02.12.2026). A new window and a new Optimization page:
+
+- **The look of the website**: a black base, the website's dark theme colours, Unbounded for headings and Golos Text
+  for the text (both under the SIL Open Font License, embedded), outlined buttons with a rose primary one, round tags,
+  cards with 16 DIP corners. The sections are in the header (Optimization, Cores, System, Settings); the page list at
+  the side, the right column, the simple layout and the Overview, Game threads, Thread map and Check pages are gone.
+- **Two optimizers, each with its own switch**: Game threads (the game's profile) and System threads (the profile
+  that lowers threads of Windows and background programs; its first start asks for consent). Both are also in the
+  tray menu. The system one follows a running game also when the game one is off.
+- **Games and profiles**: a list of games (cs2.exe by default, any program can be added). A profile is the process
+  part (class, disk priority, memory priority, power saving, priority boost) and the thread rules; every rule can be
+  edited, switched off, deleted or added (name, find by thread name or module, pattern, priority by name, priority
+  boost, preferred core, which threads). An edited profile is "own"; a reset returns the factory one. The factory
+  profile of cs2.exe sets the class, disk and memory priority to the Windows defaults, as the algorithm it follows
+  does. Dota 2 has no factory profile any more.
+- The game optimizer no longer lowers background programs (test7 did); that is the system optimizer's job.
+- Not done yet: the Cleanup page, the reservation as its own tab, the 5-second interrupt check, a drawn tray panel
+  (the tray has a plain menu with check marks), and the Cores and System pages still use their earlier layouts in
+  the new colours.
+
+**Test build 1.17.6-test7** (02.12.2026):
+
+- Auto is rules by thread name plus the background layer, always; it has no switches. Dynamic Top-5, preferred cores,
+  the game's priority class, the core mask in Auto, the timer and burst guards and the wait probe are not used.
+- Settings hold two optional switches, both off by default: the driver latency watch and "Optimization (testing)".
+- A game is recognised by its process name at once; Overview and Game threads show the threads that got a rule, on the
+  preferred core Windows itself chose (read only).
+- Every page is in place: Masks, Thread map, Processes, System changes, Check, Graphics card, Drivers, Power, Devices.
+- Measured on the developer's PC (7800X3D, CS2, 3 runs of 30 s per series, one day): the thread rules against Dynamic
+  Top-5 gave fewer hitches and shorter longest frames; "Optimization (testing)" gave no gain there. Short series: not
+  a proof. The background layer together with the rules has not been measured yet.
+
+**Test build 1.17.6-test1** (02.12.2026; made from stable 1.17.4). Not verified on a real PC yet: the
+numbers below come from local tests only.
+
+- **The window costs less.** It is drawn in software on every core. The frame rate followed the monitor, so on a
+  240 Hz monitor a mouse moving over the window drew up to 240 frames a second; now at most 60. A window that a game
+  covers completely is no longer drawn at all (it was redrawn every second).
+- **One system query per pass instead of two.** While Auto waits for a game or handles one, every second took two
+  full snapshots of all processes and threads; now it is one call. Under Wine (8 processes, 51 threads): 5.5 ms
+  before, 0.74 ms after. Real Windows numbers will differ.
+- **The process list is shared, not copied.** One reader of a 300-process list: 13.8 us before, 0.02 us after.
+- **Top-5: threads that trade ranks keep their processors.** On alike cores two leading threads that swapped places
+  in the ranking were both moved to each other's core. Now only the priority follows the rank. In a 180 s model of
+  drifting load: 42 processor changes before, 0 after. Processors with unlike cores keep the earlier behaviour.
 
 Version **1.17.4** (shipped with playbook 2.3.10 and through Toolbox's own update). New since 1.17.3:
 

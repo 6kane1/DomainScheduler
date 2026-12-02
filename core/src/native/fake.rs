@@ -27,6 +27,8 @@ pub struct P {
     pub boost_disabled: bool,
     pub protected: bool,
     pub refuse: bool,
+    /// The process has ended but its handle still opens (a write to it fails).
+    pub ended: bool,
     pub read_only: bool,
     pub throw_: bool,
     pub mods: Vec<ModRange>,
@@ -48,6 +50,7 @@ impl Default for P {
             boost_disabled: false,
             protected: false,
             refuse: false,
+            ended: false,
             read_only: false,
             throw_: false,
             mods: Vec::new(),
@@ -75,6 +78,8 @@ pub struct T {
     pub ideal: u32,
     pub ideal_sets: i32,
     pub refuse: bool,
+    /// The thread has ended but its handle still opens: a priority write fails.
+    pub ended: bool,
     pub refuse_sets: bool,
     pub sets: Vec<u32>,
     pub sets_writes: i32,
@@ -94,6 +99,7 @@ impl Default for T {
             ideal: 999,
             ideal_sets: 0,
             refuse: false,
+            ended: false,
             refuse_sets: false,
             sets: Vec::new(),
             sets_writes: 0,
@@ -270,6 +276,12 @@ impl INative for FakeNative {
     fn process_created(&self, process: Handle) -> i64 {
         self.lock().pr(process).created
     }
+    fn process_ended(&self, process: Handle) -> bool {
+        self.lock().pr(process).ended
+    }
+    fn thread_ended(&self, th: Handle) -> bool {
+        self.lock().th(th).ended
+    }
     fn is_protected(&self, process: Handle) -> bool {
         self.lock().pr(process).protected
     }
@@ -421,6 +433,12 @@ impl INative for FakeNative {
     }
     fn set_thread_prio(&self, th: Handle, prio: i32) -> bool {
         let mut s = self.lock();
+        if s.th(th).ended {
+            return false; // Windows refuses a write to a thread that has ended
+        }
+        if ![-15, -2, -1, 0, 1, 2, 15].contains(&prio) {
+            return false; // like Windows: only the documented levels can be set
+        }
         s.w(true, false);
         s.th(th).prio = prio;
         true

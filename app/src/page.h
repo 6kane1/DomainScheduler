@@ -25,7 +25,7 @@ public:
 	/// The translated title (L::T of the C# English title).
 	virtual std::string Title() = 0;
 	/// "Scheduler" (default), "System", "Hardware" or "Settings": the section caption of the page list.
-	virtual const char* Section() { return "Scheduler"; }
+	virtual const char* Section() { return "Optimization"; }
 	/// True for pages that are closed while Auto runs (left out of the list, the shell goes to page 0).
 	virtual bool ClosedInAuto() { return false; }
 	/// Page.Build(): called each time the page is shown (WPF built a new element every time).
@@ -47,17 +47,12 @@ public:
 
 /// The pages in the order Shell's constructor adds them (the numbers of the page list follow this order).
 enum class PageId {
-	Quick,
-	Masks,
-	GameThreads,
-	ThreadMap,   // native-only (no C# page): the Thread map, app/src/pages/thread_map.cpp
+	Masks,       // the pages of tools that still have their own page (shown in the middle of the tools view)
 	Processes,
-	Changes,
-	Check,
-	Gpu,
-	Drivers,
-	Power,
 	Devices,
+	Gpu,
+	Power,
+	Changes,
 	Settings,
 	Update,
 	Count

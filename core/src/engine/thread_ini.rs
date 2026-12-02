@@ -12,6 +12,22 @@ use crate::lf;
 use std::sync::{Arc, OnceLock};
 
 const THREADS_INI: &str = include_str!("../../res/lang/threads.ini");
+/// The strict system-thread profile (setting "SysThreadsStrict"), without sections for winlogon and audiodg.
+const THREADS_STRICT_INI: &str = include_str!("../../res/lang/threads_strict.ini");
+
+/// Processes the strict profile never touches, whatever its text says: the session and logon chain, the audio engine,
+/// security software. (`Guard::is_denied` adds the system-critical ones, anti-cheats and anti-cheat games.)
+const STRICT_FORBIDDEN: [&str; 29] = [
+    "System", "Registry", "Idle", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe",
+    "audiodg.exe", "fontdrvhost.exe", "LogonUI.exe", "userinit.exe", "MsMpEng.exe", "MpDefenderCoreService.exe", "NisSrv.exe",
+    "MsSense.exe", "SenseCE.exe", "SenseNdr.exe", "SecurityHealthService.exe", "SecurityHealthSystray.exe", "SgrmBroker.exe",
+    "smartscreen.exe", "MpCmdRun.exe", "vmcompute.exe", "vmms.exe", "BEService.exe", "BEService_x64.exe",
+];
+/// Parts of the names of common security products (antivirus, firewall): a process whose name holds one is skipped.
+const STRICT_SECURITY_PARTS: [&str; 22] = [
+    "defender", "avast", "avg", "avira", "kaspersky", "avp", "eset", "ekrn", "egui", "bitdefender", "bdagent", "bdservicehost", "vsserv",
+    "mcafee", "mcshield", "norton", "symantec", "malwarebytes", "mbam", "sophos", "drweb", "dwengine",
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
@@ -48,6 +64,45 @@ impl ThreadIni {
         }
         static CACHE: OnceLock<Arc<IniResult>> = OnceLock::new();
         CACHE.get_or_init(|| Arc::new(Self::parse(THREADS_INI))).clone()
+    }
+
+    /// 1.17.4-test2: true for a process the strict profile must never touch (see `STRICT_FORBIDDEN`).
+    pub fn strict_forbidden(exe: &str) -> bool {
+        let exe = Self::exe_of(exe.trim());
+        let stem = ci::lower(&exe[..exe.len() - 4]);
+        STRICT_FORBIDDEN.iter().any(|f| ci::eq(f, &exe) || ci::eq(f, &stem))
+            || Guard::is_denied(&exe)
+            || Guard::is_denied(&stem)
+            || STRICT_SECURITY_PARTS.iter().any(|p| stem.starts_with(p) || (p.len() >= 5 && stem.contains(p)))
+    }
+
+    /// 1.17.4-test2: a profile text as the strict layer may use it: forbidden processes are dropped (rows and
+    /// presets), presets without any rule too, and a priority above normal is never taken from it (the strict profile
+    /// only lowers).
+    pub fn parse_strict(text: &str) -> IniResult {
+        let mut r = Self::parse(text);
+        r.rows.retain(|row| !Self::strict_forbidden(&row.process));
+        let mut out: CiMap<Preset> = CiMap::new();
+        for (k, mut p) in std::mem::take(&mut r.presets) {
+            if Self::strict_forbidden(&p.exe) {
+                continue;
+            }
+            p.threads.retain(|t| Self::valid_prio(&t.prio) && parse_int_leading_sign(&t.prio).map(|n| n <= 0).unwrap_or(false));
+            if p.threads.is_empty() && p.boost.is_empty() {
+                continue;
+            }
+            p.enabled = true;
+            p.builtin = true;
+            out.insert(k, p);
+        }
+        r.presets = out;
+        r
+    }
+
+    /// The embedded strict profile (setting "SysThreadsStrict").
+    pub fn load_strict() -> Arc<IniResult> {
+        static CACHE: OnceLock<Arc<IniResult>> = OnceLock::new();
+        CACHE.get_or_init(|| Arc::new(Self::parse_strict(THREADS_STRICT_INI))).clone()
     }
 
     /// Settings' ReapplyMs default reads the bundled sleep through this (C# `ThreadIni.LoadBundled().Sleep`).
@@ -283,6 +338,57 @@ mod tests {
         assert!(bad.iter().any(|b| b.contains("unknown key")));
         assert!(bad.iter().any(|b| b.contains("empty.exe")));
         assert!(bad.iter().any(|b| b.contains("csrss.exe") && b.contains("denylisted")));
+    }
+
+    /// 1.17.4-test2: the strict profile parses clean, only lowers, and never holds a process it must not touch.
+    #[test]
+    fn strict_profile_parses_and_never_contains_a_forbidden_process() {
+        let r = ThreadIni::load_strict();
+        assert!(ThreadIni::self_test_of(&r).is_empty(), "{:?}", ThreadIni::self_test_of(&r));
+        assert_eq!(ThreadIni::DEFAULT_SLEEP, r.sleep);
+        assert!(r.presets.len() >= 25, "{}", r.presets.len());
+        for name in ["explorer", "dwm", "steam", "steamwebhelper", "discord", "ctfmon", "svchost", "sihost", "taskhostw", "textinputhost", "conhost"] {
+            let p = r.presets.ci_get(&format!("{}.exe", name)).unwrap_or_else(|| panic!("{} is missing", name));
+            assert!(!p.threads.is_empty(), "{}", name);
+        }
+        // the [DISABLEBOOST] list: boost off for the process, with or without thread rules
+        for name in ["explorer", "discord", "nvcontainer", "NVDisplay.Container", "RuntimeBroker", "WmiPrvSE", "dllhost", "msedgewebview2", "NVIDIA Overlay"] {
+            assert_eq!("off", r.presets.ci_get(&format!("{}.exe", name)).unwrap_or_else(|| panic!("{} is missing", name)).boost, "{}", name);
+        }
+        // idle (-15) entries are part of the profile
+        let dwm = r.presets.ci_get("dwm.exe").unwrap();
+        assert!(dwm.threads.iter().any(|t| t.pattern == "uDWM.dll" && t.prio == "-15"));
+        assert!(dwm.threads.iter().any(|t| t.pattern == "nvwgf2umx.dll" && t.prio == "-15" && t.tid == "last"));
+        let forbidden = [
+            "System", "csrss", "lsass", "smss", "wininit", "winlogon", "services", "audiodg", "MsMpEng", "NisSrv", "SecurityHealthService", "fontdrvhost",
+            "faceit", "vgc", "EasyAntiCheat", "BEService", "avp", "avgsvc", "ekrn", "mbamservice",
+        ];
+        for f in forbidden {
+            assert!(ThreadIni::strict_forbidden(f), "{}", f);
+            assert!(ThreadIni::strict_forbidden(&format!("{}.exe", f)), "{}", f);
+            assert!(!r.presets.ci_contains(&format!("{}.exe", f)), "{}", f);
+        }
+        for p in r.presets.values() {
+            assert!(!ThreadIni::strict_forbidden(&p.exe) && !Guard::is_denied(&p.exe), "{}", p.exe);
+            assert!(p.builtin && p.enabled);
+            assert!(matches!(p.boost.as_str(), "" | "off"), "{}", p.exe);
+            for t in &p.threads {
+                let n = parse_int_leading_sign(&t.prio).unwrap();
+                assert!(n <= 0 && Engine::tprio_contains_value(n as i32), "{}/{}: {}", p.exe, t.pattern, t.prio);
+                assert!(matches!(t.boost.as_str(), "" | "off"));
+                assert!(t.ideal.is_empty() && !t.pin);
+            }
+        }
+        for ok in ["explorer.exe", "dwm.exe", "steam.exe", "Discord.exe", "svchost.exe", "cs2.exe"] {
+            assert!(!ThreadIni::strict_forbidden(ok), "{}", ok);
+        }
+        // a text that names forbidden processes, raises a priority or carries a broken rule: all of that is dropped
+        let text = "[DISABLEBOOST]\nlsass\nexplorer\nMsMpEng\n[csrss]\nmodule=csrss.exe,-15\n[winlogon]\nmodule=winlogon.exe,-15\n[audiodg]\nmodule=audiodg.exe, tid=0\n\
+                    [services]\nmodule=services.exe,-1\n[faceit]\nmodule=faceit.exe,-15\n[explorer]\nmodule=ntdll.dll,-1\nmodule=up.dll,2\nmodule=rt.dll,15\n[onlyup]\nmodule=a.dll,1\n";
+        let x = ThreadIni::parse_strict(text);
+        assert_eq!(vec!["explorer.exe"], x.presets.values().map(|p| p.exe.as_str()).collect::<Vec<_>>());
+        let e = x.presets.ci_get("explorer.exe").unwrap();
+        assert_eq!(("off", 1, "ntdll.dll"), (e.boost.as_str(), e.threads.len(), e.threads[0].pattern.as_str()));
     }
 
     /// FuzzTests.TextParsersNeverThrow (the ThreadIni part)

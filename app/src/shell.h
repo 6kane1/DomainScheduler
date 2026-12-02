@@ -79,6 +79,16 @@ private:
 	void DrawNav(ImRect r);
 	void DrawOverlay(ImRect body);
 	void DrawPage(ImRect r);
+	// The tools view (shell_tools.cpp): the index, the list of tools, the detail panel, the search.
+	void DrawTools(ImRect r);
+	void DrawTopTools(ImRect r, float left, float right);
+	void DrawToolDetail(ImRect r);
+	void DrawRules();
+	void DrawSettingsBlock(ImRect r);
+	void DrawGpuWindow(ImRect r);
+	void DrawPalette(ImRect body);
+	void OpenTool(int id);
+	void* tools_ = nullptr;   // ToolsState, made on first use, lives as long as the program
 	void ShowSimpleSettings(bool on);
 	void UndoEverything();
 	void SimpleTexts();

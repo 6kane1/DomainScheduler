@@ -381,6 +381,7 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
         AppLog::add_sev(lf!("Presets: {0}", e), Sev::Error);
     }
     hub.configure();
+    auto.set_rules_mode(true); // rules by thread name are the only mode (set before the line below logs a mode)
     auto.set_top5(true); // 1.16.0 Test 1.9: dynamic Top-5 is the only thread mode (the role plan is gone)
     {
         let h = Arc::downgrade(&hub);

@@ -63,6 +63,12 @@ pub struct Hub {
     pub engine: Arc<Engine>,
     pub auto: Arc<AutoController>,
     pub sys: Arc<SysLayer>,
+    /// 1.17.6-test4: the system threads optimizer while a game is handled (setting "SysThreadsStrict", off by default).
+    pub strict: Arc<crate::engine::strict_sys::StrictSys>,
+    /// Own cores for single programs while a game runs (the Programs tool); the list is empty by default.
+    pub programs: Arc<crate::engine::programs::Programs>,
+    programs_n: std::sync::atomic::AtomicU32,
+    strict_on: AtomicBool,
     pub frames: Option<Arc<EtwFrames>>,
     ui_visible: AtomicBool,
     pub soft: Arc<SoftClose>,
@@ -75,6 +81,8 @@ pub struct Hub {
     bg_on: AtomicBool,
     game_mask_value: AtomicU64,
     irq_failed: AtomicBool,
+    /// A 5 second interrupt check runs: the live session is not paused meanwhile.
+    pub irq_hold: AtomicBool,
     cpu_prev: Mutex<(Option<Vec<i64>>, Option<Vec<i64>>)>,
     stats: Mutex<SelfStats>,
     cpu_load: RwLock<Arc<Vec<f64>>>,
@@ -86,6 +94,7 @@ pub struct Hub {
     watch: RwLock<Arc<CiSet>>,
     /// Live DPC/ISR trace while a game runs (latency watchdog); LiveIrqMask: Auto keeps the game off busy interrupt cores.
     live_irq_on: AtomicBool,
+    rules_mode: AtomicBool,
     live_irq_mask: AtomicBool,
     live_ticks: AtomicI32,
 }
@@ -96,11 +105,22 @@ fn now_utc() -> DateTime {
 
 impl Hub {
     pub fn new(engine: Arc<Engine>, auto: Arc<AutoController>, sys: Arc<SysLayer>, frames: Option<Arc<EtwFrames>>) -> Arc<Hub> {
+        let strict = Arc::new(crate::engine::strict_sys::StrictSys::new(engine.clone()));
+        let programs = Arc::new(crate::engine::programs::Programs::new(engine.clone()));
+        {
+            // Seen in the lab on Windows: with the system optimizer on, switching the game optimizer off warned
+            // "not every value could be put back" about values the system optimizer still held and returned 3 s later.
+            let (st, pr) = (strict.clone(), programs.clone());
+            auto.set_others_hold(Some(Arc::new(move || st.active() || pr.held() > 0)));
+        }
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             engine,
             auto,
             sys,
+            strict,
+            programs,
+            programs_n: std::sync::atomic::AtomicU32::new(0),
             frames,
             ui_visible: AtomicBool::new(false),
             soft: Arc::new(SoftClose::new()),
@@ -111,6 +131,7 @@ impl Hub {
             bg_on: AtomicBool::new(true),
             game_mask_value: AtomicU64::new(0),
             irq_failed: AtomicBool::new(false),
+            irq_hold: AtomicBool::new(false),
             cpu_prev: Mutex::new((None, None)),
             stats: Mutex::new(SelfStats::default()),
             cpu_load: RwLock::new(Arc::new(Vec::new())),
@@ -121,6 +142,8 @@ impl Hub {
             reapply_ticks: AtomicI32::new(10),
             watch: RwLock::new(Arc::new(CiSet::new())),
             live_irq_on: AtomicBool::new(true),
+            rules_mode: AtomicBool::new(false),
+            strict_on: AtomicBool::new(false),
             live_irq_mask: AtomicBool::new(true),
             live_ticks: AtomicI32::new(0),
         })
@@ -151,6 +174,97 @@ impl Hub {
     }
     pub fn probe_on(&self) -> bool {
         self.probe_on.load(Ordering::SeqCst)
+    }
+    /// The first running game of the list (pid, exe); (0, "") when none runs.
+    pub fn running_game(&self) -> (u32, String) {
+        let games = crate::auto::games::Games::list();
+        for (pid, p) in self.engine.processes_now().iter() {
+            if *pid != 0 && *pid != 4 && games.iter().any(|g| crate::base::ci::eq(g, &p.0)) {
+                return (*pid, p.0.clone());
+            }
+        }
+        (0, String::new())
+    }
+
+    /// The optimizer switch is on.
+    pub fn strict_enabled(&self) -> bool {
+        self.strict_on.load(Ordering::SeqCst)
+    }
+
+    /// 1.17.6-test4, once a second on the worker: the system threads optimizer runs while its switch is on, a game is
+    /// handled and the program is not paused; otherwise everything it changed goes back. While it is active the
+    /// ordinary preset layer leaves the profile's programs alone (two layers never write the same threads).
+    pub fn strict_tick(&self) {
+        // The pass runs on the worker, between the passes of the game optimizer. (A thread of its own was tried and
+        // taken back: in the lab on Windows one run in three stopped responding with it.) The profile is spread over
+        // passes of a few programs each, so the game's rules are never held for long.
+        let was = self.strict.active();
+        let want = self.strict_on.load(Ordering::SeqCst) && !self.paused();
+        if !want && !was {
+            return;
+        }
+        // The system optimizer has its own switch: it follows a running game of the list also when the game optimizer
+        // is off (the game itself is then not touched).
+        // The game comes first: while the game optimizer is on and has not taken the running game yet, the system
+        // one waits (seen on Windows: its first pass held the worker and the game got its rules 25 s late).
+        if want && !was && self.auto.on() && self.auto.state() != crate::auto::controller::AutoState::Active {
+            return;
+        }
+        let game = if !want {
+            0
+        } else if self.auto.game_pid() != 0 {
+            self.auto.game_pid()
+        } else {
+            self.running_game().0
+        };
+        self.strict.drive(want && game != 0, game, std::process::id(), now_utc());
+        let is = self.strict.active();
+        if was != is {
+            self.sys.set_yield_to(if is { self.strict.exes() } else { &[] });
+        }
+    }
+
+    /// The Programs tool's list: a stored value that is a processor mask, cut to the processors that exist. Programs
+    /// the Toolbox never writes to (system and security processes) and the games of the list are left out.
+    pub fn program_rules() -> Vec<(String, u64)> {
+        let Some(t) = TopoBuilder::live() else { return Vec::new() };
+        let games = crate::auto::games::Games::list();
+        let mut v: Vec<(String, u64)> = Vec::new();
+        for (exe, text) in Settings::load_aff_rules().iter() {
+            let exe = exe.as_str();
+            let Ok(m) = u64::from_str_radix(text.trim().trim_start_matches("0x").trim_start_matches("0X"), 16) else { continue };
+            let m = m & t.full_mask();
+            if m == 0 || crate::auto::controller::AutoController::is_system(exe) || games.iter().any(|g| crate::base::ci::eq(g, exe)) {
+                continue;
+            }
+            v.push((exe.to_string(), m));
+        }
+        v.sort();
+        v
+    }
+
+    /// Once a second on the worker; the list is applied every 2 s while a game of the list runs, like the optimizers.
+    pub fn programs_tick(&self) {
+        let n = self.programs_n.fetch_add(1, Ordering::SeqCst);
+        if n % 2 != 0 {
+            return;
+        }
+        if self.programs.rules().is_empty() && self.programs.held() == 0 {
+            return;
+        }
+        let game = if self.paused() {
+            0
+        } else if self.auto.game_pid() != 0 {
+            self.auto.game_pid()
+        } else {
+            self.running_game().0
+        };
+        self.programs.drive(game, std::process::id());
+    }
+
+    /// 1.17.6-test3: the rules mode is on (see `apply_settings`).
+    pub fn rules_mode(&self) -> bool {
+        self.rules_mode.load(Ordering::SeqCst)
     }
     pub fn live_irq_on(&self) -> bool {
         self.live_irq_on.load(Ordering::SeqCst)
@@ -475,23 +589,43 @@ impl Hub {
         };
         let watch = Arc::new(watch);
         *self.watch.write().unwrap_or_else(|e| e.into_inner()) = watch.clone();
-        self.engine.set_timer_guard(Settings::get_bool_or("TimerGuard", true));
+        // 1.17.6-test7 (owner): Auto = rules by thread name + the background layer, always. Two switches are left,
+        // both off by default: the driver latency watch and the system threads optimizer.
+        let rules = true;
+        self.rules_mode.store(rules, Ordering::SeqCst);
+        self.auto.set_rules_mode(rules);
+        // The two core tools of the tools view: both off by default; a mask is cut to the processors that exist and
+        // never mixes reserved and free processors.
+        let cores = |on: &str, mask: &str| -> u64 {
+            if !Settings::get_bool_or(on, false) {
+                return 0;
+            }
+            let Some(t) = TopoBuilder::live() else { return 0 };
+            let m = u64::from_str_radix(Settings::get(mask).trim_start_matches("0x"), 16).unwrap_or(0) & t.full_mask();
+            crate::topo::reservation::Reservation::unmix(m, crate::topo::reservation::Reservation::reserved(), false)
+        };
+        self.auto.set_game_cores(cores("GameSetsOn", "GameSetsMask"), cores("GameAffOn", "GameAffMask"));
+        self.programs.set_rules(Self::program_rules());
+        self.strict_on.store(Settings::get_bool_or("SysThreadsStrict", false), Ordering::SeqCst);
+        self.engine.set_timer_guard(!rules && Settings::get_bool_or("TimerGuard", true));
         GameMask::set_mode(&Settings::get("IrqMode"));
         // Live DPC/ISR runs only while a game is handled (LiveTick); the old per-processor hook is not used.
         NOISY_HOOK.set(None);
-        self.live_irq_on.store(Settings::get_bool_or("LiveIrq", true), Ordering::SeqCst);
-        self.probe_on.store(Settings::get_bool_or("WaitProbe", true), Ordering::SeqCst);
-        Guard::set_faceit_cs2_allowed(Settings::get_bool_or("FaceitCs2", true));
-        self.live_irq_mask.store(Settings::get_bool_or("LiveIrqMask", true), Ordering::SeqCst);
+        self.live_irq_on.store(Settings::get_bool_or("LiveIrq", false), Ordering::SeqCst);
+        self.probe_on.store(!rules && Settings::get_bool_or("WaitProbe", true), Ordering::SeqCst);
+        Guard::set_faceit_cs2_allowed(true); // FACEIT allowed it in writing; no switch any more
+        self.live_irq_mask.store(false, Ordering::SeqCst); // the watch only reports; the game's cores are never changed
         let dyn_ = self.auto.dynamic();
         // 1.17.4-test1: every Auto component on its own switch; Top-5's ideal processors and priorities are on by
         // default on every processor since 1.17.4-test3 (AutoLogic::ideal_moves_default, prio_boost_default).
         let topo_now = TopoBuilder::live();
         dyn_.set_ideal(Settings::get_bool_or("Top5Ideal", AutoLogic::ideal_moves_default(topo_now.as_deref())));
         dyn_.set_prio(Settings::get_bool_or("Top5Prio", AutoLogic::prio_boost_default(topo_now.as_deref())));
+        // 1.17.6-test2: the fixed layout (on by default in this test build: it is the experiment)
+        dyn_.set_fixed_layout(Settings::get_bool_or("Top5Fixed", true));
         self.auto.set_threads_on(Settings::get_bool_or("AutoThreads", true));
-        self.auto.set_game_class(Settings::get_bool_or("GameClassAbove", true));
-        self.auto.set_auto_bg(Settings::get_bool_or("AutoBg", true));
+        self.auto.set_game_class(!rules && Settings::get_bool_or("GameClassAbove", true));
+        self.auto.set_auto_bg(false); // background programs are not touched by the game optimizer (the system one has its own profile)
         // The wait probe feeds Top-5's ranking and moves; with Top-5 passive (or off) a window every 10 s is enough.
         let passive = !self.auto.threads_on() || (!dyn_.ideal() && !dyn_.prio());
         self.waits.set_period_ms(if passive { ProbePolicy::PASSIVE_PERIOD_MS as u64 } else { ProbePolicy::PERIOD_MS as u64 });
@@ -505,7 +639,7 @@ impl Hub {
         let watch_list: Vec<String> = watch.iter().map(|w| w.0.clone()).collect();
         let presets = self.presets();
         self.sys.configure(&presets, &watch_list, &Settings::load_aff_rules(), &mask_name, Settings::get_bool("SysPresets"));
-        self.bg_on.store(Settings::get_bool("BgOn"), Ordering::SeqCst);
+        self.bg_on.store(!rules && Settings::get_bool("BgOn"), Ordering::SeqCst);
         self.auto.set_timer_res(false);
         let me = self.me.clone();
         self.auto.set_heat(Some(Arc::new(move |exe: &str| {
@@ -523,7 +657,7 @@ impl Hub {
         }
         self.soft.set_list(list);
         self.auto.set_soft(Some(self.soft.clone()));
-        self.burst.set_on(Settings::get_bool_or("BurstGuard", true));
+        self.burst.set_on(!rules && Settings::get_bool_or("BurstGuard", true));
         self.burst.set_soft(Settings::get_bool_or("BurstGuardSoft", true));
         if self.burst.state_path().is_none() {
             if let Ok(d) = Store::dir() {
@@ -548,6 +682,9 @@ impl Hub {
         self.probe_tick();
         let game = self.auto.game_pid() != 0 || self.auto.background_standalone();
         if !self.live_irq_on() || !game {
+            if self.irq_hold.load(Ordering::SeqCst) {
+                return;
+            }
             BUSY_HOOK.set(None);
             if self.irq.available() {
                 self.report_long();

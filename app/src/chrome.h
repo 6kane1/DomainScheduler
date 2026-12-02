@@ -11,7 +11,7 @@
 
 namespace chrome {
 
-constexpr float CaptionHeight = 46.0f;   // DIP
+constexpr float CaptionHeight = 52.0f;   // DIP (--top of the reference)
 constexpr float ResizeBorder = 6.0f;     // WindowChrome.ResizeBorderThickness
 
 /// Dark frame, round corners, a border in the panel line colour. True when Windows 11 drew the border (then the

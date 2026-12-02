@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use windows_sys::Win32::Foundation::BOOL;
 use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
 use windows_sys::Win32::System::Threading::{
-    GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessInformation, GetProcessPriorityBoost, GetThreadIdealProcessorEx,
+    GetExitCodeProcess, GetExitCodeThread, GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessInformation, GetProcessPriorityBoost, GetThreadIdealProcessorEx,
     GetThreadPriority, GetThreadPriorityBoost, GetThreadSelectedCpuSets, SetPriorityClass, SetProcessAffinityMask, SetProcessDefaultCpuSets,
     SetProcessInformation, SetProcessPriorityBoost, SetThreadIdealProcessor, SetThreadPriority, SetThreadPriorityBoost, SetThreadSelectedCpuSets,
 };
@@ -57,6 +57,20 @@ impl INative for WinNative {
 
     fn process_created(&self, process: Handle) -> i64 {
         win::process_created(process)
+    }
+
+    fn process_ended(&self, process: Handle) -> bool {
+        let mut code = 0u32;
+        // SAFETY: a process handle of this program with the query right; code is a local.
+        let ok = unsafe { GetExitCodeProcess(process.0 as _, &mut code) };
+        ok != 0 && code != 259 // STILL_ACTIVE
+    }
+
+    fn thread_ended(&self, thread: Handle) -> bool {
+        let mut code = 0u32;
+        // SAFETY: a thread handle of this program with the query right; code is a local.
+        let ok = unsafe { GetExitCodeThread(thread.0 as _, &mut code) };
+        ok != 0 && code != 259 // STILL_ACTIVE
     }
 
     fn is_protected(&self, process: Handle) -> bool {
@@ -290,6 +304,10 @@ impl INative for WinNative {
         win::processes()
     }
 
+    fn system_snapshot(&self) -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>) {
+        win::system_snapshot()
+    }
+
     fn last_error(&self) -> i32 {
         win::last_error()
     }
@@ -299,6 +317,55 @@ impl INative for WinNative {
 mod tests {
     use super::*;
     use crate::native::reg::{Hive, Key, RegValue};
+
+    /// 1.17.5: the one-call snapshot agrees with the two toolhelp snapshots it replaces (runs under Windows or Wine).
+    #[test]
+    fn the_single_system_query_agrees_with_toolhelp() {
+        let pid = std::process::id();
+        let helper = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(1500)));
+        let (procs, tids) = win::system_snapshot();
+        let old_procs = win::processes();
+        let old_tids = win::threads_by_pid();
+        assert!(procs.len() >= 2, "{} processes", procs.len());
+        // this process: the same name and parent, the same threads
+        assert_eq!(old_procs.get(&pid), procs.get(&pid));
+        let mut a = tids.get(&pid).cloned().unwrap_or_default();
+        let mut b = old_tids.get(&pid).cloned().unwrap_or_default();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert!(a.len() >= 2, "own threads: {a:?}");
+        assert_eq!(b, a);
+        // every other process toolhelp sees a moment later carries the same name here
+        let same = old_procs.iter().filter(|(k, v)| procs.get(*k) == Some(*v)).count();
+        assert!(same * 10 >= old_procs.len() * 9, "{same} of {} processes agree", old_procs.len());
+        // the idle process (not listed by Wine) carries toolhelp's name for it
+        assert!(procs.get(&0).map(|p| p.0 == "[System Process]").unwrap_or(true));
+        let _ = helper.join();
+    }
+
+    /// Numbers for the comparison table (run with --ignored --nocapture, under Windows or Wine).
+    #[test]
+    #[ignore]
+    fn bench_system_snapshot() {
+        use std::time::Instant;
+        let n = 200;
+        let t = Instant::now();
+        let mut k = 0usize;
+        for _ in 0..n {
+            let tids = win::threads_by_pid();
+            let procs = win::processes();
+            k += tids.len() + procs.len();
+        }
+        let before = t.elapsed().as_micros() as f64 / n as f64;
+        let t = Instant::now();
+        for _ in 0..n {
+            let (procs, tids) = win::system_snapshot();
+            k += tids.len() + procs.len();
+        }
+        let after = t.elapsed().as_micros() as f64 / n as f64;
+        let (procs, tids) = win::system_snapshot();
+        println!("BENCH system snapshot ({} processes, {} threads): before {before:.0} us, after {after:.0} us [{k}]", procs.len(), tids.values().map(|v| v.len()).sum::<usize>());
+    }
 
     /// The Windows calls on this process (runs under Windows or Wine).
     #[test]

@@ -128,14 +128,20 @@ void CapButton(HWND hwnd, Cap kind, ImVec2 pos, const std::string& tip)
 
 void Logo(ImDrawList* dl, ImVec2 pos, float sizeDip)
 {
-	// Clip "M0,0 L18,0 L18,18 L5.4,18 L0,12.6 Z"; pink "M0,0 L18,0 L0,18 Z"; silver "M18,0 L18,18 L0,18 Z".
-	// The two clipped parts, split along the diagonal x + y = 18 (the cut meets it at 2.7,15.3).
+	// The reference's mark: four small squares on their corner (a 2 x 2 block turned 45 degrees), one of them filled.
 	float k = ui::S(sizeDip) / 18.0f;
-	auto P = [&](float x, float y) { return ImVec2(pos.x + x * k, pos.y + y * k); };
-	ImVec2 pink[4] = {P(0, 0), P(18, 0), P(2.7f, 15.3f), P(0, 12.6f)};
-	ImVec2 silver[4] = {P(18, 0), P(18, 18), P(5.4f, 18), P(2.7f, 15.3f)};
-	dl->AddConvexPolyFilled(pink, 4, ui::C("Accent"));
-	dl->AddConvexPolyFilled(silver, 4, ui::C("Silver"));
+	ImVec2 c(pos.x + 9 * k, pos.y + 9 * k);
+	const float d = 0.70710678f;
+	auto R = [&](float x, float y) { float dx = x - 9, dy = y - 9; return ImVec2(c.x + (dx - dy) * d * k, c.y + (dx + dy) * d * k); };
+	const float o[2] = {3.2f, 10.2f};
+	for (int i = 0; i < 2; i++)
+		for (int j = 0; j < 2; j++)
+		{
+			float x = o[i], y = o[j];
+			ImVec2 p[4] = {R(x, y), R(x + 4.6f, y), R(x + 4.6f, y + 4.6f), R(x, y + 4.6f)};
+			if (i == 1 && j == 0) dl->AddConvexPolyFilled(p, 4, ui::C("Strong"));
+			else dl->AddPolyline(p, 4, ui::C("Strong"), ImDrawFlags_Closed, std::max(1.0f, 1.5f * k));
+		}
 }
 
 void ClearHits() { g_hits.clear(); }

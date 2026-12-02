@@ -350,6 +350,100 @@ pub fn threads_by_pid() -> IndexMap<u32, Vec<u32>> {
     d
 }
 
+/// 1.17.5: every process (pid -> image name, parent pid) and every thread (pid -> thread ids) from one
+/// NtQuerySystemInformation(SystemProcessInformation) call into a buffer that is kept between calls. The two toolhelp
+/// snapshots this replaces each make the same system query and copy it into a shared section first. Falls back to
+/// them when the call fails or the data does not look right.
+pub fn system_snapshot() -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>) {
+    thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let parsed = BUF.with(|b| {
+        let mut buf = b.borrow_mut();
+        if buf.len() < 512 * 1024 {
+            buf.resize(512 * 1024, 0);
+        }
+        for _ in 0..5 {
+            let mut need = 0u32;
+            // SAFETY: the buffer is ours and `len` bytes long; the call writes at most that many.
+            let st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut need) };
+            if st == 0 {
+                return parse_system_snapshot(&buf[..(need as usize).min(buf.len())]);
+            }
+            if st as u32 != 0xC000_0004 {
+                return None; // not STATUS_INFO_LENGTH_MISMATCH
+            }
+            let len = (need as usize).max(buf.len()) + 256 * 1024;
+            buf.resize(len, 0);
+        }
+        None
+    });
+    match parsed {
+        Some(x) => x,
+        None => {
+            let tids = threads_by_pid();
+            (processes(), tids)
+        }
+    }
+}
+
+/// SYSTEM_PROCESS_INFORMATION records (x64): NextEntryOffset +0, NumberOfThreads +4, ImageName (UNICODE_STRING) +0x38,
+/// UniqueProcessId +0x50, InheritedFromUniqueProcessId +0x58, then NumberOfThreads SYSTEM_THREAD_INFORMATION of 0x50
+/// bytes from +0x100, each with its thread id at +0x30. None when a record does not fit the buffer.
+#[cfg(target_pointer_width = "64")]
+fn parse_system_snapshot(buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
+    const HEAD: usize = 0x100;
+    const THREAD: usize = 0x50;
+    let rd32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+    let rd64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+    let mut procs = IndexMap::new();
+    let mut tids: IndexMap<u32, Vec<u32>> = IndexMap::new();
+    let mut at = 0usize;
+    loop {
+        if at + HEAD > buf.len() {
+            return None;
+        }
+        let next = rd32(at) as usize;
+        let n = rd32(at + 4) as usize;
+        let pid = rd64(at + 0x50) as u32;
+        let parent = rd64(at + 0x58) as u32;
+        let name_len = u16::from_le_bytes(buf[at + 0x38..at + 0x3A].try_into().unwrap()) as usize;
+        let name_ptr = rd64(at + 0x40) as usize;
+        let base = buf.as_ptr() as usize;
+        let name = if pid == 0 {
+            "[System Process]".to_string() // what toolhelp calls the idle process
+        } else if name_len == 0 || name_ptr < base || name_ptr + name_len > base + buf.len() {
+            String::new()
+        } else {
+            let o = name_ptr - base;
+            let w: Vec<u16> = buf[o..o + name_len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&w)
+        };
+        if at + HEAD + n * THREAD > buf.len() {
+            return None;
+        }
+        procs.insert(pid, (name, parent));
+        if n > 0 {
+            let list = tids.entry(pid).or_default();
+            list.reserve(n);
+            for i in 0..n {
+                list.push(rd64(at + HEAD + i * THREAD + 0x30) as u32);
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    if procs.len() < 2 {
+        return None;
+    }
+    Some((procs, tids))
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn parse_system_snapshot(_buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
+    None
+}
+
 /// Every process: pid -> (image name, parent pid), from one snapshot.
 pub fn processes() -> IndexMap<u32, (String, u32)> {
     let mut d = IndexMap::new();

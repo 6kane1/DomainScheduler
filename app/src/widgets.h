@@ -39,6 +39,7 @@ public:
 	void SetIndex(int i) { sel_ = (i >= 0 && i < (int)opts_.size()) ? i : -1; }
 	const std::vector<Opt>& Items() const { return opts_; }
 	float width = 160;
+	float height = 30;     // DIP; 26 for the small one of a list row
 	bool enabled = true;
 	Thick margin = Thick(0, 0, 6, 0);
 	const char* tip = nullptr;

@@ -11,7 +11,6 @@ use crate::base::hooks::lock;
 use crate::base::l::L;
 use crate::base::settings::Settings;
 use crate::base::time::DateTime;
-use crate::engine::auto_logic::AutoLogic;
 use crate::engine::Tables;
 use crate::etw::CheckTrace;
 use crate::ffi::hub::Hub;
@@ -204,13 +203,13 @@ fn processes_list() -> u64 {
     worker(move || {
         let watch = h.watch();
         let mut rows = Vec::new();
-        for (pid, (exe, _)) in h.engine.processes_now() {
+        for (&pid, (exe, _)) in h.engine.processes_now().iter() {
             if pid == 0 || pid == 4 {
                 continue;
             }
-            let info = h.engine.read_process(pid, &exe);
+            let info = h.engine.read_process(pid, exe);
             let path = if info.denied { String::new() } else { image_path(pid) };
-            rows.push((pid, exe.clone(), path, info, watch.ci_contains(&exe)));
+            rows.push((pid, exe.clone(), path, info, watch.ci_contains(exe)));
         }
         rows.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| ci::upper(&a.1).cmp(&ci::upper(&b.1))).then(a.0.cmp(&b.0)));
         let v: Vec<Value> = rows
@@ -258,22 +257,9 @@ fn process_reset(a: &Value) -> u64 {
 
 /// The Toggle rows: key, label, hint, fallback (the Functions card order), plus UpdatePage's "CheckUpdates".
 fn toggles() -> Vec<(&'static str, &'static str, &'static str, bool)> {
+    // The optimizers are switched on the Optimization page; this extra only reports and is off by default.
     vec![
-        ("BgOn", L::t("Lower background programs while a watched game runs"), L::t("Lower priority and power-saving mode for background programs. Audio, voice, streaming, VR, launchers and Explorer are never touched. Off puts everything back."), false),
-        ("TimerGuard", L::t("Ignore timer requests of background programs while a game runs"), L::t("Background programs (RGB, monitoring, launchers) ask for a fast timer that wakes every core up to 2000 times a second. While the game runs, their requests are ignored; the game keeps its own. Off puts everything back."), true),
-        // 1.16.0: the burst guard (on, soft mode by default).
-        ("BurstGuard", L::t("Burst guard: background programs that load the processor give way to the game"), L::t("Only a program that keeps using a third of a processor or more; it is limited to half a processor until the game ends or you switch to it. When free memory is low, the game keeps its memory. On a clean PC it does nothing."), true),
-        ("BurstGuardSoft", L::t("Burst guard: soft mode"), L::t("On: a busy background program only gives way to the game and is never stopped. Off: a hard limit of half a processor, which can pause that program for a moment."), true),
-        ("WaitProbe", L::t("Rank the game's threads by how long they wait (wait probe)"), L::t("While Auto handles a game, Windows' trace is switched on for a quarter of a second every 2 seconds: Top-5 then helps the threads that wait for a core, keeps off processors busy with drivers, and the game's memory is held only when it really reads pages back from disk. Only reads."), true),
-        // 1.17.4-test1: every Auto component on its own switch, to test them one by one with DomainSchedTest.
-        ("AutoThreads", L::t("Auto: tune the game's threads (Dynamic Top-5)"), L::t("Off: Auto touches no thread of the game; only the game's priority class and the background are handled (each by its own switch). Changing it lays the running game out anew."), true),
-        ("Top5Prio", L::t("Top-5: raise the priority of the leading threads"), L::t("The two leading threads get \"above normal\", the audio thread \"highest\". Default: on. Off puts the priorities back."), AutoLogic::prio_boost_default(TopoBuilder::live().as_deref())),
-        ("Top5Ideal", L::t("Top-5: preferred cores (ideal processor) for the leading threads"), L::t("Each of the five threads gets its own preferred core and is moved away from cores busy with drivers or other programs. Default: on. Off puts the cores back. An ideal processor is a hint for Windows, not a pin: the threads still migrate. Judge its effect by a frame-time measurement."), AutoLogic::ideal_moves_default(TopoBuilder::live().as_deref())),
-        ("GameClassAbove", L::t("Auto: the game runs with \"above normal\" priority"), L::t("The priority class of the whole game process. Off: the game keeps the class it started with. Changing it lays the running game out anew."), true),
-        ("AutoBg", L::t("Auto: lower background programs while the game runs"), L::t("Lower priority, low I/O and memory priority and power-saving mode for background programs (the timer guard works through this layer too). Off puts everything back. The burst guard has its own switch."), true),
-        ("FaceitCs2", L::t("CS2 under FACEIT: tune the game too"), L::t("FACEIT confirmed in writing (25.11.2026) that their anti-cheat allows it: priorities and cores of CS2's threads. Only CS2 and only FACEIT; other anti-cheats stay untouched. Off: under FACEIT only the background is quieted."), true),
-        ("LiveIrq", L::t("Watch driver latency while a game runs (live DPC/ISR)"), L::t("While the game runs, Windows measures how long each driver works. Drivers that took 1 ms or more go to the log. Nothing is changed."), true),
-        ("LiveIrqMask", L::t("Keep the game off cores busy with interrupts"), L::t("Needs the line above. A core busy with interrupts more than 4% of the time (for 20 s) is taken away from the game until it calms down under 2%."), true),
+        ("LiveIrq", L::t("Watch driver latency while a game runs (live DPC/ISR)"), L::t("While the game runs, Windows measures how long each driver works. Drivers that took 1 ms or more go to the log. Nothing is changed."), false),
     ]
 }
 
@@ -282,27 +268,11 @@ fn on_off(label: &str, v: bool) -> String {
 }
 
 fn settings() -> Value {
-    let reapply = Settings::get("ReapplyMs");
-    let keys = ["1000", "2000", "5000", "10000", "30000"];
-    let watch = app::hub().map(|h| h.watch()).unwrap_or_default();
-    let mut w: Vec<String> = watch.iter().map(|x| x.0.clone()).collect();
-    w.sort_by(|a, b| ci::upper(a).cmp(&ci::upper(b)));
-    let mut known: Vec<(String, String)> = Tables::known_games().iter().filter(|g| !watch.ci_contains(&g.0 .0)).map(|g| (g.0 .0.clone(), g.1.clone())).collect();
-    known.sort_by(|a, b| ci::upper(&a.1).cmp(&ci::upper(&b.1)));
     json!({
-        "sys_presets": Settings::get_bool("SysPresets"),
         "home_charts": Settings::get_bool_or("HomeCharts", true),
-        "reapply": if keys.contains(&reapply.as_str()) { reapply } else { "10000".into() },
-        "reapply_options": keys.iter().map(|k| json!({"key": k, "label": lf!("{0} s", k.parse::<i32>().unwrap_or(0) / 1000)})).collect::<Vec<_>>(),
         "lang": L::lang(),
         "languages": L::available().iter().map(|c| json!({"key": c, "label": L::name_of(c)})).collect::<Vec<_>>(),
         "functions": toggles().iter().map(|(k, l, h, f)| json!({"key": k, "label": l, "hint": h, "value": Settings::get_bool_or(k, *f)})).collect::<Vec<_>>(),
-        "flags": [
-            {"key": "devices-write", "label": L::t("Device interrupt policy write (Devices page)"), "open": Flags::open("devices-write")},
-            {"key": "gpu-oc", "label": L::t("GPU overclocking (NVIDIA: clock offsets and voltage boost; AMD Radeon: clocks, power limit and undervolt)"), "open": Flags::open("gpu-oc")},
-        ],
-        "watch": w,
-        "known": known.iter().map(|(k, v)| json!({"key": k, "label": format!("{} — {}", v, k)})).collect::<Vec<_>>(),
         "check_updates": UpdateService::enabled(),
     })
 }
@@ -449,7 +419,7 @@ fn find_game() -> (u32, String) {
     for w in Settings::watch() {
         watch.ci_add(&w);
     }
-    let running: Vec<(u32, String)> = h.engine.processes_now().into_iter().filter(|p| watch.ci_contains(&p.1 .0)).map(|p| (p.0, p.1 .0)).collect();
+    let running: Vec<(u32, String)> = h.engine.processes_now().iter().filter(|p| watch.ci_contains(&p.1 .0)).map(|p| (*p.0, p.1 .0.clone())).collect();
     if running.len() == 1 { running[0].clone() } else { (0, String::new()) }
 }
 
@@ -852,18 +822,19 @@ pub fn start(name: &str, a: &Value) -> Option<u64> {
     Some(match name {
         "reservation_apply" => task(|| {
             let err = Reservation::apply_non_game(TopoBuilder::live().as_deref());
-            match err {
+            match &err {
                 None => did(L::t("Reservation written and read back: it works after a reboot"), Sev::Info),
                 Some(e) => did(lf!("Reservation: {0}", e), Sev::Error),
             }
-            json!({})
+            json!({"ok": err.is_none(), "error": err.unwrap_or_default()})
         }),
         "reservation_revert" => task(|| {
-            match Reservation::revert() {
+            let err = Reservation::revert();
+            match &err {
                 None => did(L::t("Reservation removed: the original value is back"), Sev::Info),
                 Some(e) => did(lf!("Reservation: {0}", e), Sev::Warn),
             }
-            json!({})
+            json!({"ok": err.is_none(), "error": err.unwrap_or_default()})
         }),
         "processes_list" => processes_list(),
         "process_apply" => process_apply(a),

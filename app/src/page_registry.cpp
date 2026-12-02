@@ -27,19 +27,14 @@ struct Meta {
 
 // Shell's constructor order and the Title / Section of each C# page.
 const Meta kMeta[(size_t)PageId::Count] = {
-	{"Overview", "Scheduler"},              // QuickPage
-	{"Masks", "Scheduler"},                 // MasksPage
-	{"Game threads", "Scheduler"},          // GameThreadsPage
-	{"Thread map", "Scheduler"},            // native-only
-	{"Processes", "Scheduler"},             // ProcessesPage
-	{"System changes", "System"},           // ChangesPage
-	{"Check", "Scheduler"},                 // CheckPage
-	{"Graphics card", "Hardware"},          // GpuPage
-	{"Drivers", "Hardware"},                // DriversPage
-	{"Power", "Hardware"},                  // PowerPage
-	{"Devices", "Hardware"},                // DevicesPage
-	{"Settings", "Settings"},               // SettingsPage
-	{"Updates and testing", "Settings"},    // UpdatePage
+	{"Game mask", "Cores"},
+	{"Programs", "Cores"},
+	{"Interrupts", "Cores"},
+	{"Graphics card", "System"},
+	{"Power", "System"},
+	{"System changes", "System"},
+	{"Settings", "Settings"},
+	{"Updates and testing", "Settings"},
 };
 
 class Placeholder : public Page {

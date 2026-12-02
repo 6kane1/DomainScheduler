@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <dxgi.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -36,6 +37,7 @@
 #include "shell.h"
 #include "theme.h"
 #include "tray.h"
+#include "tray_panel.h"
 #include "ui.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -328,7 +330,39 @@ void WakeIn(int ms)
 #ifdef DOS_UI_SHOT
 bool OnScreen() { return true; }
 #else
-bool OnScreen() { return g_hwnd && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd); }
+// 1.17.5: a window that another window covers completely (a game in full screen or borderless) is not on screen
+// either. Windows still calls it visible, and every frame of it was rasterized in software on all cores once a
+// second while the game ran. The answer is cached for a quarter of a second; when unsure the window counts as seen.
+static bool Covered()
+{
+	static double at = -1;
+	static bool covered = false;
+	double now = app::Now();
+	if (at >= 0 && now - at < 0.25) return covered;
+	at = now;
+	covered = false;
+	RECT me;
+	if (!GetWindowRect(g_hwnd, &me) || me.right <= me.left || me.bottom <= me.top) return false;
+	if (GetForegroundWindow() == g_hwnd) return false;
+	int steps = 0;
+	for (HWND w = GetWindow(g_hwnd, GW_HWNDPREV); w && steps < 400; w = GetWindow(w, GW_HWNDPREV), steps++)
+	{
+		if (!IsWindowVisible(w) || IsIconic(w)) continue;
+		LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+		if (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;   // overlays, tooltips: may be see-through
+		BOOL cloaked = FALSE;
+		if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
+		RECT r;
+		if (!GetWindowRect(w, &r)) continue;
+		if (r.left <= me.left && r.top <= me.top && r.right >= me.right && r.bottom >= me.bottom)
+		{
+			covered = true;
+			break;
+		}
+	}
+	return covered;
+}
+bool OnScreen() { return g_hwnd && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd) && !Covered(); }
 #endif
 
 void ShowWindow()
@@ -487,6 +521,8 @@ static int ShotMain()
 	int mx = -1, my = -1, cx = -1, cy = -1;
 	if (const char* m = getenv("DOS_SHOT_MOUSE")) sscanf(m, "%d,%d", &mx, &my);
 	if (const char* c = getenv("DOS_SHOT_CLICK")) sscanf(c, "%d,%d", &cx, &cy);
+	int c2x = -1, c2y = -1;   // DOS_SHOT_CLICK2: a second click after the first one was handled
+	if (const char* c = getenv("DOS_SHOT_CLICK2")) sscanf(c, "%d,%d", &c2x, &c2y);
 	std::vector<float> fb;
 	// DOS_SHOT_FRAMES: more frames = more animation time (0.25 s each) before the shot (the Thread map's pulses).
 	int frames = std::max(8, EnvInt("DOS_SHOT_FRAMES", 8));
@@ -495,7 +531,15 @@ static int ShotMain()
 		io.DeltaTime = 0.25f;
 		if (cx >= 0 && f == 1) { io.AddMousePosEvent((float)cx, (float)cy); io.AddMouseButtonEvent(0, true); }
 		else if (cx >= 0 && f == 2) io.AddMouseButtonEvent(0, false);
+		else if (c2x >= 0 && f == 4) { io.AddMousePosEvent((float)c2x, (float)c2y); io.AddMouseButtonEvent(0, true); }
+		else if (c2x >= 0 && f == 5) io.AddMouseButtonEvent(0, false);
 		else if (mx >= 0 && f >= 3) io.AddMousePosEvent((float)mx, (float)my);
+		// DOS_SHOT_WHEEL=x,y,notches: the wheel is turned at that point from frame 7 on (to check that panels scroll)
+		if (const char* w = getenv("DOS_SHOT_WHEEL"); w && f >= 7 && f < 10)
+		{
+			int wx = 0, wy = 0, wn = 0;
+			if (sscanf(w, "%d,%d,%d", &wx, &wy, &wn) == 3) { io.AddMousePosEvent((float)wx, (float)wy); io.AddMouseWheelEvent(0, (float)wn); }
+		}
 		if (f == 3 || f == 6) g_shell->Refresh();
 		// DOS_SHOT_SLEEP_MS: real time per frame, so jobs the page started (process list ...) can finish.
 		if (int ms = EnvInt("DOS_SHOT_SLEEP_MS", 0); ms > 0) Sleep((DWORD)ms);
@@ -507,6 +551,13 @@ static int ShotMain()
 		fb.assign((size_t)w * h * 3, 0.0f);
 		for (size_t i = 0; i < (size_t)w * h; i++) { fb[i * 3] = 6 / 255.0f; fb[i * 3 + 1] = 6 / 255.0f; fb[i * 3 + 2] = 8 / 255.0f; }
 		if (f == frames - 1) ShotRaster(ImGui::GetDrawData(), fb, w, h);
+	}
+	if (const char* tr = getenv("DOS_SHOT_TRAY"))
+	{
+		// the tray window is drawn with GDI: its own picture, off and as during a game
+		std::string base = tr;
+		traypanel::RenderTo((base + "-off.bmp").c_str(), 1.0f, false);
+		traypanel::RenderTo((base + "-on.bmp").c_str(), 1.0f, true);
 	}
 	const char* out = getenv("DOS_SHOT_OUT");
 	FILE* fp = fopen(out && *out ? out : "shot.bmp", "wb");
@@ -605,13 +656,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	if (stateEv) { stateIdx = n; handles[n++] = stateEv; }
 	uint64_t version = dos_state_version();
 	g_frames = 2;
+	double lastFrame = -1;
+	bool lastSeen = app::OnScreen();
 	while (!g_quit)
 	{
 		DWORD timeout = INFINITE;
 		double now = app::Now();
 		if (g_wakeAt > 0) timeout = (DWORD)std::max(0.0, std::ceil((g_wakeAt - now) * 1000.0));
 		if (!stateEv) timeout = std::min<DWORD>(timeout, 250);   // no event from the core: poll the version
-		if (g_frames > 0 && app::OnScreen()) timeout = 0;
+		// 1.17.5: at most 60 frames a second. Present(1) waits for the monitor, and on a 240 Hz monitor a mouse moving
+		// over the window drew 240 software frames a second on every core.
+		bool seen = app::OnScreen();
+		if (seen != lastSeen)
+		{
+			lastSeen = seen;
+			if (g_shell) g_shell->OnWindowState();   // the core hears it too: its window-only work stops
+			if (seen) g_frames = std::max(g_frames, 2);
+		}
+		if (g_frames > 0 && seen) timeout = (DWORD)std::max(0.0, std::ceil((lastFrame + 1.0 / 60.0 - now) * 1000.0));
+		else if (!seen && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd)) timeout = std::min<DWORD>(timeout, 500);   // covered: look again twice a second
 		DWORD w = MsgWaitForMultipleObjectsEx(n, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 		if (showIdx != (DWORD)-1 && w == WAIT_OBJECT_0 + showIdx) app::ShowWindow();
 		MSG m;
@@ -642,8 +705,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 		{
 			if (app::OnScreen())
 			{
-				Render();
-				g_frames--;
+				if (now - lastFrame >= 1.0 / 60.0 - 0.0005)
+				{
+					Render();
+					lastFrame = app::Now();
+					g_frames--;
+				}
 			}
 			else
 				g_frames = 0;

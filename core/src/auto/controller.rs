@@ -9,13 +9,13 @@
 //! leaves a method lets the panic go on.
 
 use super::burst_guard::{BurstGuard, BurstPolicy};
-use super::top5::{Top5, Top5Policy};
+use super::top5::{Top5, Top5Policy, Top5Slot};
 use crate::base::app_log::{AppLog, Sev};
 use crate::base::ci::{self, CiMapExt, CiSet, CiSetExt};
 use crate::base::fmt::Culture;
 use crate::base::hooks::lock;
 use crate::base::l::L;
-use crate::base::model::{ApplyOptions, ThreadSnap};
+use crate::base::model::{ApplyOptions, Preset, ThreadSnap};
 use crate::base::time::DateTime;
 use crate::engine::auto_logic::{AutoLogic, AutoPolicy, Classified, MaskPlan, ThreadRole};
 use crate::engine::background_deny::BackgroundDeny;
@@ -332,6 +332,9 @@ struct Cfg {
     self_load_line: Option<Arc<LineFn>>,
     mask_filter: Option<Arc<MaskFilterFn>>,
     faceit_allowed: Option<Arc<BoolFn>>,
+    /// True while another layer (the system threads optimizer, the Programs list) still holds values of its own:
+    /// what is left after this revert is then theirs and they put it back themselves; no warning is due.
+    others_hold: Option<Arc<BoolFn>>,
     timer_res: bool,
     heat: Option<Arc<HeatFn>>,
     soft: Option<Arc<SoftClose>>,
@@ -344,6 +347,11 @@ struct Cfg {
     no_class: bool,
     /// setting "AutoBg" off: Auto lowers no background program (and the timer guard does nothing)
     no_bg: bool,
+    /// 1.17.6-test3: rules by name instead of Top-5 (see `set_rules_mode`)
+    rules_mode: bool,
+    /// The two core tools (off = 0): processor sets for the game (soft) and hard affinity for the game.
+    game_sets: u64,
+    game_aff: u64,
 }
 
 struct St {
@@ -371,6 +379,13 @@ struct St {
     mask: Option<MaskPlan>,
     plan: Vec<Classified>,
     plan_tids: IndexSet<u32>,
+    /// 1.17.6-test4: the threads the rules mode gave a rule, for the pages (the Top-5 view is empty in that mode)
+    rules_view: Vec<Top5Slot>,
+    /// The game the core tools wrote to in this session, and which of the two fields (sets, affinity) were written:
+    /// a tool switched off while the game runs gives the field back all processors; the exact value returns at the end.
+    cores_pid: u32,
+    cores_sets: bool,
+    cores_aff: bool,
     confidence: f64,
     pins: bool,
     /// processes that were the game: never background
@@ -457,6 +472,10 @@ impl AutoController {
                 mask: None,
                 plan: Vec::new(),
                 plan_tids: IndexSet::new(),
+                rules_view: Vec::new(),
+                cores_pid: 0,
+                cores_sets: false,
+                cores_aff: false,
                 confidence: 0.0,
                 pins: false,
                 games: HashSet::new(),
@@ -532,6 +551,9 @@ impl AutoController {
         self.cfg_mut().mask_filter = f;
     }
     /// The "CS2 under FACEIT" switch (default `Guard.FaceitCs2Allowed`; tests set their own).
+    pub fn set_others_hold(&self, f: Option<Arc<BoolFn>>) {
+        self.cfg_mut().others_hold = f;
+    }
     pub fn set_faceit_allowed(&self, f: Option<Arc<BoolFn>>) {
         self.cfg_mut().faceit_allowed = f;
     }
@@ -585,6 +607,134 @@ impl AutoController {
     }
     pub fn auto_bg(&self) -> bool {
         !self.cfg().no_bg
+    }
+    /// 1.17.6-test3: the "rules by name" mode (setting RulesMode). The game gets the bundled thread rules of its
+    /// engine (priorities by thread name) and nothing else: no class change, no preferred cores, no mask, no Top-5.
+    pub fn set_rules_mode(&self, on: bool) {
+        self.cfg_mut().rules_mode = on;
+    }
+    /// The core tools: masks of the processors the game gets (0 = the tool is off).
+    pub fn set_game_cores(&self, sets: u64, aff: u64) {
+        let mut c = self.cfg_mut();
+        c.game_sets = sets;
+        c.game_aff = aff;
+    }
+    pub fn game_cores(&self) -> (u64, u64) {
+        let c = self.cfg();
+        (c.game_sets, c.game_aff)
+    }
+
+    /// What the rules pass writes for the two core tools now: (sets mask, affinity mask), 0 = leave the field alone.
+    fn cores_now(&self, game: u32) -> (u64, u64) {
+        let (want_sets, want_aff) = self.game_cores();
+        let full = TopoBuilder::live().map(|t| t.full_mask()).unwrap_or(0);
+        let mut s = self.s();
+        if s.cores_pid != game {
+            s.cores_pid = game;
+            s.cores_sets = false;
+            s.cores_aff = false;
+        }
+        let sets = if want_sets != 0 {
+            s.cores_sets = true;
+            want_sets
+        } else if s.cores_sets {
+            full
+        } else {
+            0
+        };
+        let aff = if want_aff != 0 {
+            s.cores_aff = true;
+            want_aff
+        } else if s.cores_aff {
+            full
+        } else {
+            0
+        };
+        (sets, aff)
+    }
+
+    pub fn rules_mode(&self) -> bool {
+        self.cfg().rules_mode
+    }
+
+    /// The game threads the pages show: the Top-5 slots, or in the rules mode the threads that got a rule.
+    pub fn threads_view(&self) -> Vec<Top5Slot> {
+        if self.rules_mode() {
+            self.s().rules_view.clone()
+        } else {
+            self.dynamic.view()
+        }
+    }
+
+    /// The bundled thread rules for a game by its file name (None: no rules for it).
+    pub fn bundled_rules(exe: &str) -> Option<Preset> {
+        // 1.17.6-test8: the profile of a game of the list (the user's own, the factory one or an empty one).
+        if super::games::Games::is_game(exe) { Some(super::games::Games::profile(exe)) } else { None }
+    }
+
+    /// The rules mode: the bundled rules are applied by the rule engine at every re-apply (new threads of the job pool
+    /// get their rule then); everything Top-5 wrote goes back first.
+    fn reapply_rules(&self, first: bool) -> bool {
+        let (game, exe) = {
+            let s = self.s();
+            (s.game, s.game_exe.clone())
+        };
+        if self.dynamic.running() {
+            self.dynamic.stop(true);
+        }
+        {
+            let mut s = self.s();
+            s.plan = Vec::new();
+            s.plan_tids = IndexSet::new();
+            s.pins = false;
+        }
+        let Some(preset) = Self::bundled_rules(&exe) else {
+            self.s().rules_view = Vec::new();
+            self.s().apply_errors = 0;
+            self.set_status(lf!("Game: {0} · no rules for this game, nothing is changed", &exe));
+            return true;
+        };
+        let (sets_mask, aff_mask) = self.cores_now(game);
+        let rep = self.e.apply(game, &preset, &ApplyOptions { do_mask: false, sets_mask, aff_mask, do_threads: true, warmup: false, game: true, first_match: true, ..Default::default() }, None);
+        if !rep.failures.is_empty() && rep.handle_level < 0 {
+            let sn = self.e.snapshot(game);
+            return if self.game_closing(&sn) { false } else { self.watchdog(L::t("The game process cannot be opened")) };
+        }
+        // What the pages show: every thread a rule took, the busiest first (the first matching rule wins, as applied).
+        let mut view: Vec<Top5Slot> = Vec::new();
+        if let Some(snap) = self.e.last_snap() {
+            let total = AutoLogic::total_rate(&snap).max(1) as f64;
+            let mut taken: HashSet<u32> = HashSet::new();
+            for rule in &preset.threads {
+                for row in Engine::filter_tid(Engine::rule_hits(rule, &snap.rows), &rule.tid) {
+                    if !taken.insert(row.tid) {
+                        continue;
+                    }
+                    let role = if rule.pattern.contains("MainThrd") {
+                        ThreadRole::Main
+                    } else if rule.pattern.contains("Render") {
+                        ThreadRole::Render
+                    } else {
+                        ThreadRole::Worker
+                    };
+                    let name = if row.desc.is_empty() { Engine::module_of(&row.sym).to_string() } else { row.desc.clone() };
+                    // the preferred core Windows itself gave the thread (read only; nothing is written)
+                    let lp = self.e.thread_ideal_now(game, row.tid).unwrap_or(u32::MAX);
+                    view.push(Top5Slot { index: 0, tid: row.tid, lp, prio: Engine::tprio(&rule.prio), share: row.rate as f64 / total, score: 0.0, role, name, since: DateTime::MIN, placed: false });
+                }
+            }
+            view.sort_by(|a, b| b.share.total_cmp(&a.share).then(a.tid.cmp(&b.tid)));
+            for (i, v) in view.iter_mut().enumerate() {
+                v.index = i as i32;
+            }
+        }
+        if first {
+            note(lf!("Rules by name: {0} thread rules for {1}, {2} threads matched", preset.threads.len(), &exe, view.len()));
+        }
+        self.s().rules_view = view;
+        self.s().apply_errors = 0;
+        self.set_status(lf!("Game: {0} · rules by name", &exe));
+        true
     }
 
     /// 1.17.4-test1: the session counters (auto::diag) as one line; "" when no game is handled.
@@ -650,7 +800,10 @@ impl AutoController {
             return;
         }
         self.s().top5_mode = on;
-        note(if on { L::t("Thread mode: dynamic Top-5") } else { L::t("Thread mode: role plan") });
+        if !self.rules_mode() {
+            // with rules by thread name this line would be false: no thread is laid out at all
+            note(if on { L::t("Thread mode: dynamic Top-5") } else { L::t("Thread mode: role plan") });
+        }
         self.relayout_locked();
     }
 
@@ -869,6 +1022,7 @@ impl AutoController {
             note(lf!("Reverted ({0}): {1} values", why, n));
         }
         self.save_after_revert(self.session_start());
+        crate::base::app_log::AppLog::flush(); // the end of a session is in the file at once, not a minute later
         self.s().last_revert_reason = why.to_string();
         n
     }
@@ -882,8 +1036,9 @@ impl AutoController {
                 s.started_utc = started;
             }
             s.clean_shutdown = !self.e.pending();
-            if !s.clean_shutdown {
-                note_sev(L::t("Not every value could be put back: they stay saved and are restored at the next start"), Sev::Warn);
+            let theirs = self.cfg().others_hold.clone().map(|f| f()).unwrap_or(false);
+            if !s.clean_shutdown && !theirs {
+                note_sev(format!("{} ({})", L::t("Not every value could be put back: they stay saved and are restored at the next start"), self.e.pending_text()), Sev::Warn);
             }
             match self.shared.save_fn() {
                 Some(f) => f(&s),
@@ -1005,7 +1160,38 @@ impl AutoController {
     }
 
     fn reapply_tick(&self) -> bool {
-        self.s().tick % (AutoPolicy::REAPPLY_MS / 1000).clamp(1, 1000) == 0
+        // the rules mode re-applies every 2 s, so a new thread of the job pool gets its rule at once
+        let ms = if self.rules_mode() { Self::RULES_REAPPLY_MS } else { AutoPolicy::REAPPLY_MS };
+        self.s().tick % (ms / 1000).clamp(1, 1000) == 0
+    }
+
+    /// The rules mode: re-apply period.
+    pub const RULES_REAPPLY_MS: i32 = 2000;
+
+    /// The rules mode: a game is any running program of the watchlist, in front or not (an anti-cheat game or a
+    /// protected one is still refused by the gate). The first in process order wins.
+    fn detect_by_name(&self) -> u32 {
+        let procs = self.e.processes_now();
+        let running = Self::running_exes(&procs);
+        let own = self.probe.self_pid();
+        {
+            let mut s = self.s();
+            s.blocked = String::new();
+            s.unrecognized = false;
+            s.not_watched = String::new();
+        }
+        for (pid, p) in procs.iter() {
+            // the games are the ones the rules know
+            if *pid == 0 || *pid == 4 || *pid == own || Self::bundled_rules(&p.0).is_none() {
+                continue;
+            }
+            if let Some(why) = Guard::gate_with(&p.0, Op::Process, false, Some(&running), self.faceit_allowed()) {
+                self.s().blocked = why;
+                continue;
+            }
+            return *pid;
+        }
+        0
     }
 
     fn tick_locked(&self) {
@@ -1027,7 +1213,7 @@ impl AutoController {
                     }
                     self.frames.watch(target); // the frametime baseline is collected before the first change
                     self.set_status(L::t("Detecting the game…"));
-                } else if (now - since).total_ms() >= AutoPolicy::ENTER_STABLE_MS as f64 {
+                } else if self.rules_mode() || (now - since).total_ms() >= AutoPolicy::ENTER_STABLE_MS as f64 {
                     if (now - arming).total_ms() > (AutoPolicy::ARMING_TIMEOUT_MS + AutoPolicy::ENTER_STABLE_MS) as f64 {
                         self.s().candidate = 0; // the attempt took too long: stay armed and try again
                         self.set_status(L::t("Waiting for the game…"));
@@ -1185,6 +1371,9 @@ impl AutoController {
     }
 
     fn detect(&self, now: DateTime) -> u32 {
+        if self.rules_mode() {
+            return self.detect_by_name();
+        }
         let procs = self.e.processes_now();
         let mut windows = self.probe.window_pids();
         let fg = self.probe.foreground_pid();
@@ -1342,6 +1531,9 @@ impl AutoController {
     }
 
     fn reapply_core(&self, t: Option<&Topo>, now: DateTime, first: bool) -> bool {
+        if self.rules_mode() {
+            return self.reapply_rules(first);
+        }
         let Some(t) = t else { std::panic::panic_any(Ex::null_ref()) };
         // Mask (12.5).
         let mut mp = AutoLogic::build_mask(t, Reservation::reserved());
@@ -1612,7 +1804,7 @@ impl AutoController {
             Some(w) => procs.iter().filter(|(_, p)| w.ci_contains(&p.0)).map(|(k, _)| *k).collect(),
         };
         if let Some(soft) = self.soft() {
-            soft.tick(&|pid| self.e.processes_now().contains_key(&pid));
+            soft.tick(&|pid| self.e.process_exists(pid));
         }
         if !on || games.is_empty() {
             if !self.s().bg_standalone {

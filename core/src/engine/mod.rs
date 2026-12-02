@@ -16,6 +16,8 @@
 //!   `thread_eligible`, `rule_hits`, `filter_tid`, `match_for`, `wildcard`, `keeps_timer`, `session_proc_valid`,
 //!   `session_thread_valid`. Types `Target`, `ProcInfo`, `Wildcard`, `ReGate` (a re-entrant lock like C# `lock`).
 //! - [`sys_layer`]: `SysLayer::new(Arc<Engine>)`, `configure`, `invalidate`, `pass(skip)`, `last_targets`, `passes`.
+//! - [`strict_sys`] (1.17.4-test2): `StrictSys::new(Arc<Engine>)`, `drive(on, game, own, now)`, `release()`: the strict
+//!   system-thread profile while Auto handles a game (setting "SysThreadsStrict").
 //! - [`thread_ini`]: `ThreadIni::{load_bundled, parse, self_test, self_test_of, exe_of, valid_prio, install_hooks}`,
 //!   `IniResult`, `Row`, `TEXT_HOOK`.
 //! - [`auto_logic`]: `AutoPolicy` (constants), `ThreadRole`, `Classified`, `MaskPlan`, `AutoLogic::{pick_mask,
@@ -45,6 +47,8 @@ pub mod game_power;
 pub mod guard;
 pub mod session;
 pub mod soft_close;
+pub mod programs;
+pub mod strict_sys;
 pub mod sys_layer;
 pub mod tables;
 pub mod thread_ini;

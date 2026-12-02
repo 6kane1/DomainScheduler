@@ -35,11 +35,14 @@
 
 pub mod autostart;
 pub mod boot_guard;
+pub mod cleanup;
 pub mod deps;
 pub mod devices;
 pub mod http;
 pub mod legacy_import;
 pub mod maintenance;
+pub mod snapshots;
+pub mod startup;
 pub mod store;
 pub mod tweaks;
 pub mod updater;

@@ -23,6 +23,8 @@ pub struct Top5Policy;
 
 impl Top5Policy {
     pub const SLOTS: usize = 5;
+    /// 1.17.6-test2: the fixed layout chooses its threads this long after the game was taken
+    pub const SETTLE_SECONDS: i32 = 30;
     pub const HOLD_TICKS: i32 = 2;
     pub const MAX_MOVES_PER_TICK: i32 = 2;
     pub const FOREIGN_HOLD_TICKS: i32 = 3;
@@ -110,6 +112,16 @@ pub struct Top5Plan {
     /// 1.17.4-test1: the slots keep their processors (no moves for busy, interrupt or wait reasons). Set when the ideal
     /// processor is not written at all: moving a slot would only change a number nobody uses.
     fixed_cores: bool,
+    /// 1.17.5: every slot processor is of the same kind (same efficiency class, same cache). Two members that only
+    /// trade places in the ranking then keep the processors they run on: the rank decides the priority, and moving
+    /// both threads to each other's core bought nothing but two cold caches.
+    equal_cores: bool,
+    /// 1.17.6-test2 ("fixed layout", the owner's experiment): nothing is touched for the first `SETTLE_SECONDS` of a
+    /// game; then the five leading threads are chosen once, each gets its processor, and the layout stays: no
+    /// re-ranking, no trades, no moves away from busy processors. Only a slot whose thread ended is filled again.
+    fixed_layout: bool,
+    layout_since: Option<DateTime>,
+    layout_done: bool,
     /// What happened in the last step, in words (for the page).
     pub events: Vec<String>,
 }
@@ -139,6 +151,21 @@ impl Top5Plan {
     /// 1.17.4-test1: the physical core of each processor (lp, core); processors not listed count as cores of their own.
     pub fn set_core_ids(&mut self, ids: &[(u32, u32)]) {
         self.core_of = ids.iter().copied().collect();
+    }
+
+    /// 1.17.6-test2: the fixed layout on or off (see `fixed_layout`); a change starts the layout anew.
+    pub fn set_fixed_layout(&mut self, on: bool) {
+        if self.fixed_layout != on {
+            self.fixed_layout = on;
+            self.layout_since = None;
+            self.layout_done = false;
+            self.tid = [0; Top5Policy::SLOTS];
+        }
+    }
+
+    /// 1.17.5: true = the slot processors are all alike (see `equal_cores`).
+    pub fn set_equal_cores(&mut self, on: bool) {
+        self.equal_cores = on;
     }
 
     /// 1.17.4-test1: true = the slots keep their processors (see `fixed_cores`).
@@ -189,6 +216,42 @@ impl Top5Plan {
         self.moved.get(&tid).map(|at| (now - *at).total_ms() < Top5Policy::DWELL_MS as f64).unwrap_or(false)
     }
 
+    /// The fixed layout: wait, choose once, then only replace threads that ended.
+    fn step_fixed(&mut self, now: DateTime, alive: &IndexSet<u32>) -> i32 {
+        let since = *self.layout_since.get_or_insert(now);
+        if !self.layout_done && (now - since).total_seconds() < Top5Policy::SETTLE_SECONDS as f64 {
+            return 0; // still measuring which threads lead; nothing is written
+        }
+        let mut moves = 0;
+        for i in 0..self.slots {
+            let t = self.tid[i];
+            if t != 0 && !alive.contains(&t) {
+                self.tid[i] = 0;
+                self.events.push(lf!("slot {0}: thread {1} is gone", i + 1, t));
+            }
+        }
+        let members: IndexSet<u32> = self.tid.iter().copied().filter(|t| *t != 0).collect();
+        let mut outside: Vec<u32> = alive.iter().copied().filter(|t| !members.contains(t) && self.score(*t) >= Top5Policy::MIN_SCORE).collect();
+        outside.sort_by(|a, b| self.score(*b).total_cmp(&self.score(*a)).then(a.cmp(b)));
+        let first = !self.layout_done;
+        for i in 0..self.slots {
+            if self.tid[i] != 0 || outside.is_empty() {
+                continue;
+            }
+            let t = outside.remove(0);
+            self.put(i, t, now);
+            moves += 1;
+            self.events.push(if first {
+                lf!("fixed layout: thread {0} on processor {1}", t, self.lp[i])
+            } else {
+                lf!("slot {0}: thread {1} enters", i + 1, t)
+            });
+        }
+        self.layout_done = true;
+        self.moves += moves;
+        moves
+    }
+
     fn put(&mut self, slot: usize, tid: u32, now: DateTime) {
         self.tid[slot] = tid;
         if tid != 0 {
@@ -228,6 +291,10 @@ impl Top5Plan {
             self.low.shift_remove(&g);
             self.moved.shift_remove(&g);
             self.since.shift_remove(&g);
+        }
+
+        if self.fixed_layout {
+            return self.step_fixed(now, &alive);
         }
 
         // Members that ended, may no longer be touched, or went quiet leave their slot.
@@ -329,6 +396,21 @@ impl Top5Plan {
                 || self.locked(b, now)
                 || (a != 0 && self.locked(a, now))
             {
+                i += 1;
+                continue;
+            }
+            if self.equal_cores {
+                // the ranks change, the processors stay with their threads: nothing is written but a priority
+                self.tid[i] = b;
+                self.tid[i + 1] = a;
+                self.lp.swap(i, i + 1);
+                self.foreign_hold.swap(i, i + 1);
+                self.swap_lead[i] = 0;
+                self.events.push(if a == 0 {
+                    lf!("slot {0}: thread {1} moves up (keeps its processor)", i + 1, b)
+                } else {
+                    lf!("slots {0} and {1}: threads {2} and {3} trade ranks (processors kept)", i + 1, i + 2, b, a)
+                });
                 i += 1;
                 continue;
             }
@@ -465,7 +547,7 @@ struct St {
     applied: IndexMap<u32, (Option<u32>, Option<i32>)>,
     /// 1.17.4-test1: (ideal processors written, priorities written) the applied values were made with; a change of
     /// the settings puts every thread back first and lets the next reconcile write the new way.
-    policy: (bool, bool),
+    policy: (bool, bool, bool),
     log: VecDeque<String>,
     /// every thread the last snapshot saw, candidate or not
     known: IndexSet<u32>,
@@ -498,6 +580,7 @@ pub struct Top5 {
     ideal_on: AtomicBool,
     /// 1.17.4-test1: setting "Top5Prio" (the slots' priorities are written; default on).
     prio_on: AtomicBool,
+    fixed_on: AtomicBool,
     diag: Arc<Diag>,
 }
 
@@ -511,7 +594,7 @@ impl Top5 {
                 h: IndexMap::new(),
                 meta: IndexMap::new(),
                 applied: IndexMap::new(),
-                policy: (true, true),
+                policy: (true, true, false),
                 log: VecDeque::new(),
                 known: IndexSet::new(),
                 plan: Top5Plan::new(),
@@ -529,6 +612,7 @@ impl Top5 {
             irq_shares: RwLock::new(None),
             ideal_on: AtomicBool::new(true),
             prio_on: AtomicBool::new(true),
+            fixed_on: AtomicBool::new(false),
             diag: Arc::new(Diag::new()),
         }
     }
@@ -556,8 +640,13 @@ impl Top5 {
         self.prio_on.load(Ordering::SeqCst)
     }
 
-    fn policy_now(&self) -> (bool, bool) {
-        (self.ideal(), self.prio())
+    fn policy_now(&self) -> (bool, bool, bool) {
+        (self.ideal(), self.prio(), self.fixed_on.load(Ordering::SeqCst))
+    }
+
+    /// 1.17.6-test2: setting Top5Fixed (see `Top5Plan::fixed_layout`).
+    pub fn set_fixed_layout(&self, on: bool) {
+        self.fixed_on.store(on, Ordering::SeqCst);
     }
 
     /// 1.16.1 Test 2: p99 ready wait (ms) of a game thread from the wait probe; None or -1 = unknown.
@@ -622,7 +711,10 @@ impl Top5 {
         s.plan = Top5Plan::new();
         s.plan.set_cores(&cores);
         s.plan.set_core_ids(&cands.iter().map(|c| (c.lp as u32, c.core as u32)).collect::<Vec<_>>());
+        s.plan.set_equal_cores(cands.first().map(|f| cands.iter().all(|c| c.eff == f.eff && c.llc == f.llc)).unwrap_or(false));
         s.policy = self.policy_now();
+        let layout = s.policy.2;
+        s.plan.set_fixed_layout(layout);
         let fixed = !s.policy.0;
         s.plan.set_fixed_cores(fixed);
         if s.plan.slot_count() == 0 {
@@ -700,6 +792,7 @@ impl Top5 {
             s.applied.clear();
             s.policy = pol;
             s.plan.set_fixed_cores(!pol.0);
+            s.plan.set_fixed_layout(pol.2);
         }
         // Handles: a thread is opened once; ended threads are closed.
         let live: IndexSet<u32> = tids.iter().copied().collect();
@@ -1173,4 +1266,99 @@ mod tests {
         plan.step(t, &[], None, None);
         assert!(plan.desired().is_empty());
     }
+    // ---- 1.17.5 ----
+
+    /// A deterministic game-like load: a main and a render thread, and five workers whose shares drift around each
+    /// other. Returns (processor changes of threads that stayed in the five, rank trades).
+    fn drift(equal: bool, ticks: i32) -> (i32, i32) {
+        let mut plan = Top5Plan::new();
+        plan.set_cores(&[2, 4, 6, 8, 10, 12, 14]);
+        plan.set_core_ids(&[(2, 1), (4, 2), (6, 3), (8, 4), (10, 5), (12, 6), (14, 7)]);
+        plan.set_equal_cores(equal);
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f64 / (1u32 << 24) as f64
+        };
+        let mut shares = [0.40, 0.22, 0.11, 0.10, 0.10, 0.09, 0.09];
+        let mut last: IndexMap<u32, u32> = IndexMap::new();
+        let (mut changes, mut trades) = (0, 0);
+        for k in 0..ticks {
+            for s in shares.iter_mut().skip(1) {
+                *s = (*s * (0.75 + 0.5 * rnd())).clamp(0.05, 0.30);
+            }
+            let cands: Vec<Cand> = (0..7).map(|i| c(i as u32 + 1, shares[i], if i == 0 { ThreadRole::Main } else if i == 1 { ThreadRole::Render } else { ThreadRole::Worker })).collect();
+            plan.step(t0().add_seconds(k as f64), &cands, None, None);
+            trades += plan.events.iter().filter(|e| e.contains("swap") || e.contains("trade") || e.contains("moves up")).count() as i32;
+            let now: IndexMap<u32, u32> = plan.desired().iter().map(|s| (s.tid, s.lp)).collect();
+            changes += now.iter().filter(|(t, lp)| last.get(*t).map(|old| old != *lp).unwrap_or(false)).count() as i32;
+            last = now;
+        }
+        (changes, trades)
+    }
+
+    /// On alike cores a rank trade moves no thread to another processor; on unlike cores the earlier behaviour stays.
+    #[test]
+    fn rank_trades_on_alike_cores_keep_every_thread_on_its_processor() {
+        let (old_changes, old_trades) = drift(false, 180);
+        let (new_changes, new_trades) = drift(true, 180);
+        assert!(old_trades > 5 && new_trades > 5, "the load must make the ranks change: {old_trades} / {new_trades}");
+        assert!(old_changes >= old_trades, "before: every trade moved threads ({old_changes} changes, {old_trades} trades)");
+        assert_eq!(0, new_changes, "alike cores: a thread that stays in the five keeps its processor");
+        // the two leading ranks still carry the raised priority
+        let mut plan = Top5Plan::new();
+        plan.set_cores(&[2, 4, 6, 8, 10]);
+        plan.set_equal_cores(true);
+        for k in 0..3 {
+            plan.step(t0().add_seconds(k as f64), &[cw(1, 0.30), cw(2, 0.20), cw(3, 0.10)], None, None);
+        }
+        let lp3 = slot_of(&plan, 3).lp;
+        for k in 3..12 {
+            plan.step(t0().add_seconds(k as f64), &[cw(1, 0.30), cw(2, 0.05), cw(3, 0.25)], None, None);
+        }
+        assert_eq!(Some(1), slot_of(&plan, 3).prio, "thread 3 rose to the second rank");
+        assert_eq!(None, slot_of(&plan, 2).prio);
+        assert_eq!(lp3, slot_of(&plan, 3).lp, "and kept its processor");
+    }
+
+    /// Numbers for the comparison table (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn bench_top5_processor_changes() {
+        let (o, ot) = drift(false, 180);
+        let (n, nt) = drift(true, 180);
+        println!("BENCH top5 180 s drift: processor changes before {o} (rank trades {ot}), after {n} (rank trades {nt})");
+    }
+
+    /// 1.17.6-test2: the fixed layout waits 30 s, lays the five leading threads out once and never moves them again.
+    #[test]
+    fn the_fixed_layout_is_chosen_once_after_30_seconds_and_stays() {
+        let mut plan = Top5Plan::new();
+        plan.set_cores(&[2, 4, 6, 8, 10, 12, 14]);
+        plan.set_fixed_layout(true);
+        let load = |k: i32| -> Vec<Cand> {
+            // after the layout the ranking turns upside down: under the dynamic rules threads would trade and be replaced
+            let flip = k >= 40;
+            (1..=7u32).map(|t| cw(t, if flip { 0.05 * t as f64 } else { 0.40 - 0.05 * t as f64 })).collect()
+        };
+        for k in 0..30 {
+            assert_eq!(0, plan.step(t0().add_seconds(k as f64), &load(k), None, None));
+            assert!(tids(&plan).is_empty(), "nothing is laid out before 30 s (second {k})");
+        }
+        assert_eq!(5, plan.step(t0().add_seconds(30.0), &load(30), None, None));
+        assert_eq!(vec![1, 2, 3, 4, 5], tids(&plan));
+        let before: Vec<(u32, u32)> = plan.desired().iter().map(|s| (s.tid, s.lp)).collect();
+        let busy = |_lp: u32| 0.9; // every processor "busy with other programs": the dynamic rules would move the slots
+        for k in 31..120 {
+            assert_eq!(0, plan.step(t0().add_seconds(k as f64), &load(k), Some(&busy), Some(&busy)), "second {k}");
+        }
+        assert_eq!(before, plan.desired().iter().map(|s| (s.tid, s.lp)).collect::<Vec<_>>());
+        // a thread that ended frees its slot; the best thread outside takes that same processor, the others stay
+        let lp3 = slot_of(&plan, 3).lp;
+        let without3: Vec<Cand> = load(120).into_iter().filter(|c| c.tid != 3).collect();
+        assert_eq!(1, plan.step(t0().add_seconds(120.0), &without3, None, None));
+        assert_eq!(lp3, slot_of(&plan, 7).lp);
+        assert_eq!(before.iter().filter(|(t, _)| *t != 3).copied().collect::<Vec<_>>(), plan.desired().iter().filter(|s| s.tid != 7).map(|s| (s.tid, s.lp)).collect::<Vec<_>>());
+    }
+
 }

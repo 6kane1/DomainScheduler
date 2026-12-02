@@ -88,9 +88,9 @@ bool CheckRow(const char* id, std::string_view label, std::string_view hint, boo
 	boxY = r.Min.y + S(1);
 	ImRect box(ImVec2(std::round(r.Min.x), std::round(boxY)), ImVec2(std::round(r.Min.x + S(16)), std::round(boxY + S(16))));
 	// Paint(): on = Accent fill and line, off = Panel fill and a Dim line; hover over an unchecked box = Accent line.
-	ImU32 fill = C(value ? "Accent" : "Panel", op);
-	ImU32 line = C(value ? "Accent" : (hovered && enabled ? "Accent" : "Dim"), op);
-	DrawBorder(dl, box, fill, line, 1, 2);
+	ImU32 fill = C(value ? "Strong" : "Well", op);
+	ImU32 line = C(value ? "Strong" : (hovered && enabled ? "Dim" : "Edge"), op);
+	DrawBorder(dl, box, fill, line, 1, 3);
 	if (value)
 	{
 		const char* mark = "\xE2\x9C\x93";   // ✓, mono FsBody*0.9 in Ink
@@ -141,7 +141,7 @@ std::string Combo::Key() const { return sel_ >= 0 && sel_ < (int)opts_.size() ? 
 bool Combo::Draw(const char* id)
 {
 	ImGuiID gid = ImGui::GetID(id);
-	ImRect r = Place(ImVec2(std::round(S(width)), std::round(S(32))), margin, gid);
+	ImRect r = Place(ImVec2(std::round(S(width)), std::round(S(height))), margin, gid);
 	ImGui::PushID(id);
 	bool open = ImGui::IsPopupOpen("##pop");
 	bool hovered = false, held = false;
@@ -149,19 +149,20 @@ bool Combo::Draw(const char* id)
 	if (enabled) pressed = ImGui::ButtonBehavior(r, gid, &hovered, &held, ImGuiButtonFlags_PressedOnClick);   // ClickMode.Press
 	float op = enabled ? 1.0f : 0.45f;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	const char* bg = hovered ? "Hover" : "Panel2";
-	const char* line = open ? "Accent" : hovered ? "AccentLine" : "Line";
-	DrawBorder(dl, r, C(bg, op), C(line, op), 1, 3);
+	const char* bg = "Pop";
+	const char* line = open ? "Dim" : hovered ? "Edge" : "Line2";
+	DrawBorder(dl, r, C(bg, op), C(line, op), 1, RadiusCtl);
 	// The arrow: "M0,0 L4,4 L8,0", Accent, 1.2, right margin 10, centred.
 	ImVec2 a(r.Max.x - S(10) - S(8), std::round(r.GetCenter().y - S(2)));
 	ImVec2 pts[3] = {a, a + S(4, 4), a + S(8, 0)};
-	dl->AddPolyline(pts, 3, C("Accent", op), ImDrawFlags_None, S(1.2f));
+	dl->AddPolyline(pts, 3, C("Dim", op), ImDrawFlags_None, S(1.5f));
 	if (sel_ >= 0 && sel_ < (int)opts_.size())
 	{
 		const std::string& t = opts_[(size_t)sel_].Label;
-		float px = FontPx(Face::Ui, FsBody);
+		const float em = height <= 26 ? 11.0f : 12.0f;   // the small one of a list row, as select.sm of the reference
+		float px = FontPx(Face::Ui, em);
 		float maxW = std::max(0.0f, r.GetWidth() - S(10) - S(26));
-		TextAt(dl, ImVec2(r.Min.x + S(10), r.GetCenter().y - px * 0.5f), Face::Ui, Weight::Normal, FsBody, C("Strong", op), t, maxW);
+		TextAt(dl, ImVec2(r.Min.x + S(10), r.GetCenter().y - px * 0.5f), Face::Ui, Weight::Medium, em, C("Strong", op), t, maxW);
 	}
 	if (tip) Tip(tip);
 	if (pressed)
@@ -315,8 +316,8 @@ void Table::Draw(const char* id, ImVec2 size)
 	if (size.y <= 0) size.y = std::max(S(40), ImGui::GetContentRegionAvail().y);
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	// The caption row: padding 8,0,16,7, a line below; each cell has a right margin of 8.
-	float capEm = FsSmall * 0.95f;
-	float capPx = FontPx(Face::Mono, capEm);
+	float capEm = FsNote;
+	float capPx = FontPx(Face::Ui, capEm);
 	float headH = capPx + S(7) + Px1();
 	{
 		std::vector<float> w = Widths(size.x - S(8) - S(16));
@@ -324,7 +325,7 @@ void Table::Draw(const char* id, ImVec2 size)
 		for (size_t i = 0; i < cols_.size(); i++)
 		{
 			if (w[i] - S(8) >= 1)   // 0 would mean "no limit" to TextAt
-				TextFit(dl, ImVec2(x, p.y), Face::Mono, Weight::Semi, capEm, C("Dim"), Spaced(cols_[i].first), w[i] - S(8), ImGui::GetID((int)(3000 + i)));
+				TextFit(dl, ImVec2(x, p.y), Face::Ui, Weight::Normal, capEm, C("Dim"), cols_[i].first, w[i] - S(8), ImGui::GetID((int)(3000 + i)));
 			x += w[i];
 		}
 		DrawEdges(dl, ImRect(p, ImVec2(p.x + size.x, p.y + headH)), C("Line"), Thick(0, 0, 0, 1));

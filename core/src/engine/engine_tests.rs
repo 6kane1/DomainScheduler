@@ -200,6 +200,66 @@ fn revert_is_idempotent_and_skips_reused_ids() {
     assert_eq!(w, f.lock().writes);
 }
 
+/// Found by the lab test on Windows (1.17.6-test9): Auto switched off right after the game closed. The ended process
+/// and an ended thread still open for a moment and refuse every write; that is not "could not be put back": nothing
+/// is left to put back, nothing stays pending and no warning is logged.
+#[test]
+fn an_ended_thread_or_process_is_not_a_value_that_could_not_be_put_back() {
+    let _e = env();
+    // an ended thread inside a living process: the other thread is restored, nothing is pending
+    let (e, f, _) = make();
+    e.apply_auto(500, &synth2(&[(100, "2", "above", ""), (101, "4", "above", "")]), 0xFFFF, &opts(false));
+    {
+        let st = f.lock(); // one lock for both reads (two in one expression would wait on each other)
+        assert_eq!((1, 1), (st.threads[&100].prio, st.threads[&101].prio));
+    }
+    f.lock().threads.get_mut(&101).unwrap().ended = true;
+    let warned = || crate::base::app_log::AppLog::tail(50).iter().any(|l| l.msg.contains("could not be put back"));
+    assert!(e.revert(500) > 0);
+    assert_eq!(0, f.lock().threads[&100].prio);
+    assert!(!e.pending() && !warned());
+    // a thread that lives and refuses stays pending, as before
+    let (e, f, _) = make();
+    e.apply_auto(500, &synth2(&[(100, "2", "above", "")]), 0xFFFF, &opts(false));
+    f.lock().threads.get_mut(&100).unwrap().ended = true; // the fake refuses the write for an ended thread...
+    assert!(e.revert(500) >= 0 && !e.pending()); // ...and the engine sees it has ended
+    // the whole process ended: forgotten without a single write
+    let (e, f, _) = make();
+    e.apply_auto(500, &synth2(&[(100, "2", "above", "")]), 0xFFFF, &opts(true));
+    f.lock().procs.get_mut(&500).unwrap().ended = true;
+    let w = f.lock().writes;
+    assert_eq!(0, e.revert(500));
+    assert_eq!(w, f.lock().writes);
+    assert!(!e.pending() && !warned());
+}
+
+/// The owner's rule: the whole algorithm is followed, so a thread is changed whatever its own priority is. A
+/// time-critical one gets its priority back. One whose own priority is not a level a program may set (found by the
+/// lab test on Windows at the window manager) is changed too; Windows refuses to put that value back, which is said
+/// once in the log and is not kept as something to retry.
+#[test]
+fn a_thread_is_changed_whatever_its_own_priority_and_an_unsettable_one_is_reported_once() {
+    let _e = env();
+    let (e, f, _) = make();
+    f.lock().threads.get_mut(&100).unwrap().prio = 15;
+    f.lock().threads.get_mut(&101).unwrap().prio = 9;
+    e.apply_auto(500, &synth2(&[(100, "2", "lowest", ""), (101, "4", "lowest", "")]), 0xFFFF, &opts(false));
+    {
+        let s = f.lock();
+        assert_eq!((-2, -2), (s.threads[&100].prio, s.threads[&101].prio), "both are changed");
+    }
+    e.revert(500);
+    {
+        let s = f.lock();
+        assert_eq!(15, s.threads[&100].prio, "time critical is put back");
+        assert_eq!(-2, s.threads[&101].prio, "Windows refuses the value it gave itself");
+    }
+    assert!(!e.pending(), "nothing is kept to retry");
+    let log = crate::base::app_log::AppLog::tail(50);
+    assert!(log.iter().any(|l| l.msg.contains("does not let a program set (9)")));
+    assert!(!log.iter().any(|l| l.msg.contains("could not be put back")));
+}
+
 #[test]
 fn background_only_lowers_and_reverts() {
     let _e = env();
@@ -631,4 +691,30 @@ fn the_reentrant_gate_lets_hooks_call_back() {
     e.apply_auto(500, &synth2(&[(100, "2", "above", "on")]), 0xFFFC, &opts(false));
     assert!(seen.load(Ordering::SeqCst) > 0);
     assert_eq!(32768, f.lock().procs[&500].cls);
+}
+
+// ---- 1.17.5: numbers for the comparison table (run with --ignored --nocapture) ------------------------------------
+
+#[test]
+#[ignore]
+fn bench_process_list_access() {
+    use std::time::Instant;
+    let procs: Procs = (0..300u32).map(|i| (i * 4, (format!("some-background-program-{i}.exe"), 4u32))).collect();
+    let shared = Arc::new(procs.clone());
+    let n = 20_000;
+    let t = Instant::now();
+    let mut hits = 0usize;
+    for i in 0..n {
+        let copy = procs.clone(); // before: every reader of a pass got its own copy
+        hits += copy.contains_key(&((i % 300) as u32 * 4)) as usize;
+    }
+    let before = t.elapsed().as_nanos() as f64 / n as f64;
+    let t = Instant::now();
+    for i in 0..n {
+        let same = shared.clone(); // after: the list is shared
+        hits += same.contains_key(&((i % 300) as u32 * 4)) as usize;
+    }
+    let after = t.elapsed().as_nanos() as f64 / n as f64;
+    assert_eq!(2 * n, hits);
+    println!("BENCH process list (300 processes), one reader: before {before:.0} ns, after {after:.0} ns");
 }

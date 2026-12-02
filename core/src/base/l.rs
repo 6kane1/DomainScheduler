@@ -262,7 +262,8 @@ mod tests {
             assert_eq!(placeholders(k), placeholders(v), "placeholders differ: {} => {}", k, v);
         }
         let root = env!("CARGO_MANIFEST_DIR");
-        let page = std::fs::read_to_string(format!("{root}/../app/src/pages/thread_map.cpp")).unwrap();
+        // every text of the tools view (the app side and the core side) has a Russian entry
+        let page = std::fs::read_to_string(format!("{root}/../app/src/shell_tools.cpp")).unwrap();
         let mut keys = Vec::new();
         for pat in ["L::T(\"", "L::F(\""] {
             let mut from = 0;
@@ -273,23 +274,27 @@ mod tests {
                 from = end;
             }
         }
-        keys.extend(["wakes", "takes the core", "waits for a lock", "calls"].map(String::from));
-        for f in ["etw/thread_map.rs", "ffi/thread_map.rs", "auto/top5.rs", "auto/diag.rs"] {
+        for f in ["ffi/pages/opt.rs", "auto/top5.rs", "auto/diag.rs"] {
             keys.extend(literals(&std::fs::read_to_string(format!("{root}/src/{f}")).unwrap()));
         }
-        let home = std::fs::read_to_string(format!("{root}/src/ffi/pages/home.rs")).unwrap();
         let other = std::fs::read_to_string(format!("{root}/src/ffi/pages/other.rs")).unwrap();
-        // 1.17.4-test1: the Auto component switches too.
-        for k in ["AutoThreads", "Top5Prio", "Top5Ideal", "GameClassAbove", "AutoBg"] {
-            let a = other.find(&format!("(\"{k}\"")).unwrap();
-            keys.extend(literals(&other[a..a + other[a..].find('\n').unwrap()]));
+        let a = other.find("(\"LiveIrq\"").unwrap();
+        keys.extend(literals(&other[a..a + other[a..].find('\n').unwrap()]));
+        // the names, descriptions and scopes of the tools table (plain literals there, translated when drawn)
+        let (ta, tb) = (page.find("const Tool kTools[] = {").unwrap(), page.find("const int kToolCount").unwrap());
+        for line in page[ta..tb].lines().filter(|l| l.trim_start().starts_with('{')) {
+            let mut parts = line.split('"');
+            parts.next();
+            while let Some(text) = parts.next() {
+                // the last literal of a Cleanup row is its key ("updates"), not a text
+                if text.len() > 3 && !text.chars().all(|c| c.is_ascii_lowercase()) {
+                    keys.push(text.to_string());
+                }
+                parts.next();
+            }
         }
-        // and the page lines of 1.17.4-test1
-        let (a, b) = (home.find("fn game_threads()").unwrap(), home.len());
-        keys.extend(literals(&home[a..b]).into_iter().filter(|k| k.starts_with("Preferred cores") || k.starts_with("Priorities are")));
-        let ctl = std::fs::read_to_string(format!("{root}/src/auto/controller.rs")).unwrap();
-        keys.extend(literals(&ctl).into_iter().filter(|k| k.contains("threads untouched") || k.starts_with("Background layer of Auto")));
-        assert!(keys.iter().any(|k| k.starts_with("Top-5: preferred cores")) && keys.iter().any(|k| k.starts_with("Each of the five threads")));
+        assert!(keys.iter().any(|k| k.starts_with("Watch driver latency")) && keys.iter().any(|k| k == "Game threads") && keys.iter().any(|k| k == "Favorites"));
+        keys.extend(["Main thread", "Render", "Job pool", "Spatial audio", "Video"].map(String::from)); // the factory rule names
         assert!(keys.len() > 50, "only {} texts found: the scan is broken", keys.len());
         let missing: Vec<&String> = keys.iter().filter(|k| !ru.map.get(*k).is_some_and(|v| !v.trim().is_empty())).collect();
         assert!(missing.is_empty(), "no Russian text for: {missing:?}");

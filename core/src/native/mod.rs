@@ -70,6 +70,10 @@ pub trait INative: Send + Sync {
     fn enable_debug_privilege(&self) -> bool;
     fn open_process_graceful(&self, pid: u32, level: &mut i32) -> Handle;
     fn process_created(&self, process: Handle) -> i64;
+    /// True when the process has ended (its handle can still be open): nothing can be written to it any more.
+    fn process_ended(&self, _process: Handle) -> bool {
+        false
+    }
     fn is_protected(&self, process: Handle) -> bool;
     fn close(&self, handle: Handle);
 
@@ -94,6 +98,10 @@ pub trait INative: Send + Sync {
     fn open_thread_of(&self, pid: u32, tid: u32) -> Handle;
     fn thread_cycles(&self, thread: Handle, cycles: &mut u64) -> bool;
     fn thread_times(&self, thread: Handle, created: &mut i64, kernel_user: &mut u64) -> bool;
+    /// True when the thread has ended (its handle can still be open): a failed write to it is not a refusal.
+    fn thread_ended(&self, _thread: Handle) -> bool {
+        false
+    }
     fn thread_start(&self, thread: Handle) -> u64;
     fn thread_desc(&self, thread: Handle) -> String;
     fn get_thread_prio(&self, thread: Handle, prio: &mut i32) -> bool;
@@ -118,6 +126,12 @@ pub trait INative: Send + Sync {
     fn threads_by_pid(&self) -> IndexMap<u32, Vec<u32>>;
     /// Every process: image name and parent, in snapshot order.
     fn processes(&self) -> IndexMap<u32, (String, u32)>;
+    /// 1.17.5: every process and every thread from ONE reading of the system (a pass used to take two toolhelp
+    /// snapshots a second, each a full system query of its own). The default keeps the two calls (tests' fake).
+    fn system_snapshot(&self) -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>) {
+        let tids = self.threads_by_pid();
+        (self.processes(), tids)
+    }
     /// The last Win32 error of the calling thread.
     fn last_error(&self) -> i32;
 }

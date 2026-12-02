@@ -141,14 +141,17 @@ impl Optimizer {
                 num2 = (num2 + 4) / 5 * 5;
             }
             let eng = h.engine.clone();
-            h.soft.tick(&|pid: u32| eng.processes_now().contains_key(&pid));
+            h.soft.tick(&|pid: u32| eng.process_exists(pid));
             part(2);
-            if num % num2 == 0 && !h.paused() {
-                h.sys.pass(h.auto.game_pid());
+            if num % num2 == 0 && !h.paused() && !h.rules_mode() {
+                h.sys.pass(h.auto.game_pid()); // the system thread rules: not part of the rules mode
             }
             if !on && num % (if flag { 10 } else { h.reapply_ticks() }) == 0 && !h.paused() {
                 h.auto.standalone_background(h.bg_on(), h.game_mask_value());
             }
+            h.strict_tick(); // the system threads optimizer (off by default: one flag read)
+            h.programs_tick(); // own cores for single programs (the list is empty by default)
+            crate::base::app_log::AppLog::flush_due();
             part(3);
             if num % 60 == 55 && !on {
                 h.engine.prune(None);

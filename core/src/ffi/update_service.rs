@@ -410,6 +410,9 @@ impl UpdateService {
             }
         };
         json!({
+            "installed": AppVersion::display(),
+            "available": t.as_ref().map(|t| AppVersion::describe(Some(&t.version))).unwrap_or_default(),
+            "playbook_available": p.as_ref().map(|p| p.version.clone()).unwrap_or_default(),
             "show_home": (t.is_some() || p.is_some()) && !in_game,
             "this_text": lf!("This is {0} · channel {1}", AppVersion::display(), chan),
             "toolbox": toolbox,

@@ -34,6 +34,7 @@ pub mod burst_guard;
 #[cfg(windows)]
 pub mod burst_native;
 pub mod check_stats;
+pub mod games;
 pub mod diag;
 pub mod controller;
 pub mod hud;

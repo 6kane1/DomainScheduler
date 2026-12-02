@@ -176,8 +176,8 @@ struct ButtonStyle {
 	float height = 30;           // DIP
 	Thick padding = Thick(12, 0);
 	Thick margin = Thick(0, 0, 6, 0);
-	float fontSize = 0;          // em DIP, 0 = FsBody
-	Weight weight = Weight::Normal;
+	float fontSize = 12;         // em DIP, 0 = FsBody
+	Weight weight = Weight::Medium;
 	const char* bg = "Panel2";
 	const char* fg = "Text";
 	const char* line = "Line";
@@ -200,6 +200,11 @@ bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s = BtnStyle
 // ---------------------------------------------------------------- small widgets
 /// Ui.Pill.
 void Pill(std::string_view text, bool accent, Thick margin = {});
+/// The reference's label: mono, capitals, letter-spaced (track in em). LblSize measures, LblAt draws at a point,
+/// Lbl is the widget.
+ImVec2 LblSize(std::string_view s, float em = FsLbl, float track = 0.14f);
+void LblAt(ImDrawList* dl, ImVec2 pos, std::string_view s, ImU32 col, float em = FsLbl, float track = 0.14f, Weight w = Weight::Medium, float maxW = 0);
+void Lbl(std::string_view s, const char* brush = "Dim", Thick margin = {});
 /// Ui.Bar: a thin bar, `share` of it in Accent (or Steel), the rest in Line. width 0 = the box.
 void Bar(float share, bool accent, float heightDip = 3.0f, Thick margin = {}, float widthDip = 0);
 /// Ui.Input: a text box (Panel2, Strong text, AccentLine on hover, Accent with focus). Returns true when changed.

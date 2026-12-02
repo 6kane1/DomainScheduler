@@ -142,6 +142,8 @@ pub struct ThreadRule {
     pub enabled: bool,
     /// Section 22.4: after the ideal processor the thread is also limited to that processor's CPU Set.
     pub pin: bool,
+    /// What the rule is for, as the user named it ("Main thread"); empty = the pattern is shown.
+    pub title: String,
 }
 
 impl Default for ThreadRule {
@@ -155,6 +157,7 @@ impl Default for ThreadRule {
             tid: String::new(),
             enabled: true,
             pin: false,
+            title: String::new(),
         }
     }
 }
@@ -199,6 +202,10 @@ pub struct ApplyOptions {
     pub mask_name: String,
     pub bg_mask_name: String,
     pub do_mask: bool,
+    /// The two core tools of the tools view, each on its own: processor sets only (soft) and hard affinity only.
+    /// 0 = that field is not touched. When either is set, they replace the one mask of `do_mask`.
+    pub sets_mask: u64,
+    pub aff_mask: u64,
     pub do_threads: bool,
     pub do_background: bool,
     pub bg_affinity: bool,
@@ -207,6 +214,12 @@ pub struct ApplyOptions {
     pub sys: bool,
     pub game: bool,
     pub allow_elevated_priority: bool,
+    /// 1.17.6-test3 (rules by name): a thread a rule already handled is not
+    /// touched by a later rule: the first matching rule wins.
+    pub first_match: bool,
+    /// System threads optimizer: the baselines of every thread the rules hit are read first and saved to the session
+    /// with one write, instead of one write per thread.
+    pub batch_baselines: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -295,6 +308,8 @@ pub struct ThrMetaE {
     pub desc: String,
     pub born: i64,
     pub seen: DateTime,
+    /// How many times a thread without a name was asked for it again (see Engine::DESC_TRIES).
+    pub desc_tries: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

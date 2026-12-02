@@ -6,7 +6,7 @@ namespace {
 class PowerPage : public Page {
 public:
 	std::string Title() override { return L::T("Power"); }
-	const char* Section() override { return "Hardware"; }
+	const char* Section() override { return "System"; }
 
 	void Build() override { list_ = json::Value(); }
 

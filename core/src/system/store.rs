@@ -34,6 +34,8 @@ struct ThreadJson<'a> {
     tid: &'a str,
     enabled: bool,
     pin: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    title: &'a str,
 }
 
 #[derive(Serialize)]
@@ -77,6 +79,7 @@ fn preset_json(p: &Preset) -> PresetJson<'_> {
                 tid: &t.tid,
                 enabled: t.enabled,
                 pin: t.pin,
+                title: &t.title,
             })
             .collect(),
     }
@@ -143,6 +146,7 @@ fn preset_from(o: &Map<String, Value>) -> Preset {
                 tid: s(t, "tid", ""),
                 enabled: b(t, "enabled", true),
                 pin: b(t, "pin", false),
+                title: s(t, "title", ""),
             });
         }
     }
@@ -258,6 +262,16 @@ impl Store {
     /// Reconciles the stored presets with the built-in ones: a stored copy flagged Builtin is replaced by the shipped
     /// text (built-ins are never edited in place), a user preset with the same exe stays and overrides the built-in,
     /// missing built-ins are added. Returns what changed.
+    /// One preset as JSON (the same fields as in presets.json), for the game profiles file.
+    pub fn preset_value(p: &Preset) -> Value {
+        serde_json::to_value(preset_json(p)).unwrap_or(Value::Null)
+    }
+
+    /// The reverse of `preset_value`; None when it is not an object.
+    pub fn preset_of(v: &Value) -> Option<Preset> {
+        v.as_object().map(preset_from)
+    }
+
     pub fn mark_builtin(presets: &mut CiMap<Preset>, builtins: &[Preset]) -> Vec<String> {
         let mut notes = Vec::new();
         // C# ToDictionary throws on a duplicate exe; the port keeps the first one.

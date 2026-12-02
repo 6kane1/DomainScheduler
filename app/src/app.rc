@@ -5,9 +5,9 @@
 1 ICON "app.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
-INTER_REGULAR RCDATA "Fonts/Inter-Regular.ttf"
-INTER_MEDIUM RCDATA "Fonts/Inter-Medium.ttf"
-INTER_SEMIBOLD RCDATA "Fonts/Inter-SemiBold.ttf"
+GOLOS_REGULAR RCDATA "Fonts/GolosText-Regular.ttf"
+GOLOS_MEDIUM RCDATA "Fonts/GolosText-Medium.ttf"
+GOLOS_SEMIBOLD RCDATA "Fonts/GolosText-SemiBold.ttf"
 MONO_REGULAR RCDATA "Fonts/JetBrainsMono-Regular.ttf"
 MONO_MEDIUM RCDATA "Fonts/JetBrainsMono-Medium.ttf"
 MONO_SEMIBOLD RCDATA "Fonts/JetBrainsMono-SemiBold.ttf"

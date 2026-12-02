@@ -177,7 +177,7 @@ fn devices_list() -> u64 {
             .iter()
             .map(|(d, c)| {
                 let a = c.assign.unwrap_or(0);
-                json!({"name": d.name, "msi": c.msi, "pinned": if a != 0 { Masks::ranges(a) } else { String::new() }, "prio": irq_prio_text(c.priority), "assign": hex(a)})
+                json!({"storage": Devices::is_storage(Some(d)), "name": d.name, "msi": c.msi, "pinned": if a != 0 { Masks::ranges(a) } else { String::new() }, "prio": irq_prio_text(c.priority), "assign": hex(a)})
             })
             .collect();
         let mut g = lock(&DEV);
@@ -230,6 +230,83 @@ fn device_facts(index: usize) -> u64 {
             "write": write, "write_note": note, "lp_options": lp_options,
             "prio_options": [{"key": "", "label": L::t("Priority: keep")}, {"key": "1", "label": L::t("low")}, {"key": "2", "label": L::t("normal")}, {"key": "3", "label": L::t("high")}],
         })
+    })
+}
+
+/// The share text of one driver's interrupt work per processor: "87% on 14, 13% on 2" (the top three).
+pub fn irq_share_text(ms: &[f64; 64]) -> String {
+    let total: f64 = ms.iter().sum();
+    if total <= 0.0 {
+        return String::new();
+    }
+    let mut v: Vec<(usize, f64)> = ms.iter().enumerate().filter(|(_, m)| **m > 0.0).map(|(i, m)| (i, *m / total * 100.0)).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.iter().take(3).filter(|(_, p)| p.round() >= 1.0).map(|(i, p)| lf!("{0}% on {1}", p.round() as i32, *i as i32)).collect::<Vec<_>>().join(", ")
+}
+
+/// The 5 second check of the Interrupts tool: on which processors the device's driver ran its interrupt work.
+/// Read only: nothing is written. {"ok", "text", "error"}.
+fn irq_check(index: usize) -> u64 {
+    let Some((dev, _)) = lock(&DEV).rows.get(index).cloned() else { return 0 };
+    let Some(h) = app::hub() else { return 0 };
+    task(move || {
+        let file = Devices::facts(&dev, None).driver_file;
+        let stem = file.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        if stem.is_empty() {
+            return json!({"ok": false, "error": L::t("The driver of this device is not known")});
+        }
+        h.irq_hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started_here = !h.irq.available();
+        if started_here && !h.irq.start() {
+            h.irq_hold.store(false, std::sync::atomic::Ordering::SeqCst);
+            return json!({"ok": false, "error": lf!("The measurement could not start: {0}", h.irq.error())});
+        }
+        h.irq.probe_begin();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let got = h.irq.probe_end();
+        if started_here {
+            h.irq.pause();
+        }
+        h.irq_hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        let text = got.iter().find(|(d, _)| ci::eq(d, &stem)).map(|(_, ms)| irq_share_text(ms)).unwrap_or_default();
+        json!({"ok": true, "text": if text.is_empty() { L::t("no interrupts in 5 seconds").to_string() } else { text }, "driver": stem})
+    })
+}
+
+/// "Write" of the Interrupts tool: every chosen device in one go. Never while a game runs, never a storage
+/// controller, never a device without MSI. {"ok", "written", "skipped", "error"}.
+fn irq_write_all(a: &Value) -> u64 {
+    let items: Vec<(usize, i32)> = a.get("items").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| Some((x.get("index")?.as_u64()? as usize, x.get("lp")?.as_i64()? as i32))).collect()).unwrap_or_default();
+    let rows = lock(&DEV).rows.clone();
+    let game = app::hub().map(|h| h.auto.game_pid() != 0 || h.running_game().0 != 0).unwrap_or(false);
+    task(move || {
+        if game {
+            return json!({"ok": false, "error": L::t("Not while a game runs: the change restarts the device. Close the game and select the device again.")});
+        }
+        let logical = TopoBuilder::live().map(|t| t.logical_count as i32).unwrap_or(0);
+        let _ = Flags::set("devices-write", true);
+        let (mut written, mut skipped) = (0, 0);
+        let mut errors: Vec<String> = Vec::new();
+        for (index, lp) in items {
+            let Some((dev, cfg)) = rows.get(index) else { continue };
+            if Devices::is_storage(Some(dev)) || !cfg.msi || lp < 0 || lp >= logical.min(64) {
+                skipped += 1;
+                continue;
+            }
+            let w = IrqConfig { msi: cfg.msi, msg_limit: cfg.msg_limit, priority: cfg.priority, assign: Some(1u64 << lp) };
+            match Devices::write(Some(dev), &w) {
+                None => {
+                    written += 1;
+                    did(lf!("{0}: policy written, read back, device restarted", &dev.name), Sev::Info);
+                }
+                Some(e) => {
+                    did(lf!("{0}: {1}", &dev.name, &e), Sev::Error);
+                    errors.push(format!("{}: {}", dev.name, e));
+                }
+            }
+        }
+        GameMask::invalidate_irq();
+        json!({"ok": errors.is_empty(), "written": written, "skipped": skipped, "error": errors.join("; ")})
     })
 }
 
@@ -416,6 +493,14 @@ fn slider(key: &str, label: &str, unit: &str, r: GpuRange, value: i32, hint: Str
     }})
 }
 
+/// The value that is on the card now, for the mark on the slider's track (the slider itself may be moved further).
+fn with_applied(mut v: Value, applied: i32) -> Value {
+    if let Some(o) = v.get_mut("slider").and_then(|x| x.as_object_mut()) {
+        o.insert("applied".into(), json!(applied));
+    }
+    v
+}
+
 fn value_text(unit: &str, v: i32) -> String {
     // "%": 0–100 (NVIDIA voltage boost); "±%": a signed percent offset (AMD power limit); "mV": AMD voltage offset.
     if unit == "%" { v.to_string() } else { signed(v) }
@@ -489,11 +574,11 @@ fn gpu_view(p: &GpuPage) -> Value {
             lf!("In force now (read from the driver): core {0} · memory {1} · voltage boost {2}", mhz(dc), mhz(dm), if p.has_volt { format!("{} %", p.volt) } else { "—".into() })
         };
         match c0.as_ref().filter(|c| c.editable) {
-            Some(c) => items.push(slider("core", L::t("Core clock offset"), "MHz", p.core_range, p.core, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.core_range.min, p.core_range.max, p.core_range.step))),
+            Some(c) => items.push(with_applied(slider("core", L::t("Core clock offset"), "MHz", p.core_range, p.core, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.core_range.min, p.core_range.max, p.core_range.step)), (c.delta_khz / 1000) as i32)),
             None => items.push(json!({"note": L::t("The driver does not allow changing the core clock on this card.")})),
         }
         match c4.as_ref().filter(|c| c.editable) {
-            Some(c) => items.push(slider("mem", L::t("Memory clock offset"), "MHz", p.mem_range, p.mem, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.mem_range.min, p.mem_range.max, p.mem_range.step))),
+            Some(c) => items.push(with_applied(slider("mem", L::t("Memory clock offset"), "MHz", p.mem_range, p.mem, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.mem_range.min, p.mem_range.max, p.mem_range.step)), (c.delta_khz / 1000) as i32)),
             None => items.push(json!({"note": L::t("The driver does not allow changing the memory clock on this card.")})),
         }
         if let (true, Some(a)) = (amd, &p.amd) {
@@ -903,6 +988,8 @@ pub fn start(name: &str, a: &Value) -> Option<u64> {
         "devices_list" => devices_list(),
         "device_facts" => device_facts(i(a, "index") as usize),
         "device_write" => device_write(a),
+        "irq_check" => irq_check(i(a, "index") as usize),
+        "irq_write_all" => irq_write_all(a),
         "gpu_read" => task(gpu_read_now),
         "gpu_apply" => gpu_apply(a.get("profile").and_then(|v| v.as_str()).map(str::to_string)),
         "gpu_reset" => gpu_reset(),
@@ -911,4 +998,21 @@ pub fn start(name: &str, a: &Value) -> Option<u64> {
         "power_set" => power_set(a),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod irq_text_tests {
+    use super::irq_share_text;
+
+    /// The result line of the 5 second check: shares per processor, the biggest first, at most three, none under 1%.
+    #[test]
+    fn the_check_result_names_the_processors_by_their_share() {
+        let mut ms = [0.0f64; 64];
+        assert_eq!("", irq_share_text(&ms));
+        ms[14] = 8.7;
+        ms[2] = 1.3;
+        ms[5] = 0.001;
+        let t = irq_share_text(&ms);
+        assert!(t.starts_with("87%") && t.contains("14") && t.contains("13%") && !t.contains(" 5"), "{}", t);
+    }
 }

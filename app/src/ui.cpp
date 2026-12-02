@@ -49,16 +49,9 @@ std::string Upper(std::string_view s, bool invariant)
 
 std::string Spaced(std::string_view s, bool invariant)
 {
-	if (s.empty()) return {};
-	std::wstring up = Wide(Upper(s, invariant));
-	std::wstring o;
-	o.reserve(up.size() * 2);
-	for (size_t i = 0; i < up.size(); i++)
-	{
-		if (i > 0) o += L' ';
-		o += up[i];   // UTF-16 code unit by code unit, like the C# loop over string chars
-	}
-	return Utf8(o);
+	// The website has no letter-spaced capitals: the text is shown as written.
+	(void)invariant;
+	return std::string(s);
 }
 
 std::string Elapsed(double seconds)
@@ -276,84 +269,21 @@ void DashedLine(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float thickPx, fl
 
 void GridBackground(ImDrawList* dl, ImRect r, ImVec2 origin)
 {
-	// One 24x24 DIP tile: the first row and column in (11,11,14), the rest Bg.
+	// A plain black base (owner, 02.12.2026).
+	(void)origin;
 	dl->AddRectFilled(r.Min, r.Max, C("Bg"));
-	ImU32 line = Rgb(11, 11, 14);
-	float step = S(24);
-	float w = Px1();
-	if (step < 4) return;
-	float x = origin.x + std::ceil((r.Min.x - origin.x) / step) * step;
-	for (; x < r.Max.x; x += step) dl->AddRectFilled(ImVec2(std::round(x), r.Min.y), ImVec2(std::round(x) + w, r.Max.y), line);
-	float y = origin.y + std::ceil((r.Min.y - origin.y) / step) * step;
-	for (; y < r.Max.y; y += step) dl->AddRectFilled(ImVec2(r.Min.x, std::round(y)), ImVec2(r.Max.x, std::round(y) + w), line);
-}
-
-namespace {
-// A soft radial glow: an ellipse fan from `inner` at the centre to transparent at the edge (static: no redraws).
-void Glow(ImDrawList* dl, ImVec2 c, float rx, float ry, ImU32 inner)
-{
-	ImU32 outer = inner & ~IM_COL32_A_MASK;
-	const int segs = 96;
-	const ImVec2 uv = dl->_Data->TexUvWhitePixel;
-	dl->PrimReserve(segs * 3, segs + 2);
-	unsigned base = dl->_VtxCurrentIdx;
-	dl->PrimWriteVtx(c, uv, inner);
-	for (int i = 0; i <= segs; i++)
-	{
-		float a = (float)i / segs * 6.2831853f;
-		dl->PrimWriteVtx(ImVec2(c.x + std::cos(a) * rx, c.y + std::sin(a) * ry), uv, outer);
-	}
-	for (int i = 0; i < segs; i++)
-	{
-		dl->PrimWriteIdx((ImDrawIdx)base);
-		dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
-		dl->PrimWriteIdx((ImDrawIdx)(base + 2 + i));
-	}
-}
 }
 
 void AuroraBackground(ImDrawList* dl, ImRect r)
 {
-	// Owner's choice 27.11.2026 ("Aurora", no grid): near-black with a pink glow at the top left, a violet one at the
-	// bottom right and a faint pink one in the middle. Static, so an idle window costs nothing.
-	dl->AddRectFilled(r.Min, r.Max, Rgb(9, 8, 12));
-	ImVec2 sz = r.GetSize();
-	dl->PushClipRect(r.Min, r.Max, true);
-	for (int k = 0; k < 2; k++)       // two passes of each glow give a softer, wider falloff than one
-	{
-		Glow(dl, r.Min + ImVec2(0.18f * sz.x, 0.12f * sz.y), 0.55f * sz.x, 0.55f * sz.y, Rgb(244, 182, 203, 30));
-		Glow(dl, r.Min + ImVec2(0.85f * sz.x, 0.90f * sz.y), 0.50f * sz.x, 0.60f * sz.y, Rgb(150, 120, 255, 24));
-		Glow(dl, r.Min + ImVec2(0.70f * sz.x, 0.30f * sz.y), 0.35f * sz.x, 0.35f * sz.y, Rgb(244, 182, 203, 8));
-	}
-	dl->PopClipRect();
+	// A plain black base (owner, 02.12.2026): no glows.
+	dl->AddRectFilled(r.Min, r.Max, C("Bg"));
 }
 
 void Backdrop(ImDrawList* dl, ImRect r, bool pink)
 {
-	// RadialGradientBrush: centre and origin (0.1,0) pink / (1,1) silver, radii 0.75 of the size, colour -> transparent.
-	ImVec2 sz = r.GetSize();
-	ImVec2 c = r.Min + ImVec2((pink ? 0.1f : 1.0f) * sz.x, (pink ? 0.0f : 1.0f) * sz.y);
-	float rx = 0.75f * sz.x, ry = 0.75f * sz.y;
-	ImU32 inner = C(pink ? "HazePink" : "HazeSilver");
-	ImU32 outer = inner & ~IM_COL32_A_MASK;
-	dl->PushClipRect(r.Min, r.Max, true);
-	const int segs = 96;
-	const ImVec2 uv = dl->_Data->TexUvWhitePixel;
-	dl->PrimReserve(segs * 3, segs + 2);
-	unsigned base = dl->_VtxCurrentIdx;
-	dl->PrimWriteVtx(c, uv, inner);
-	for (int i = 0; i <= segs; i++)
-	{
-		float a = (float)i / segs * 6.2831853f;
-		dl->PrimWriteVtx(ImVec2(c.x + std::cos(a) * rx, c.y + std::sin(a) * ry), uv, outer);
-	}
-	for (int i = 0; i < segs; i++)
-	{
-		dl->PrimWriteIdx((ImDrawIdx)base);
-		dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
-		dl->PrimWriteIdx((ImDrawIdx)(base + 2 + i));
-	}
-	dl->PopClipRect();
+	// No haze on the black base.
+	(void)dl; (void)r; (void)pink;
 }
 
 void Bracket(ImDrawList* dl, ImRect r, bool top)
@@ -571,11 +501,6 @@ void EndPanel()
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	ps->split.SetCurrentChannel(dl, 0);
 	DrawBorder(dl, r, C("Panel"), C("Line"), 1, Radius);
-	if (ps->brackets)
-	{
-		Bracket(dl, r, true);
-		Bracket(dl, r, false);
-	}
 	ps->split.Merge(dl);
 	ImGui::SetCursorScreenPos(r.Min);
 	ImGui::Dummy(r.GetSize());
@@ -587,7 +512,7 @@ void EndPanel()
 	delete ps;
 }
 
-void BeginCard(float pad) { BeginPanel(Thick(pad + 3.0f, pad + 1.0f, pad + 3.0f, pad + 1.0f), true, Thick(0, 0, 0, 10)); }
+void BeginCard(float pad) { BeginPanel(Thick(pad + 4.0f, pad + 2.0f, pad + 4.0f, pad + 2.0f), false, Thick(0, 0, 0, 10)); }
 void EndCard() { EndPanel(); }
 
 // ================================================================ text widgets
@@ -682,13 +607,8 @@ void Note(std::string_view s, Thick margin) { Text(s, FsNote, "Dim", false, true
 
 void Caps(std::string_view s, float size, const char* brush, bool semi, Thick margin)
 {
-	TextStyle st;
-	st.size = size > 0 ? size : FsSmall;
-	st.brush = brush;
-	st.face = Face::Mono;
-	st.weight = semi ? Weight::Semi : Weight::Medium;
-	st.margin = margin;
-	TextEx(Spaced(s), st);
+	(void)size; (void)semi;
+	Lbl(s, brush, margin);
 }
 
 ImVec2 MeasureRuns(const std::vector<Run>& runs, float size)
@@ -740,19 +660,61 @@ void Runs(const std::vector<Run>& runs, float size, Thick margin, float maxWDip)
 	g_last = rr;
 }
 
+namespace {
+/// One UTF-8 code point starting at p (the bytes it takes).
+int Utf8Len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
+}
+
+ImVec2 LblSize(std::string_view s, float em, float track)
+{
+	std::string up = Upper(s, false);
+	ImFont* f = Font(Face::Mono, Weight::Medium);
+	float px = FontPx(Face::Mono, em);
+	float gap = S(em) * track;
+	float w = 0;
+	int n = 0;
+	for (size_t i = 0; i < up.size();)
+	{
+		int len = std::min<int>(Utf8Len((unsigned char)up[i]), (int)(up.size() - i));
+		w += f->CalcTextSizeA(px, FLT_MAX, 0, up.data() + i, up.data() + i + len).x;
+		i += (size_t)len;
+		n++;
+	}
+	if (n > 1) w += gap * (float)(n - 1);
+	return ImVec2(w, px);
+}
+
+void LblAt(ImDrawList* dl, ImVec2 pos, std::string_view s, ImU32 col, float em, float track, Weight w, float maxW)
+{
+	std::string up = Upper(s, false);
+	ImFont* f = Font(Face::Mono, w);
+	float px = FontPx(Face::Mono, em);
+	float gap = S(em) * track;
+	float x = pos.x;
+	for (size_t i = 0; i < up.size();)
+	{
+		int len = std::min<int>(Utf8Len((unsigned char)up[i]), (int)(up.size() - i));
+		float adv = f->CalcTextSizeA(px, FLT_MAX, 0, up.data() + i, up.data() + i + len).x;
+		if (maxW > 0 && x + adv > pos.x + maxW) break;   // cut at the box (labels are short; no ellipsis)
+		dl->AddText(f, px, ImVec2(std::round(x), std::round(pos.y)), col, up.data() + i, up.data() + i + len);
+		x += adv + gap;
+		i += (size_t)len;
+	}
+}
+
+void Lbl(std::string_view s, const char* brush, Thick margin)
+{
+	ImVec2 ts = LblSize(s);
+	float avail = std::max(1.0f, AvailW() - S(margin.l) - S(margin.r));
+	ImRect r = Place(ImVec2(std::min(ts.x, avail), ts.y), margin);
+	LblAt(ImGui::GetWindowDrawList(), r.Min, s, C(brush), FsLbl, 0.14f, Weight::Medium, avail);
+}
+
 void Head(std::string_view s, Thick margin)
 {
-	// "▍ " in Accent, then the spaced caption; mono FsSmall SemiBold Dim.
-	std::vector<Run> runs(2);
-	runs[0].text = "\xE2\x96\x8D ";
-	runs[0].brush = "Accent";
-	runs[0].face = Face::Mono;
-	runs[0].weight = Weight::Semi;
-	runs[1].text = Spaced(s);
-	runs[1].brush = "Dim";
-	runs[1].face = Face::Mono;
-	runs[1].weight = Weight::Semi;
-	Runs(runs, FsSmall, margin);
+	// A section label of the reference: mono capitals, letter-spaced, the dim grey.
+	if (margin.b == 0) margin.b = 10;
+	Lbl(s, "Dim", margin);
 }
 
 void Value(std::string_view value, std::string_view unit, float size, const char* brush, Thick margin)
@@ -985,21 +947,16 @@ ButtonResult ButtonFrame(ImGuiID id, ImVec2 contentPx, const ButtonStyle& s)
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	ImGuiContext& g = *ImGui::GetCurrentContext();
 	bool focused = s.enabled && g.NavId == id && g.NavCursorVisible;
-	ImU32 line = C(hovered ? "AccentLine" : s.line);
-	if (focused) line = C("Accent");
-	// "Soft" buttons (owner's choice 27.11.2026): 8 DIP corners, a translucent fill and line; hover tints pink.
+	// The reference's buttons: a hairline outline, 6 DIP corners, no fill (hover: the raised grey); the main one
+	// is rose with dark text.
 	bool plain = std::string_view(s.bg) == "Panel2";
 	bool primary = std::string_view(s.bg) == "Accent";
-	ImU32 fill = plain ? Rgb(255, 255, 255, 14) : C(s.bg);
-	if (plain && !focused) line = hovered ? Rgb(244, 182, 203, 90) : Rgb(255, 255, 255, 23);
-	if (primary && hovered)
-	{
-		fill = Rgb(247, 198, 214);
-		for (int k = 3; k >= 1; k--)      // a soft pink shadow under the primary button
-			dl->AddRectFilled(r.Min + ImVec2(-S(k * 2.0f), S(4.0f)), r.Max + ImVec2(S(k * 2.0f), S(4.0f + k * 3.0f)), Rgb(244, 182, 203, 10), S(8 + k * 2.0f));
-	}
-	DrawBorder(dl, r, Fade(fill, op), Fade(line, op), 1, 8);
-	if (hovered && plain) dl->AddRectFilled(r.Min, r.Max, Fade(Rgb(244, 182, 203, 26), op), S(8));
+	bool bare = std::string_view(s.bg) == "None";
+	ImU32 fill = plain ? (hovered ? C("Pop") : C("None")) : primary ? (hovered ? Rgb(255, 211, 226) : C("Accent")) : C(s.bg);
+	ImU32 line = primary ? fill : plain ? C(hovered ? "Edge" : "Line2") : C(s.line);
+	if (bare && hovered) fill = C("Pop");
+	if (focused) line = C("Accent");
+	DrawBorder(dl, r, Fade(fill, op), Fade(line, op), 1, RadiusCtl);
 	ImRect inner(r.Min + ImVec2(S(s.padding.l), S(s.padding.t)), r.Max - ImVec2(S(s.padding.r), S(s.padding.b)));
 	if (s.tip && *s.tip) Tip(s.tip);
 	return {clicked, hovered, inner};
@@ -1086,17 +1043,24 @@ bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s)
 
 void Pill(std::string_view text, bool accent, Thick margin)
 {
-	std::string t = Spaced(text);
-	float em = FsSmall * 0.95f;
-	ImVec2 ts = Measure(Face::Mono, Weight::Medium, em, t);
-	float bw = Px1();
-	ImVec2 size(ts.x + S(12) + 2 * bw, ts.y + S(4) + 2 * bw);
+	// The reference's small tag: mono capitals in a hairline box; accent = the white text with a rose square.
+	const float em = 8.5f;
+	ImVec2 ts = LblSize(text, em, 0.1f);
+	float sq = accent ? S(4) + S(6) : 0;
+	ImVec2 size(std::round(ts.x + sq + S(10)), std::round(ts.y + S(6)));
 	float avail = AvailW() - S(margin.l) - S(margin.r);
 	if (size.x > avail && avail > 0) size.x = avail;
-	ImRect r = Place(ImVec2(std::round(size.x), std::round(size.y)), margin);
+	ImRect r = Place(size, margin);
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	DrawBorder(dl, r, C(accent ? "AccentSoft" : "Panel2"), C(accent ? "AccentLine" : "Line"), 1, 2);
-	TextAt(dl, r.Min + ImVec2(bw + S(6), bw + S(2)), Face::Mono, Weight::Medium, em, C(accent ? "AccentText" : "Text"), t, r.GetWidth() - S(12) - 2 * bw);
+	DrawBorder(dl, r, 0, C("Line2"), 1, 2);
+	float x = r.Min.x + S(5);
+	if (accent)
+	{
+		float cy = std::round(r.GetCenter().y);
+		dl->AddRectFilled(ImVec2(x, cy - S(2)), ImVec2(x + S(4), cy + S(2)), C("Accent"));
+		x += sq;
+	}
+	LblAt(dl, ImVec2(x, r.GetCenter().y - ts.y / 2), text, C(accent ? "Strong" : "Dim"), em, 0.1f, Weight::Medium, r.Max.x - S(5) - x);
 }
 
 void Bar(float share, bool accent, float heightDip, Thick margin, float widthDip)
@@ -1136,11 +1100,11 @@ bool Input(const char* id, std::string& text, float widthDip, Thick margin, int 
 	float h = S(30);
 	float px = FontPx(Face::Ui, FsBody);
 	PushFont(Face::Ui, Weight::Normal, FsBody);
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(6) + Px1(), std::max(0.0f, (h - px) * 0.5f)));
-	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(3));
-	ImGui::PushStyleColor(ImGuiCol_FrameBg, C("Panel2"));
-	ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, C("Panel2"));
-	ImGui::PushStyleColor(ImGuiCol_FrameBgActive, C("Panel2"));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(9) + Px1(), std::max(0.0f, (h - px) * 0.5f)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(RadiusCtl));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, C("Well"));
+	ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, C("Well"));
+	ImGui::PushStyleColor(ImGuiCol_FrameBgActive, C("Well"));
 	ImGui::PushStyleColor(ImGuiCol_Text, C("Strong"));
 	ImGui::SetNextItemWidth(S(widthDip));
 	if (text.capacity() < 16) text.reserve(16);
@@ -1155,7 +1119,7 @@ bool Input(const char* id, std::string& text, float widthDip, Thick margin, int 
 	PopFont();
 	ImU32 line = C(active ? "Accent" : hovered ? "AccentLine" : "Line");
 	if (disabled) line = Fade(line, 0.45f);
-	DrawBorder(ImGui::GetWindowDrawList(), r, 0, line, 1, 3);
+	DrawBorder(ImGui::GetWindowDrawList(), r, 0, line, 1, RadiusCtl);
 	ImGui::SetCursorScreenPos(r.Max);
 	ImGui::Dummy(ImVec2(S(margin.r), S(margin.b)));
 	ImGui::EndGroup();

@@ -41,6 +41,8 @@ struct State {
     /// the graphics driver's part of it
     gpu_ms: [[f64; WS]; 64],
     gpu_routine: FastMap<u64, bool>,
+    /// The 5 second check of the Interrupts tool: time per (routine, processor) while a check runs, else None.
+    probe: Option<FastMap<(u64, u8), f64>>,
     slot_second: [i64; WS],
     busy: u64,
     candidate: u64,
@@ -112,6 +114,7 @@ impl EtwIrq {
                     ms: [[0.0; WS]; 64],
                     gpu_ms: [[0.0; WS]; 64],
                     gpu_routine: FastMap::default(),
+                    probe: None,
                     slot_second: [0; WS],
                     busy: 0,
                     candidate: 0,
@@ -321,6 +324,22 @@ impl EtwIrq {
         m
     }
 
+    /// The 5 second check: from now on the time of every routine is kept per processor.
+    pub fn probe_begin(&self) {
+        lock(&self.inner.gate).probe = Some(FastMap::default());
+    }
+
+    /// Ends the check: per driver file, the milliseconds its DPCs and ISRs ran on each processor.
+    pub fn probe_end(&self) -> Vec<(String, [f64; 64])> {
+        let got = lock(&self.inner.gate).probe.take().unwrap_or_default();
+        let drivers = self.inner.drivers.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut by: IndexMap<String, [f64; 64]> = IndexMap::new();
+        for ((routine, cpu), ms) in got {
+            by.entry(driver_of(&drivers, routine)).or_insert([0.0; 64])[cpu as usize] += ms;
+        }
+        by.into_iter().collect()
+    }
+
     /// Tests: driver load addresses without Windows.
     pub fn set_drivers(&self, drivers: Vec<(u64, String)>) {
         *self.inner.drivers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(drivers);
@@ -491,6 +510,9 @@ impl Inner {
         }
         st.ms[cpu][slot] += ms;
         if routine != 0 {
+            if let Some(p) = st.probe.as_mut() {
+                *p.entry((routine, cpu as u8)).or_insert(0.0) += ms;
+            }
             let gpu = match st.gpu_routine.get(&routine) {
                 Some(g) => *g,
                 None => {
@@ -684,6 +706,27 @@ mod tests {
             adv(&now, 1.0);
         }
         assert_eq!(0u64, irq.gpu_cores(Some(&x))); // quiet (0.05%) for over 60 s: the core is free again
+    }
+
+    #[test]
+    fn the_five_second_check_counts_time_per_driver_and_processor() {
+        let (_now, f) = clock();
+        let irq = EtwIrq::new();
+        irq.set_now(f);
+        irq.set_drivers(vec![(0x1000, "nvlddmkm.sys".into()), (0x9000000, "USBXHCI.SYS".into())]);
+        irq.add_routine(3, 5.0, 0x1500); // before the check: not counted
+        assert!(irq.probe_end().is_empty());
+        irq.probe_begin();
+        irq.add_routine(14, 0.3, 0x1500);
+        irq.add_routine(14, 0.1, 0x1600);
+        irq.add_routine(2, 0.1, 0x1500);
+        irq.add_routine(0, 0.2, 0x9000100);
+        let r = irq.probe_end();
+        let nv = &r.iter().find(|x| x.0 == "nvlddmkm.sys").unwrap().1;
+        assert!((nv[14] - 0.4).abs() < 1e-9 && (nv[2] - 0.1).abs() < 1e-9 && nv[3] == 0.0);
+        assert!((r.iter().find(|x| x.0 == "USBXHCI.SYS").unwrap().1[0] - 0.2).abs() < 1e-9);
+        irq.add_routine(14, 9.0, 0x1500); // after the check: nothing is kept
+        assert!(irq.probe_end().is_empty());
     }
 
     #[test]

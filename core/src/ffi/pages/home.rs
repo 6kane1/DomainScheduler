@@ -357,8 +357,17 @@ fn quick() -> Value {
     let mut roles: IndexMap<u32, ThreadRole> = IndexMap::new();
     if flag {
         if auto.top5_mode() {
-            for s in auto.dynamic().view() {
-                roles.insert(s.lp, s.role);
+            // several threads may share a processor: the main thread wins, then the render thread
+            let rank = |r: ThreadRole| match r {
+                ThreadRole::Main => 0,
+                ThreadRole::Render => 1,
+                _ => 2,
+            };
+            for s in auto.threads_view().into_iter().filter(|s| s.lp < 64) {
+                let better = roles.get(&s.lp).map(|old| rank(s.role) < rank(*old)).unwrap_or(true);
+                if better {
+                    roles.insert(s.lp, s.role);
+                }
             }
         } else {
             for p in auto.plan_view().into_iter().filter(|p| p.4) {
@@ -507,7 +516,8 @@ fn mask_on() -> bool {
 fn game_threads() -> Value {
     let Some(h) = app::hub() else { return Value::Null };
     let auto = &h.auto;
-    let top5 = auto.top5_mode();
+    let rules = auto.rules_mode();
+    let top5 = auto.top5_mode() || rules;
     let st = auto.state();
     let blocked = auto.blocked();
     let exe = auto.game_exe();
@@ -516,14 +526,16 @@ fn game_threads() -> Value {
     let mut key = format!("{}|{:?}|{}|{}|{}|{}|", L::lang(), st, top5, exe, blocked, num(auto.confidence(), "0.00", &Culture::invariant()));
     if st == AutoState::Active {
         if top5 {
-            let v: Vec<String> = dynv.view().iter().map(|s| format!("{},{},{},{:?},{:.0}", s.index, s.tid, s.lp, s.prio, s.share * 100.0)).collect();
+            let v: Vec<String> = auto.threads_view().iter().map(|s| format!("{},{},{},{:?},{:.0}", s.index, s.tid, s.lp, s.prio, s.share * 100.0)).collect();
             key += &format!("{}|{}|{}", dynv.moves(), dynv.threads(), v.join(";"));
         } else {
             let v: Vec<String> = auto.plan_view().iter().map(|p| format!("{},{},{}", p.1, p.3, p.4)).collect();
             key += &v.join(";");
         }
     }
-    let how = if top5 {
+    let how = if rules {
+        L::t("Rules by thread name: the threads below got the priority their rule names. Nothing else of the game is changed. The core column shows the preferred core Windows itself chose; Toolbox does not set it.")
+    } else if top5 {
         L::t("The five busiest threads are re-checked every second and moved between cores and priorities when the load changes.")
     } else {
         L::t("The threads are recognized by their role (main, render, audio, workers) and placed once.")
@@ -557,12 +569,12 @@ fn game_threads() -> Value {
     o.insert("sub".into(), json!(lf!("Fully automatic · {0}", &exe)));
     o.insert("empty_warn".into(), json!(false));
     if top5 {
-        let list = dynv.view();
+        let list = auto.threads_view();
         let rows: Vec<Value> = list
             .iter()
             .map(|s| {
                 json!({"n": s.index + 1, "lead": s.index < 2, "name": gt_role_text(s.role), "detail": format!("{} · {}", s.name, s.tid),
-                    "share": s.share, "core": if s.placed { format!("CPU {}", s.lp) } else { "—".to_string() }, "prio": gt_prio_text(s.prio), "prio_dim": s.prio.is_none()})
+                    "share": s.share, "core": if s.placed || (rules && s.lp < 64) { format!("CPU {}", s.lp) } else { "—".to_string() }, "prio": gt_prio_text(s.prio), "prio_dim": s.prio.is_none()})
             })
             .collect();
         o.insert("empty".into(), json!(if rows.is_empty() { L::t("Measuring the threads…") } else { "" }));

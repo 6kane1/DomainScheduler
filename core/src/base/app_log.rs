@@ -189,6 +189,19 @@ impl AppLog {
         g.unwritten = 0;
     }
 
+    /// Called from the worker loop: lines that wait for the file longer than 2 seconds are written. Without it an
+    /// ordinary line reached the file only with the next line a minute later, and never when the program was ended
+    /// in between (seen in the lab test: a whole session was missing from the file).
+    pub fn flush_due() {
+        let due = {
+            let g = lock(&GATE);
+            g.unwritten > 0 && Self::now() - g.last_flush >= TimeSpan::from_secs_i(2)
+        };
+        if due {
+            Self::flush();
+        }
+    }
+
     /// Appends the entries that are not in the file yet (each one once). Never fails.
     pub fn flush() {
         if !Self::file_on() {

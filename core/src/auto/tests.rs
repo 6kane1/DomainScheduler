@@ -1309,3 +1309,130 @@ fn auto_background_off_lowers_nothing_and_puts_back_what_was_lowered() {
     assert!(d.seconds > 0.0);
     x.c.click();
 }
+
+/// 1.17.6-test3: the rules mode. The game gets priorities by thread name (main thread two steps up, job pool and
+/// render thread one step up), keeps its class, gets no preferred cores, and Top-5 does not run. All of it goes back.
+#[test]
+fn rules_mode_sets_priorities_by_thread_name_and_nothing_else() {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    x.game_to_active();
+    x.seconds(8);
+    assert!(!x.c.dynamic().running());
+    {
+        let s = x.f.lock();
+        let by = |d: &str| s.threads.values().filter(|t| t.pid == 500 && t.desc.contains(d)).map(|t| (t.prio, t.ideal_sets)).collect::<Vec<_>>();
+        assert_eq!(vec![(2, 0)], by("MainThrd"));
+        assert_eq!(vec![(1, 0)], by("D3D11RenderThread"));
+        assert!(!by("GlobPool").is_empty() && by("GlobPool").iter().all(|p| *p == (1, 0)), "{:?}", by("GlobPool"));
+        assert_eq!(vec![(0, 0)], by("AudioMixer"), "a thread without a rule is not touched");
+        assert_eq!(32, s.procs[&500].cls, "the class stays as the game has it");
+    }
+    assert!(x.c.status().contains("rules by name"), "{}", x.c.status());
+    // the pages get the threads that took a rule, with the priority of the rule
+    let v = x.c.threads_view();
+    assert!(v.len() >= 3, "{} rows", v.len());
+    assert!(v.iter().any(|r| r.name.contains("MainThrd") && r.prio == Some(2) && !r.placed));
+    assert!(v.iter().all(|r| !r.name.contains("AudioMixer")));
+    x.c.click();
+    let s = x.f.lock();
+    assert!(s.threads.values().filter(|t| t.pid == 500).all(|t| t.prio == 0), "everything goes back on revert");
+}
+
+/// The two core tools are separate: the game mask writes processor sets only, the process affinity writes the hard
+/// affinity only, both are off by default, a tool switched off while the game runs gives all processors back, and the
+/// end of the session returns the exact values.
+#[test]
+fn core_tools_write_sets_and_affinity_apart_and_put_them_back() {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    let aff0 = x.f.lock().procs[&500].aff;
+    x.game_to_active();
+    x.seconds(4);
+    {
+        let s = x.f.lock();
+        assert!(s.procs[&500].sets.is_empty() && s.procs[&500].aff == aff0, "off by default: nothing is written");
+    }
+    x.c.set_game_cores(0b1100, 0);
+    x.seconds(4);
+    {
+        let s = x.f.lock();
+        assert_eq!(2, s.procs[&500].sets.len(), "the game mask writes the processor sets");
+        assert_eq!(aff0, s.procs[&500].aff, "and leaves the affinity alone");
+    }
+    x.c.set_game_cores(0, 0b0110);
+    x.seconds(4);
+    {
+        let s = x.f.lock();
+        assert!(s.procs[&500].sets.is_empty(), "the mask switched off: all processors again");
+        assert_eq!(0b0110, s.procs[&500].aff, "the process affinity writes the hard affinity");
+    }
+    x.c.click();
+    let s = x.f.lock();
+    assert!(s.procs[&500].sets.is_empty());
+    assert_eq!(aff0, s.procs[&500].aff, "the exact affinity returns at the end");
+}
+
+/// Found by the lab test on Windows: the game named its main thread a moment after the Toolbox had first looked at
+/// it. The name was read only once, so the thread stayed without its rule for the whole session. A thread without
+/// a name is asked again, and the rule is applied at the next pass.
+#[test]
+fn a_thread_named_after_the_first_look_still_gets_its_rule() {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    let main = {
+        let mut s = x.f.lock();
+        let tid = *s.threads.iter().find(|(_, t)| t.pid == 500 && t.desc.contains("MainThrd")).unwrap().0;
+        s.threads.get_mut(&tid).unwrap().desc = String::new(); // not named yet
+        tid
+    };
+    x.game_to_active();
+    x.seconds(4);
+    assert_eq!(0, x.f.lock().threads[&main].prio, "no name: no rule");
+    x.f.lock().threads.get_mut(&main).unwrap().desc = "MainThrd".into();
+    x.seconds(4);
+    assert_eq!(2, x.f.lock().threads[&main].prio, "named later: the rule is applied at the next pass");
+}
+
+/// A thread that two rules match takes the first one only.
+#[test]
+fn rules_mode_first_matching_rule_wins() {
+    let x = top5_fx();
+    {
+        let mut s = x.f.lock();
+        let t = s.threads.values_mut().find(|t| t.pid == 500 && t.desc.contains("GlobPool")).unwrap();
+        t.desc = "MainThrd GlobPool/0".into(); // matches *MainThrd* (highest) and *GlobPool* (above)
+    }
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    x.game_to_active();
+    x.seconds(8);
+    let s = x.f.lock();
+    let t = s.threads.values().find(|t| t.desc == "MainThrd GlobPool/0").unwrap();
+    assert_eq!(2, t.prio);
+}
+
+#[test]
+fn rules_mode_leaves_a_game_without_rules_alone() {
+    let _g = static_hooks();
+    let _b = Settings::scoped_backend(Arc::new(crate::base::settings::MemorySettingsBackend::new()));
+    // the default list holds cs2.exe with its factory profile; a program that is not on the list is not a game
+    let p = AutoController::bundled_rules("CS2.EXE").unwrap();
+    assert!(p.builtin && p.threads.len() == 6 && p.threads[0].title == "Main thread" && p.class == "normal");
+    assert!(AutoController::bundled_rules("dota2.exe").is_none());
+    assert!(AutoController::bundled_rules("somegame.exe").is_none());
+}
+
+/// 1.17.6-test4: in the rules mode a watchlist program is a game as soon as it runs: no window in front, no load,
+/// no 5 seconds of waiting. The rules are on after the first second.
+#[test]
+fn rules_mode_takes_a_watchlist_program_at_once_without_a_window_in_front() {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    x.c.click(); // armed; the game has no window in front and no load (start_game was not called)
+    x.seconds(2);
+    assert_eq!(AutoState::Active, x.c.state(), "{}", x.c.status());
+    assert_eq!(2, x.f.lock().threads[&100].prio);
+}

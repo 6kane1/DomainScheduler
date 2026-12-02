@@ -31,6 +31,13 @@ void Args::Key(const char* key)
 	body_ += ':';
 }
 
+Args& Args::Raw(const char* key, const std::string& jsonText)
+{
+	Key(key);
+	body_ += jsonText.empty() ? "null" : jsonText;
+	return *this;
+}
+
 Args& Args::Add(const char* key, std::string_view v)
 {
 	Key(key);
