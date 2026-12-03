@@ -29,6 +29,7 @@
 //!   list_pci_names, read_irq, pinned_irqs, allocated, resources, parse_irq, resource, state_path, facts,
 //!   valid_backup_device, import_backup, write, write_with, write_calls, is_storage, revert_all}`, hooks
 //!   `LIST_HOOK`, `ALLOC_HOOK`, `RESOURCE_HOOK`, `READ_HOOK`, `STATE_PATH_HOOK`.
+//! - [`game_find`]: `GameFind::{find, run, refused}`, `Found`, `GameEnv`: the installed games, from the launchers' records.
 //! - [`maintenance`]: `Maintenance::factory_reset(restore_crashed)`.
 //! - [`deps`]: hooks to the parts of other areas that LegacyImport, Devices and Maintenance call (IrqAuto, GamePower,
 //!   DefenderGameExclusion, the session, GpuProfiles, Tables). The `ffi` area sets them at start (see deps.rs).
@@ -38,6 +39,7 @@ pub mod boot_guard;
 pub mod cleanup;
 pub mod deps;
 pub mod devices;
+pub mod game_find;
 pub mod http;
 pub mod legacy_import;
 pub mod maintenance;

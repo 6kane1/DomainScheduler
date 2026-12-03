@@ -17,7 +17,7 @@ use super::engine::Engine;
 use super::sys_layer::SysLayer;
 use super::thread_ini::ThreadIni;
 use crate::base::app_log::{AppLog, Sev};
-use crate::base::ci::{CiMap, CiMapExt};
+use crate::base::ci::{self, CiMap, CiMapExt};
 use crate::base::hooks::lock;
 use crate::base::model::Preset;
 use crate::base::time::DateTime;
@@ -40,6 +40,8 @@ pub struct StrictSys {
     e: Arc<Engine>,
     layer: SysLayer,
     exes: Vec<String>,
+    /// programs of the profile the user switched off: (wanted, in force)
+    off: Mutex<(Vec<String>, Vec<String>)>,
     st: Mutex<St>,
 }
 
@@ -75,12 +77,21 @@ impl StrictSys {
         layer.set_batch(true);
         layer.set_batch_limit(Self::BATCH);
         let exes = own.values().map(|p| p.exe.clone()).collect();
-        StrictSys { e: engine, layer, exes, st: Mutex::new(St { active: false, last: DateTime::MIN, touched: IndexSet::new(), handled: 0, passes: 0 }) }
+        StrictSys { e: engine, layer, exes, off: Mutex::new((Vec::new(), Vec::new())), st: Mutex::new(St { active: false, last: DateTime::MIN, touched: IndexSet::new(), handled: 0, passes: 0 }) }
     }
 
     /// The processes of the profile (exe names): the ordinary preset layer leaves them alone while this one is active.
     pub fn exes(&self) -> &[String] {
         &self.exes
+    }
+
+    /// Programs of the profile that are left alone. A change takes hold at the next pass: everything goes back first,
+    /// the pass after it applies the profile without them.
+    pub fn set_off(&self, exes: &[String]) {
+        let mut v: Vec<String> = exes.iter().map(|x| ci::lower(x)).collect();
+        v.sort();
+        v.dedup();
+        lock(&self.off).0 = v;
     }
 
     pub fn active(&self) -> bool {
@@ -96,8 +107,27 @@ impl StrictSys {
     /// the program is not paused; `own` = this program's process. Returns the number of processes a pass applied
     /// (0 when none ran), or the negative number of values put back when the layer was released.
     pub fn drive(&self, on: bool, game: u32, own: u32, now: DateTime) -> i32 {
-        if !on || game == 0 {
+        if game == 0 {
             return -self.release();
+        }
+        self.drive_any(on, game, own, now)
+    }
+
+    /// The same, with or without a game (`game` 0 = none runs): the mode "always while on".
+    pub fn drive_any(&self, on: bool, game: u32, own: u32, now: DateTime) -> i32 {
+        if !on {
+            return -self.release();
+        }
+        {
+            let mut off = lock(&self.off);
+            if off.0 != off.1 {
+                off.1 = off.0.clone();
+                self.layer.set_yield_to(&off.1);
+                drop(off);
+                if self.active() {
+                    return -self.release(); // what a program switched off had comes back now
+                }
+            }
         }
         let first = {
             let mut st = lock(&self.st);
@@ -118,7 +148,7 @@ impl StrictSys {
         if first {
             self.layer.forget();
             AppLog::add_sev(
-                lf!("Strict system threads: on for this game ({0} programs in the profile, re-applied every {1} s)", self.exes.len() as i32, Self::PERIOD_MS / 1000),
+                lf!("System threads: on ({0} programs in the profile, re-applied every {1} s)", self.exes.len() as i32, Self::PERIOD_MS / 1000),
                 Sev::Info,
             );
         }
@@ -152,13 +182,13 @@ impl StrictSys {
             }
         }
         self.layer.forget();
-        AppLog::add_sev(lf!("Strict system threads: off, {0} values put back ({1} passes, {2} programs handled)", n, passes, handled), Sev::Info);
+        AppLog::add_sev(lf!("System threads: off, {0} values put back ({1} passes, {2} programs handled)", n, passes, handled), Sev::Info);
         n
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::base::hooks::static_hooks;
     use crate::base::model::ModRange;
@@ -167,14 +197,14 @@ mod tests {
     use crate::engine::sys_layer::tests::{hooks_off, hooks_on, system};
     use crate::native::fake::{FakeNative, P, T};
 
-    fn t0() -> DateTime {
+    pub(crate) fn t0() -> DateTime {
         DateTime::from_parts(2026, 12, 1, 12, 0, 0, Kind::Utc).unwrap()
     }
 
     /// The fake system of the preset-layer tests (cs2 500, discord 600 with a voice thread, csrss 700) plus Explorer
     /// (800), the window manager (810), a protected svchost (820), winlogon (830), audiodg (840), an anti-cheat
     /// service (850) and this program (1).
-    fn world() -> Arc<FakeNative> {
+    pub(crate) fn world() -> Arc<FakeNative> {
         let f = system();
         {
             let mut s = f.lock();
@@ -201,14 +231,14 @@ mod tests {
         f
     }
 
-    fn engine(f: &Arc<FakeNative>) -> Arc<Engine> {
+    pub(crate) fn engine(f: &Arc<FakeNative>) -> Arc<Engine> {
         let e = Arc::new(Engine::new(f.clone()));
         e.set_gate_hook(Some(Arc::new(|_pid, exe: &str| Guard::gate(exe, Op::Process, false, NO_RUNNING))));
         e
     }
 
     /// (priority, thread boost off) of every thread and (process boost off) of every process.
-    fn picture(f: &FakeNative) -> (Vec<(u32, i32, bool)>, Vec<(u32, bool, u32)>) {
+    pub(crate) fn picture(f: &FakeNative) -> (Vec<(u32, i32, bool)>, Vec<(u32, bool, u32)>) {
         let s = f.lock();
         (s.threads.iter().map(|(k, t)| (*k, t.prio, t.boost_disabled)).collect(), s.procs.iter().map(|(k, p)| (*k, p.boost_disabled, p.cls)).collect())
     }
@@ -293,6 +323,73 @@ mod tests {
         let writes = f.lock().writes;
         strict.drive(false, 0, 1, t0().add_seconds(31.0));
         assert_eq!(writes, f.lock().writes);
+        hooks_off();
+    }
+
+    /// A program of the profile is switched off and on while the optimizer works: what it had goes back, the rest of
+    /// the profile stays, nothing else is touched.
+    #[test]
+    fn one_program_can_be_switched_off_and_on_again() {
+        let _g = static_hooks();
+        let _b = hooks_on();
+        let f = world();
+        let e = engine(&f);
+        let before = picture(&f);
+        let strict = StrictSys::new(e.clone());
+        let run = |from: i32| (0..8).for_each(|k| { strict.drive(true, 500, 1, t0().add_seconds(2.0 * (from + k) as f64)); });
+        let prio = |t: u32| f.lock().threads[&t].prio;
+        run(0);
+        assert_eq!((-15, -1, -15), (prio(811), prio(812), prio(802)));
+        strict.set_off(&["DWM.exe".to_string()]);
+        run(10);
+        assert_eq!((2, 1, -15), (prio(811), prio(812), prio(802)), "dwm.exe is as it was, explorer.exe still lowered");
+        strict.set_off(&[]);
+        run(20);
+        assert_eq!((-15, -1, -15), (prio(811), prio(812), prio(802)));
+        strict.drive(false, 500, 1, t0().add_seconds(90.0));
+        assert_eq!(before, picture(&f));
+        // switched off before the first pass: never touched at all
+        strict.set_off(&["dwm.exe".to_string()]);
+        run(60);
+        assert_eq!((2, 1, -15), (prio(811), prio(812), prio(802)));
+        strict.drive(false, 500, 1, t0().add_seconds(200.0));
+        assert_eq!(before, picture(&f));
+        hooks_off();
+    }
+
+    /// The mode "always while on": the profile works without a game, a game that starts and ends in between is never
+    /// touched, and everything goes back when the switch goes off.
+    #[test]
+    fn always_mode_works_without_a_game_and_puts_everything_back() {
+        let _g = static_hooks();
+        let _b = hooks_on();
+        let f = world();
+        let e = engine(&f);
+        let before = picture(&f);
+        let strict = StrictSys::new(e.clone());
+        let at = |s: f64| t0().add_seconds(s);
+        assert_eq!(0, strict.drive_any(false, 0, 1, at(0.0)));
+        assert!(strict.drive_any(true, 0, 1, at(0.0)) > 0, "no game: the profile is applied");
+        for k in 1..6 {
+            strict.drive_any(true, 0, 1, at(2.0 * k as f64));
+        }
+        assert_eq!(-15, f.lock().threads[&811].prio);
+        for k in 6..12 {
+            strict.drive_any(true, 500, 1, at(2.0 * k as f64)); // a game of the list starts
+        }
+        assert!(strict.active());
+        {
+            let s = f.lock();
+            assert!(s.threads.values().filter(|t| t.pid == 500).all(|t| t.prio == 0), "the game is not touched");
+            assert_eq!(0, s.threads[&851].prio, "nor an anti-cheat");
+            assert!(!s.opened_pids.contains(&850));
+        }
+        strict.drive_any(true, 0, 1, at(30.0)); // the game ended: still on
+        assert!(strict.active());
+        assert_eq!(-15, f.lock().threads[&811].prio);
+        assert!(strict.drive_any(false, 0, 1, at(40.0)) < 0);
+        assert_eq!(before, picture(&f));
+        assert!(!e.pending());
         hooks_off();
     }
 

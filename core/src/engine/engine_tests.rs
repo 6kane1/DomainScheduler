@@ -14,8 +14,9 @@ use crate::topo::reservation::FakeReserved;
 use crate::topo::synth;
 
 struct Env {
-    _g: MutexGuard<'static, ()>,
     _b: BackendGuard,
+    // last: the fields are dropped in this order, and the settings must be back before the lock is free
+    _g: MutexGuard<'static, ()>,
 }
 
 impl Drop for Env {

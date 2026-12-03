@@ -69,6 +69,8 @@ pub struct Hub {
     pub programs: Arc<crate::engine::programs::Programs>,
     programs_n: std::sync::atomic::AtomicU32,
     strict_on: AtomicBool,
+    /// The mode of the system threads optimizer: true = always while it is on, false = only while a game runs.
+    strict_always: AtomicBool,
     pub frames: Option<Arc<EtwFrames>>,
     ui_visible: AtomicBool,
     pub soft: Arc<SoftClose>,
@@ -144,6 +146,7 @@ impl Hub {
             live_irq_on: AtomicBool::new(true),
             rules_mode: AtomicBool::new(false),
             strict_on: AtomicBool::new(false),
+            strict_always: AtomicBool::new(false),
             live_irq_mask: AtomicBool::new(true),
             live_ticks: AtomicI32::new(0),
         })
@@ -191,8 +194,17 @@ impl Hub {
         self.strict_on.load(Ordering::SeqCst)
     }
 
+    /// The programs of the System threads profile the user switched off (setting "SysThreadsOff").
+    pub fn strict_off() -> Vec<String> {
+        Settings::get("SysThreadsOff").split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    }
+
+    pub fn strict_always(&self) -> bool {
+        self.strict_always.load(Ordering::SeqCst)
+    }
+
     /// 1.17.6-test4, once a second on the worker: the system threads optimizer runs while its switch is on, a game is
-    /// handled and the program is not paused; otherwise everything it changed goes back. While it is active the
+    /// handled (in the mode "always" also without a game) and the program is not paused; otherwise everything it changed goes back. While it is active the
     /// ordinary preset layer leaves the profile's programs alone (two layers never write the same threads).
     pub fn strict_tick(&self) {
         // The pass runs on the worker, between the passes of the game optimizer. (A thread of its own was tried and
@@ -207,7 +219,8 @@ impl Hub {
         // is off (the game itself is then not touched).
         // The game comes first: while the game optimizer is on and has not taken the running game yet, the system
         // one waits (seen on Windows: its first pass held the worker and the game got its rules 25 s late).
-        if want && !was && self.auto.on() && self.auto.state() != crate::auto::controller::AutoState::Active {
+        let always = self.strict_always();
+        if want && !was && self.auto.on() && self.auto.state() != crate::auto::controller::AutoState::Active && (!always || self.running_game().0 != 0) {
             return;
         }
         let game = if !want {
@@ -217,7 +230,7 @@ impl Hub {
         } else {
             self.running_game().0
         };
-        self.strict.drive(want && game != 0, game, std::process::id(), now_utc());
+        self.strict.drive_any(want && (always || game != 0), game, std::process::id(), now_utc());
         let is = self.strict.active();
         if was != is {
             self.sys.set_yield_to(if is { self.strict.exes() } else { &[] });
@@ -607,6 +620,8 @@ impl Hub {
         self.auto.set_game_cores(cores("GameSetsOn", "GameSetsMask"), cores("GameAffOn", "GameAffMask"));
         self.programs.set_rules(Self::program_rules());
         self.strict_on.store(Settings::get_bool_or("SysThreadsStrict", false), Ordering::SeqCst);
+        self.strict_always.store(Settings::get("SysThreadsMode") == "always", Ordering::SeqCst);
+        self.strict.set_off(&Self::strict_off());
         self.engine.set_timer_guard(!rules && Settings::get_bool_or("TimerGuard", true));
         GameMask::set_mode(&Settings::get("IrqMode"));
         // Live DPC/ISR runs only while a game is handled (LiveTick); the old per-processor hook is not used.

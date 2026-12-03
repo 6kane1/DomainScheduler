@@ -15,7 +15,7 @@ impl Snapshots {
     pub const MAX: usize = 20;
     pub const FILE_PREFIX: &'static str = "Toolbox-settings-";
     /// The settings a snapshot carries (name, kind): nothing else is ever written from a snapshot.
-    pub const KEYS: [&'static str; 8] = ["WatchList", "SysThreadsStrict", "GameSetsOn", "GameSetsMask", "GameAffOn", "GameAffMask", "LiveIrq", "ToolsFav"];
+    pub const KEYS: [&'static str; 10] = ["WatchList", "SysThreadsStrict", "SysThreadsMode", "SysThreadsOff", "GameSetsOn", "GameSetsMask", "GameAffOn", "GameAffMask", "LiveIrq", "ToolsFav"];
 
     /// What the Toolbox is set to now.
     pub fn capture(name: &str, when: &str) -> Value {
@@ -40,6 +40,9 @@ impl Snapshots {
             let text = v.as_str().ok_or_else(|| "The file is damaged".to_string())?;
             if !Self::KEYS.contains(&k.as_str()) || text.len() > 4000 {
                 return Err("The file holds settings this version does not know".into());
+            }
+            if k == "SysThreadsMode" && !["", "game", "always"].contains(&text) {
+                return Err("The file is damaged".into());
             }
             if k.ends_with("Mask") && !text.is_empty() && u64::from_str_radix(text.trim_start_matches("0x"), 16).is_err() {
                 return Err("The file is damaged".into());

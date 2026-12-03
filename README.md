@@ -490,3 +490,13 @@ carries it, so until then a leaked key could sign a fake feed. To shorten that w
 ## License
 **Domain OS License 2.0** — all rights reserved (see [LICENSE](LICENSE)). You may read the code and use the official releases free of charge, for personal non-commercial use, on your own PCs. Copying, re-uploading, publishing changed versions or builds based on this code, removing the author notices and selling are not allowed without the author's written permission. **"Domain OS", "Domain OS Toolbox" and the Domain OS logo identify the author's work: they may not be used for other playbooks, builds, tools, sites, servers or channels, and no other work may be presented as Domain OS or based on it.** Versions published before 18 November 2026 under MIT stay MIT for the copies obtained then.
 Windows is a trademark of Microsoft; this project ships no part of Windows.
+
+**Release 2.0.1** (03.12.2026). The test builds 2.0.1-test1 and test2 below, with the same code. A restarted game is handled again by itself; the installed games are found; System threads have a second mode and a switch for every program.
+
+**Test build 2.0.1-test2** (03.12.2026): a game that is closed and started again is handled again by itself (mask, affinity, class, thread rules), also while another program still holds the ended one and when an anti-cheat does not let it be opened.
+
+**Test build 2.0.1-test1** (testers only, 03.12.2026).
+
+- Game profile: the installed games are found by the launchers' own records (Steam, Epic, GOG, EA, Ubisoft, Battle.net, Riot, Xbox) and ticked by the user; an anti-cheat game is shown and can never be ticked (`core/src/system/game_find.rs`).
+- System threads: a second mode, "Always while on", works without a game; it has its own consent. Each of the 30 programs of its profile has its own switch.
+- Virtual processors: every core-dependent tool is tested on 53 processor layouts (`core/src/auto/virtual_cpus.rs`).

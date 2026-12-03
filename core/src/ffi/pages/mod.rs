@@ -206,9 +206,16 @@ pub fn auto_click() {
 pub fn undo_everything() {
     let Some(a) = app::app() else { return };
     a.hub.set_paused(true);
-    let auto = a.hub.auto.clone();
+    let (auto, hub2) = (a.hub.auto.clone(), a.hub.clone());
     a.opt.run(
-        move || Ok(auto.revert_everything(L::t("Button"))),
+        move || {
+            // The mode "always while on" is switched off too, so the window does not show a switch that does nothing.
+            if hub2.strict_enabled() && hub2.strict_always() {
+                let _ = crate::base::settings::Settings::set_bool("SysThreadsStrict", false);
+                hub2.configure();
+            }
+            Ok(auto.revert_everything(L::t("Button")))
+        },
         |_| did(L::t("Everything was put back"), Sev::Info),
     );
 }

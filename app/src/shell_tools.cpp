@@ -209,6 +209,13 @@ struct ToolsState {
 	bool snapLoaded = false;
 	std::string snapName, snapNote;
 	bool snapErr = false;
+	// the installed games (Game profile) and the mode of System threads
+	json::Value findJ;
+	bool findAsked = false;
+	pagesb::Job findJob;
+	std::string findErr;
+	ui::Combo cWhen;
+	bool whenLoaded = false, confirmAlways = false;
 	// the Autostart tool
 	json::Value startJ;
 	bool startLoaded = false;
@@ -413,7 +420,7 @@ static std::pair<std::string, int> StatusNow(const Tool& t, const ToolsState& s,
 	case Kind::Game:
 		return s.d["game_on"].Bool() ? std::make_pair(s.d["state"].Int() == 2 ? L::T("Working") : L::T("Waiting"), 1) : std::make_pair(L::T("Off"), 0);
 	case Kind::Sys:
-		return s.d["sys_on"].Bool() ? std::make_pair(s.d["state"].Int() == 2 ? L::T("Working") : L::T("Waiting"), 1) : std::make_pair(L::T("Off"), 0);
+		return s.d["sys_on"].Bool() ? std::make_pair(s.d["sys_active"].Bool() ? L::T("Working") : L::T("Waiting"), 1) : std::make_pair(L::T("Off"), 0);
 	case Kind::Profile:
 		return {s.game, 2};
 	case Kind::Rules:
@@ -1163,7 +1170,7 @@ void Shell::DrawToolDetail(ImRect r)
 		Sec(L::T("Facts"));
 		MetaRow(L::T("Number"), Pad(t.id));
 		MetaRow(L::T("Section"), CatName(t.cat));
-		MetaRow(L::T("Acts"), L::T(t.scope));
+		MetaRow(L::T("Acts"), t.kind == Kind::Sys && s.d["sys_always"].Bool() ? L::T("Always while on") : L::T(t.scope));
 		if (!st.first.empty()) MetaRow(L::T("State"), st.first);
 
 		switch (t.kind)
@@ -1194,8 +1201,32 @@ void Shell::DrawToolDetail(ImRect r)
 			Sec(L::T("State"));
 			ImRect row = CtlRow(L::T("Lower system threads"), 40);
 			bool flip = SwitchAt(row, "##ssw", on);
+			bool always = s.d["sys_always"].Bool();
+			if (!s.whenLoaded)
+			{
+				s.cWhen = ui::Combo(170, {{"game", L::T("While a game runs")}, {"always", L::T("Always while on")}});
+				s.cWhen.height = 30;
+				s.cWhen.Select(always ? "always" : "game");
+				s.whenLoaded = true;
+			}
+			row = CtlRow(L::T("When"), 170);
+			if (ComboAt(row, s.cWhen, "##swhen"))
+			{
+				json::Value res = bridge::OptSysMode(s.cWhen.Key() == "always", false);
+				s.confirmAlways = res["confirm"].Bool();
+				s.confirmSys = false;
+				if (!s.confirmAlways) s.whenLoaded = false;
+				LoadOpt(s, true);
+			}
+			if (s.confirmAlways)
+			{
+				ui::Text(L::T("Lower the background also without a game? The desktop, Explorer and other programs can respond slower until you turn it off."), 12, "Strong", false, true, ui::Thick(0, 10, 0, 0));
+				if (BlockBtn(L::T("Yes, always") + "##alwyes", true)) { bridge::OptSysMode(true, true); s.confirmAlways = s.whenLoaded = false; LoadOpt(s, true); }
+				if (BlockBtn(L::T("Cancel") + "##alwno", false)) s.confirmAlways = s.whenLoaded = false;
+			}
 			Sec(L::T("Profile"));
 			Stats({{L::T("Programs"), std::to_string(s.d["sys"]["programs"].Int())}, {L::T("Rules"), std::to_string(s.d["sys"]["rules"].Int())}});
+			if (always) NoteBox(L::T("Always: works without a game too, for example before a tournament or with a game that is not on the list. Everything goes back when you turn it off or close the Toolbox."));
 			NoteBox(L::T("While a game runs, threads of the desktop compositor, Explorer, svchost, text input, Steam, Discord and other programs get lower priorities. The desktop and overlays can respond slower while you play. When the game closes, everything goes back. Logon, security and anti-cheat processes are never touched."));
 			if (s.confirmSys)
 			{
@@ -1215,6 +1246,40 @@ void Shell::DrawToolDetail(ImRect r)
 				else if (s.d["sys_confirmed"].Bool()) bridge::OptSys(true);
 				else s.confirmSys = true;
 				LoadOpt(s, true);
+			}
+			Sec(L::T("Programs of the profile"));
+			ui::Text(L::T("Switch one off and it is left alone. Compare with a measurement, one program at a time."), 12, "Text", false, true, ui::Thick(0, 0, 0, 6));
+			{
+				ImDrawList* pd = ImGui::GetWindowDrawList();
+				float hair = std::max(1.0f, std::round(ui::S(1)));
+				const auto& items = s.d["sys"]["items"].Arr();
+				std::string hitExe;
+				bool hitOn = false;
+				for (int i = 0; i < (int)items.size(); i++)
+				{
+					const json::Value& it = items[(size_t)i];
+					ImGui::PushID(3000 + i);
+					ImRect r = ui::Place(ImVec2(ui::AvailW(), std::round(ui::S(42))));
+					ImVec2 after = ImGui::GetCursorScreenPos();
+					bool on1 = it["on"].Bool();
+					int n = it["rules"].Int();
+					ui::TextFit(pd, ImVec2(r.Min.x, r.Min.y + ui::S(6)), ui::Face::Ui, ui::Weight::Medium, 12, ui::C(on1 ? "Strong" : "Dim"), it["exe"].Str(), r.GetWidth() - ui::S(46), ImGui::GetID("##sp"));
+					ui::LblAt(pd, ImVec2(r.Min.x, r.Min.y + ui::S(25)), n > 0 ? L::F("{0} rules", {std::to_string(n)}) : L::T("Only without the priority boost"), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, r.GetWidth() - ui::S(46));
+					float sx = r.Max.x - ui::S(34);
+					ImGui::SetCursorScreenPos(ImVec2(std::round(sx), std::round(r.Min.y + ui::S(5))));
+					{
+						ui::Box bx(sx, sx + ui::S(34));
+						if (Switch("##spsw", on1, true)) { hitExe = it["exe"].Str(); hitOn = !on1; }
+					}
+					pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
+					ImGui::SetCursorScreenPos(after);
+					ImGui::PopID();
+				}
+				if (!hitExe.empty())
+				{
+					bridge::OptSysProgram(hitExe, hitOn);
+					LoadOpt(s, true);
+				}
 			}
 			break;
 		}
@@ -1242,6 +1307,63 @@ void Shell::DrawToolDetail(ImRect r)
 			ch |= ComboAt(row, s.cBoost, "##pboost");
 			if (ch) SaveProfile(s);
 			if (!s.err.empty()) ui::Text(s.err, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
+			if (!s.findAsked)
+			{
+				s.findAsked = true;
+				s.findJob.Start(bridge::GamesFind());
+			}
+			{
+				json::Value fr;
+				if (s.findJob.Poll(fr)) s.findJ = fr;
+#ifdef DOS_UI_SHOT
+				// screenshots only: sample games, this machine has none
+				if (s.findJ["items"].Arr().empty())
+					s.findJ = json::Parse(R"J({"items":[{"name":"Counter-Strike 2","exe":"cs2.exe","source":"Steam","protected":"","on":true},{"name":"Deep Rock Galactic","exe":"FSD-Win64-Shipping.exe","source":"Steam","protected":"","on":false},{"name":"The Witcher 3","exe":"witcher3.exe","source":"GOG","protected":"","on":false},{"name":"Forza Horizon 5","exe":"ForzaHorizon5.exe","source":"Xbox","protected":"","on":false},{"name":"VALORANT","exe":"VALORANT-Win64-Shipping.exe","source":"Riot","protected":"x","on":false}]})J");
+#endif
+			}
+			Sec(L::T("Games found on this PC"));
+			{
+				ImDrawList* pd = ImGui::GetWindowDrawList();
+				float hair = std::max(1.0f, std::round(ui::S(1)));
+				const auto& items = s.findJ["items"].Arr();
+				if (s.findJob.Running()) ui::Text(L::T("Searching…"), 12, "Dim", false, true);
+				else if (items.empty()) ui::Text(L::T("No games of Steam, Epic, GOG, EA, Ubisoft, Battle.net, Riot or Xbox were found."), 12, "Dim", false, true);
+				std::string hitExe;
+				bool hitOn = false;
+				for (int i = 0; i < (int)items.size(); i++)
+				{
+					const json::Value& it = items[(size_t)i];
+					ImGui::PushID(2000 + i);
+					bool locked = !it["protected"].Str().empty();
+					bool listed = false;
+					for (const json::Value& g : s.d["games"].Arr()) listed |= _stricmp(g["exe"].Str().c_str(), it["exe"].Str().c_str()) == 0;
+					ImRect r = ui::Place(ImVec2(ui::AvailW(), std::round(ui::S(50))));
+					ImVec2 after = ImGui::GetCursorScreenPos();
+					float nameW = r.GetWidth() - ui::S(locked ? 4 : 46);
+					ui::TextFit(pd, ImVec2(r.Min.x, r.Min.y + ui::S(9)), ui::Face::Ui, ui::Weight::Medium, 12, ui::C(locked ? "Dim" : "Strong"), it["name"].Str(), nameW, ImGui::GetID("##gn"));
+					ui::LblAt(pd, ImVec2(r.Min.x, r.Min.y + ui::S(29)), locked ? L::T("Protected by an anti-cheat, never changed") : it["source"].Str() + " \xC2\xB7 " + it["exe"].Str(), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, nameW);
+					if (!locked)
+					{
+						float sx = r.Max.x - ui::S(34);
+						ImGui::SetCursorScreenPos(ImVec2(std::round(sx), std::round(r.Min.y + ui::S(7))));
+						ui::Box bx(sx, sx + ui::S(34));
+						if (Switch("##gsel", listed, true)) { hitExe = it["exe"].Str(); hitOn = !listed; }
+					}
+					pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
+					ImGui::SetCursorScreenPos(after);
+					ImGui::PopID();
+				}
+				if (!hitExe.empty())
+				{
+					json::Value res = bridge::GamesSet(hitExe, hitOn);
+					s.findErr = res["ok"].Bool() ? "" : res["error"].Str();
+					if (res["ok"].Bool()) s.game = hitOn ? hitExe : "";
+					LoadOpt(s, true);
+				}
+				if (!s.findErr.empty()) ui::Text(s.findErr, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
+				NoteBox(L::T("A ticked game starts with an empty profile: its threads are not changed until you set rules. Core tools and System threads work for it at once."));
+				if (BlockBtn(L::T("Search again") + "##findagain", false, !s.findJob.Running())) s.findJob.Start(bridge::GamesFind());
+			}
 			Sec(L::T("Games"));
 			if (s.addOpen)
 			{

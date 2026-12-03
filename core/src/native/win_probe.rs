@@ -60,6 +60,10 @@ pub(crate) fn system_process_times(pid: u32) -> Option<(i64, i64, u32)> {
             let next = u32::from_le_bytes(rd(off, 4)?.try_into().ok()?) as usize;
             let id = u64::from_le_bytes(rd(off + 0x50, 8)?.try_into().ok()?) as u32;
             if id == pid {
+                // no threads left (offset 4) = the process has ended and only a held handle keeps it in the list
+                if u32::from_le_bytes(rd(off + 4, 4)?.try_into().ok()?) == 0 {
+                    return None;
+                }
                 let created = i64::from_le_bytes(rd(off + 0x20, 8)?.try_into().ok()?);
                 let user = i64::from_le_bytes(rd(off + 0x28, 8)?.try_into().ok()?);
                 let kernel = i64::from_le_bytes(rd(off + 0x30, 8)?.try_into().ok()?);
@@ -161,6 +165,14 @@ impl IGameProbe for WinGameProbe {
                 }
                 None => false,
             };
+        }
+        // An ended process stays in Windows' table while any program holds a handle to it, and its times can still be
+        // read: without this check the game never "ended" and the one started next was never taken (03.12.2026).
+        let mut code = 0u32;
+        // SAFETY: a process handle with the query right; code is a local. 259 = STILL_ACTIVE.
+        if unsafe { windows_sys::Win32::System::Threading::GetExitCodeProcess(h(x), &mut code) } != 0 && code != 259 {
+            close_handle(x);
+            return false;
         }
         let r = match win::get_process_times(x) {
             Some((c, _, k, u)) => {

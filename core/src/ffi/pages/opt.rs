@@ -3,6 +3,9 @@
 //! get "opt" {exe?}       -> the whole page state (see `opt`)
 //! get "opt_programs"     -> {"items": ["name.exe", ...]}: running programs a game can be picked from
 //! do  "opt_sys" {on}     -> the system threads optimizer switch (the page asks for consent before the first on)
+//! do  "opt_sys_program" {exe, on}: one program of the System threads profile
+//! do  "opt_sys_mode" {always, confirmed} -> {"ok"}: only while a game runs, or always while it is on (needs its own consent)
+//! start "games_find" -> {"items": [{name, exe, folder, source, protected, on}]}; do "games_set" {exe, on} -> {"ok","error"}
 //! do  "opt_game_add" {exe} / "opt_game_remove" {exe}
 //! do  "opt_profile_save" {profile}  -> {"ok", "error"}; "opt_profile_reset" {exe}
 //! The game optimizer itself is the Auto switch (`dos_auto_click`).
@@ -15,8 +18,9 @@ use super::{b, did, s, task};
 use crate::auto::controller::{AutoController, AutoState};
 use crate::auto::games::Games;
 use crate::base::app_log::Sev;
-use crate::base::ci;
+use crate::base::ci::{self, CiMap, CiMapExt};
 use crate::base::l::L;
+use crate::system::game_find::GameFind;
 use crate::base::model::{Preset, ThreadRule};
 use crate::base::settings::Settings;
 use crate::engine::engine::Engine;
@@ -222,6 +226,14 @@ fn rules_json(p: &Preset, running: bool) -> Value {
     )
 }
 
+/// The programs of the System threads profile with their own switches, in the order of their names.
+fn sys_items(presets: &CiMap<Preset>) -> Vec<Value> {
+    let off = crate::ffi::hub::Hub::strict_off();
+    let mut v: Vec<&Preset> = presets.values().collect();
+    v.sort_by_key(|p| ci::upper(&p.exe));
+    v.into_iter().map(|p| json!({"exe": p.exe, "rules": p.threads.len(), "on": !off.iter().any(|o| ci::eq(o, &p.exe))})).collect()
+}
+
 fn opt(a: &Value) -> Value {
     let Some(h) = app::hub() else { return Value::Null };
     let auto = &h.auto;
@@ -240,7 +252,8 @@ fn opt(a: &Value) -> Value {
     let sys_profile = ThreadIni::load_strict();
     let sys_rules: usize = sys_profile.presets.values().map(|x| x.threads.len()).sum();
     json!({
-        "game_on": game_on, "sys_on": sys_on, "sys_confirmed": Settings::get_bool("SysThreadsConfirmed"),
+        "game_on": game_on, "sys_on": sys_on, "sys_confirmed": Settings::get_bool(if h.strict_always() { "SysAlwaysConfirmed" } else { "SysThreadsConfirmed" }),
+        "sys_always": h.strict_always(), "sys_active": h.strict.active(), "always_confirmed": Settings::get_bool("SysAlwaysConfirmed"),
         "state": if working { 2 } else if game_on || sys_on { 1 } else { 0 },
         "running": run_exe, "changed": if state == AutoState::Active { auto.threads_view().len() } else { 0 },
         "games": games.iter().map(|g| json!({"exe": g, "own": Games::is_own(g), "factory": Games::factory(g).is_some(), "running": !run_exe.is_empty() && ci::eq(g, &run_exe)})).collect::<Vec<_>>(),
@@ -249,7 +262,7 @@ fn opt(a: &Value) -> Value {
             "class": p.class, "io": p.io, "mem": p.mem, "eco": p.eco, "boost": p.boost, "rules": rules_json(&p, sel_running)},
         "options": {"class": opts(&class_names()), "io": opts(&io_names()), "mem": opts(&mem_names()), "eco": opts(&eco_names()), "boost": opts(&boost_names()),
             "prio": opts(&prio_names()), "match": opts(&match_names()), "which": opts(&which_names())},
-        "sys": {"programs": sys_profile.presets.len(), "rules": sys_rules},
+        "sys": {"programs": sys_profile.presets.len(), "rules": sys_rules, "items": sys_items(&sys_profile.presets)},
     })
 }
 
@@ -346,14 +359,82 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
         "opt_sys" => {
             let on = b(a, "on");
             if on {
-                let _ = Settings::set_bool("SysThreadsConfirmed", true);
+                let always = Settings::get("SysThreadsMode") == "always";
+                let _ = Settings::set_bool(if always { "SysAlwaysConfirmed" } else { "SysThreadsConfirmed" }, true);
             }
             let _ = Settings::set_bool("SysThreadsStrict", on);
             if let Some(h) = app::hub() {
+                if on {
+                    h.set_paused(false); // after "Put everything back" the program is paused: this switch ends the pause
+                }
                 h.configure();
             }
             did(if on { L::t("System threads: on") } else { L::t("System threads: off") }, Sev::Info);
             json!({})
+        }
+        "opt_sys_program" => {
+            let exe = s(a, "exe");
+            let on = b(a, "on");
+            let profile = ThreadIni::load_strict();
+            match profile.presets.ci_get(&exe) {
+                None => json!({"ok": false}),
+                Some(p) => {
+                    let mut off = crate::ffi::hub::Hub::strict_off();
+                    off.retain(|o| !ci::eq(o, &p.exe));
+                    if !on {
+                        off.push(p.exe.clone());
+                    }
+                    let _ = Settings::set("SysThreadsOff", &off.join("|"));
+                    if let Some(h) = app::hub() {
+                        h.configure();
+                    }
+                    did(if on { lf!("System threads: {0} is lowered", &p.exe) } else { lf!("System threads: {0} is left alone", &p.exe) }, Sev::Info);
+                    json!({"ok": true})
+                }
+            }
+        }
+        "opt_sys_mode" => {
+            let always = b(a, "always");
+            if always && !b(a, "confirmed") && Settings::get_bool("SysThreadsStrict") && !Settings::get_bool("SysAlwaysConfirmed") {
+                json!({"ok": false, "confirm": true})
+            } else {
+                if always && b(a, "confirmed") {
+                    let _ = Settings::set_bool("SysAlwaysConfirmed", true);
+                }
+                let _ = Settings::set("SysThreadsMode", if always { "always" } else { "game" });
+                if let Some(h) = app::hub() {
+                    h.configure();
+                }
+                did(if always { L::t("System threads: always while on") } else { L::t("System threads: only while a game runs") }, Sev::Info);
+                json!({"ok": true})
+            }
+        }
+        "games_set" => {
+            let exe = s(a, "exe");
+            let on = b(a, "on");
+            let err = if on { GameFind::refused(&exe) } else { None };
+            let last = !on && Games::list().len() <= 1 && Games::is_game(&exe);
+            if let Some(why) = err {
+                json!({"ok": false, "error": why})
+            } else if last {
+                json!({"ok": false, "error": L::t("Leave at least one game on the list")})
+            } else {
+                let r = if on { Games::add(&exe).map(|_| ()) } else { Games::unlist(&exe) };
+                if let Some(h) = app::hub() {
+                    h.configure();
+                }
+                relayout();
+                match r {
+                    Ok(()) => {
+                        did(if on { lf!("Game added: {0}", &exe) } else { lf!("Game removed: {0}", &exe) }, Sev::Info);
+                        json!({"ok": true})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+        }
+        "opt_game_add" if GameFind::refused(s(a, "exe").trim().rsplit(['\\', '/']).next().unwrap_or("")).is_some() => {
+            json!({"ok": false, "error": GameFind::refused(s(a, "exe").trim().rsplit(['\\', '/']).next().unwrap_or("")).unwrap_or_default()})
         }
         "opt_game_add" => match Games::add(&s(a, "exe")) {
             Ok(exe) => {
@@ -504,6 +585,7 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
 
 pub fn start(name: &str, a: &Value) -> Option<u64> {
     Some(match name {
+        "games_find" => task(|| json!({"items": GameFind::run().iter().map(|f| json!({"name": f.name, "exe": f.exe, "folder": f.folder, "source": f.source, "protected": f.protected, "on": Games::is_game(&f.exe)})).collect::<Vec<_>>()})),
         "clean_scan" => task(|| json!({"items": Cleanup::IDS.iter().map(|id| json!({"id": id, "bytes": Cleanup::scan(id), "where": Cleanup::shown(id)})).collect::<Vec<_>>()})),
         "clean_run" => {
             let id = s(a, "id");
@@ -583,5 +665,38 @@ mod tests {
         }
         assert!(io_names().iter().all(|(k, _)| Engine::iop(k).is_some()) && mem_names().iter().all(|(k, _)| Engine::mem(k).is_some()));
         assert!(!class_names().iter().any(|(k, _)| *k == "realtime"));
+    }
+
+    /// Found games are ticked by name; an anti-cheat game is refused, the last game stays, an edited profile survives.
+    /// The mode "always" needs its own consent while the optimizer is on.
+    #[test]
+    fn games_are_ticked_and_the_always_mode_asks_first() {
+        let _g = static_hooks();
+        let _b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+        let set = |exe: &str, on: bool| do_("games_set", &json!({"exe": exe, "on": on})).unwrap();
+        assert_eq!(json!(true), set("witcher3.exe", true)["ok"]);
+        assert!(Games::is_game("Witcher3.exe"));
+        assert_eq!(json!(false), set("VALORANT-Win64-Shipping.exe", true)["ok"]);
+        assert_eq!(json!(false), do_("opt_game_add", &json!({"exe": "C:\\x\\r5apex.exe"})).unwrap()["ok"]);
+        assert_eq!(json!(true), set("cs2.exe", false)["ok"]);
+        assert_eq!(json!(false), set("witcher3.exe", false)["ok"], "the last game stays");
+        let mode = |always: bool, ok: bool| do_("opt_sys_mode", &json!({"always": always, "confirmed": ok})).unwrap();
+        Settings::set_bool("SysThreadsStrict", true).unwrap();
+        assert_eq!(json!(true), mode(true, false)["confirm"]);
+        assert_ne!("always", Settings::get("SysThreadsMode"));
+        assert_eq!(json!(true), mode(true, true)["ok"]);
+        assert_eq!("always", Settings::get("SysThreadsMode"));
+        // one program of the profile: only a name the profile has
+        let prog = |exe: &str, on: bool| do_("opt_sys_program", &json!({"exe": exe, "on": on})).unwrap();
+        assert_eq!(json!(false), prog("csrss.exe", false)["ok"]);
+        assert_eq!(json!(true), prog("DWM.exe", false)["ok"]);
+        prog("dwm.exe", false);
+        assert_eq!("dwm.exe", Settings::get("SysThreadsOff").to_lowercase());
+        let items = sys_items(&ThreadIni::load_strict().presets);
+        assert!(items.len() >= 25 && items.iter().filter(|i| i["on"] == json!(false)).count() == 1);
+        prog("dwm.exe", true);
+        assert_eq!("", Settings::get("SysThreadsOff"));
+        mode(false, false);
+        assert_eq!("game", Settings::get("SysThreadsMode"));
     }
 }

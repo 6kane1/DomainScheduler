@@ -126,8 +126,9 @@ const AUTO_RATES: [(u32, u64); 6] =
     [(100, 4_000_000_000), (101, 2_000_000_000), (102, 300_000_000), (103, 900_000_000), (104, 800_000_000), (105, 1_200_000_000)];
 
 struct Env {
-    _g: MutexGuard<'static, ()>,
     _b: BackendGuard,
+    // last: the fields are dropped in this order, and the settings must be back before the lock is free
+    _g: MutexGuard<'static, ()>,
 }
 
 impl Drop for Env {
@@ -1431,8 +1432,33 @@ fn rules_mode_takes_a_watchlist_program_at_once_without_a_window_in_front() {
     let x = top5_fx();
     x.c.set_rules_mode(true);
     x.c.set_top5(true);
+    let created = x.f.lock().procs[&500].created;
+    x.p.s().cpu.insert(500, (created, 0)); // it runs, but takes no processor time
     x.c.click(); // armed; the game has no window in front and no load (start_game was not called)
     x.seconds(2);
     assert_eq!(AutoState::Active, x.c.state(), "{}", x.c.status());
     assert_eq!(2, x.f.lock().threads[&100].prio);
 }
+
+/// 03.12.2026: a game that ended while another program holds a handle to it stays in the process list. It comes first
+/// there and must not hide the running one.
+#[test]
+fn rules_mode_skips_an_ended_game_that_is_still_in_the_process_list() {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    {
+        let mut f = x.f.lock();
+        let live = f.procs.shift_remove(&500).unwrap();
+        f.procs.insert(400, P { name: "cs2.exe".into(), created: 7, ..Default::default() }); // ended: its times cannot be read
+        f.procs.insert(500, live);
+    }
+    let created = x.f.lock().procs[&500].created;
+    x.p.s().cpu.insert(500, (created, 0));
+    x.c.click();
+    x.seconds(3);
+    assert_eq!((AutoState::Active, 500), (x.c.state(), x.c.game_pid()), "{}", x.c.status());
+}
+
+#[path = "virtual_cpus.rs"]
+mod virtual_cpus;

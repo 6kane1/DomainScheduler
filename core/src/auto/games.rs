@@ -185,6 +185,16 @@ impl Games {
         Ok(name)
     }
 
+    /// Takes a game off the list and keeps its edited profile: ticked again, it has it back. The last game stays.
+    pub fn unlist(exe: &str) -> Result<(), String> {
+        let mut list = Self::list();
+        if list.len() <= 1 {
+            return Ok(());
+        }
+        list.retain(|g| !ci::eq(g, exe));
+        Settings::set_watch(&list)
+    }
+
     /// Takes a game off the list (its own profile goes too). The last game stays.
     pub fn remove(exe: &str) -> Result<(), String> {
         let mut list = Self::list();

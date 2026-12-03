@@ -153,6 +153,10 @@ inline json::Value Opt(const std::string& exe) { return Get("opt", Args().Add("e
 inline json::Value OptPrograms() { return Get("opt_programs"); }
 inline void OptSys(bool on) { Do("opt_sys", Args().Add("on", on)); }
 inline json::Value OptGameAdd(const std::string& exe) { return Do("opt_game_add", Args().Add("exe", exe)); }
+inline json::Value OptSysMode(bool always, bool confirmed) { return Do("opt_sys_mode", Args().Add("always", always).Add("confirmed", confirmed)); }
+inline json::Value OptSysProgram(const std::string& exe, bool on) { return Do("opt_sys_program", Args().Add("exe", exe).Add("on", on)); }
+inline uint64_t GamesFind() { return Start("games_find"); }
+inline json::Value GamesSet(const std::string& exe, bool on) { return Do("games_set", Args().Add("exe", exe).Add("on", on)); }
 inline void OptGameRemove(const std::string& exe) { Do("opt_game_remove", Args().Add("exe", exe)); }
 inline json::Value OptProfileSave(const std::string& profileJson) { return Do("opt_profile_save", Args().Raw("profile", profileJson)); }
 inline void OptProfileReset(const std::string& exe) { Do("opt_profile_reset", Args().Add("exe", exe)); }

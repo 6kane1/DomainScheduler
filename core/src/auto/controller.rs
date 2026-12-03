@@ -1189,6 +1189,11 @@ impl AutoController {
                 self.s().blocked = why;
                 continue;
             }
+            // an ended game that another program still holds stays in the process list: the live one behind it is the game
+            let (mut c, mut u) = (0i64, 0i64);
+            if !self.probe.cpu_time(*pid, &mut c, &mut u) {
+                continue;
+            }
             return *pid;
         }
         0
