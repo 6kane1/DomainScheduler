@@ -628,6 +628,8 @@ impl Hub {
         NOISY_HOOK.set(None);
         self.live_irq_on.store(Settings::get_bool_or("LiveIrq", false), Ordering::SeqCst);
         self.probe_on.store(!rules && Settings::get_bool_or("WaitProbe", true), Ordering::SeqCst);
+        Guard::set_eac_allowed(Settings::get_bool_or("EacGames", false) && Settings::get_bool_or("EacConfirmed", false));
+        Guard::set_vanguard_allowed(Settings::get_bool_or("VanguardGames", false) && Settings::get_bool_or("VanguardConfirmed", false));
         Guard::set_faceit_cs2_allowed(true); // FACEIT allowed it in writing; no switch any more
         self.live_irq_mask.store(false, Ordering::SeqCst); // the watch only reports; the game's cores are never changed
         let dyn_ = self.auto.dynamic();

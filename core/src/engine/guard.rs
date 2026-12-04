@@ -95,6 +95,15 @@ fn critical() -> &'static CiSet {
 /// anti-cheat modules inside the game are never touched either way. (`Guard.FaceitCs2Allowed`, volatile in C#.)
 static FACEIT_CS2_ALLOWED: AtomicBool = AtomicBool::new(false);
 
+/// 2026-12-04: games under Easy Anti-Cheat, only those of `ac_games`, only after the user's own consent (off by default).
+/// Epic's answer (04.12.2026) is NOT an approval: their anti-cheat takes rights away from the handle, records every
+/// program that opens the game and promises nothing about the account. Nothing here goes around that: a refused call is
+/// left alone, the game's memory is never read, and the game is opened as rarely as possible (`quiet`).
+static EAC_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// 2026-12-04 (owner): VALORANT under Riot Vanguard, its own switch and consent, the mask only. Riot has not answered.
+static VANGUARD_ALLOWED: AtomicBool = AtomicBool::new(false);
+static QUIET: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
 /// `Guard` (static class).
 pub struct Guard;
 
@@ -105,6 +114,61 @@ impl Guard {
 
     pub fn set_faceit_cs2_allowed(on: bool) {
         FACEIT_CS2_ALLOWED.store(on, Ordering::SeqCst);
+    }
+
+    pub fn eac_allowed() -> bool {
+        EAC_ALLOWED.load(Ordering::SeqCst)
+    }
+
+    pub fn set_eac_allowed(on: bool) {
+        EAC_ALLOWED.store(on, Ordering::SeqCst);
+    }
+
+    pub fn vanguard_allowed() -> bool {
+        VANGUARD_ALLOWED.load(Ordering::SeqCst)
+    }
+
+    pub fn set_vanguard_allowed(on: bool) {
+        VANGUARD_ALLOWED.store(on, Ordering::SeqCst);
+    }
+
+    pub const VALORANT: &'static str = "VALORANT-Win64-Shipping.exe";
+
+    /// A game of the built-in list the user may allow: the ones under Easy Anti-Cheat, and VALORANT.
+    pub fn is_guarded_game(exe: &str) -> bool {
+        ci::eq(exe, Self::VALORANT) || ac_games().ci_get(exe).map(|a| *a == "Easy Anti-Cheat").unwrap_or(false)
+    }
+
+    /// Such a game, and the user allowed it with the switch of its anti-cheat.
+    pub fn guarded_ok(exe: &str) -> bool {
+        if ci::eq(exe, Self::VALORANT) {
+            return Self::vanguard_allowed();
+        }
+        Self::eac_allowed() && Self::is_guarded_game(exe)
+    }
+
+    /// A process whose memory is never read and whose times come from the system's list, without opening it.
+    pub fn set_quiet(pid: u32) {
+        let mut q = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.contains(&pid) {
+            if q.len() > 64 {
+                q.clear();
+            }
+            q.push(pid);
+        }
+    }
+
+    pub fn quiet(pid: u32) -> bool {
+        QUIET.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid)
+    }
+
+    /// `gate_with` for the game optimizer alone: a game under Easy Anti-Cheat passes with the user's consent. The
+    /// background layers, the programs and System threads keep `gate` and never touch one.
+    pub fn gate_game<S: AsRef<str>>(exe: &str, running_exes: Option<&[S]>, faceit_cs2_allowed: bool) -> Option<String> {
+        if Self::guarded_ok(exe) {
+            return None;
+        }
+        Self::gate_with(exe, Op::Process, false, running_exes, faceit_cs2_allowed)
     }
 
     /// The FACEIT client runs (one of its processes is in the list).

@@ -140,7 +140,11 @@ impl Games {
     /// The profile Auto applies to the game: the user's own, else the factory one, else an empty one.
     pub fn profile(exe: &str) -> Preset {
         if let Some(p) = Self::stored().ci_get(exe) {
-            return p.clone();
+            let mut p = p.clone();
+            if p.class == "high" {
+                p.class = "normal".into(); // could be chosen before 2.0.2 and was never applied
+            }
+            return p;
         }
         Self::factory(exe).unwrap_or_else(|| Self::blank(exe))
     }
@@ -245,11 +249,23 @@ mod tests {
         let p = Games::profile("CS2.exe");
         assert!(Games::is_own("cs2.exe") && !p.builtin);
         assert_eq!((p.threads[2].prio.as_str(), p.threads[6].title.as_str()), ("highest", "Sound"));
+        // a profile stored with the class High (offered before 2.0.2, never applied) is read as Normal
+        let mut hi = p.clone();
+        hi.class = "high".into();
+        Games::save(&hi).unwrap();
+        assert_eq!("normal", Games::profile("cs2.exe").class);
         // reset: the factory profile again
         Games::reset("cs2.exe").unwrap();
         assert!(!Games::is_own("cs2.exe") && Games::profile("cs2.exe").builtin);
         STORE_DIR_HOOK.set(None);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn no_game_under_an_anti_cheat_has_a_factory_profile() {
+        for other in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", "r5apex.exe", "RustClient.exe", "eldenring.exe"] {
+            assert!(Games::factory(other).is_none(), "{other}");
+        }
     }
 
     #[test]

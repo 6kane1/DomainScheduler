@@ -154,6 +154,8 @@ inline json::Value OptPrograms() { return Get("opt_programs"); }
 inline void OptSys(bool on) { Do("opt_sys", Args().Add("on", on)); }
 inline json::Value OptGameAdd(const std::string& exe) { return Do("opt_game_add", Args().Add("exe", exe)); }
 inline json::Value OptSysMode(bool always, bool confirmed) { return Do("opt_sys_mode", Args().Add("always", always).Add("confirmed", confirmed)); }
+inline json::Value EacSet(bool on, bool confirmed) { return Do("eac_set", Args().Add("on", on).Add("confirmed", confirmed)); }
+inline json::Value VanguardSet(bool on, bool confirmed) { return Do("vanguard_set", Args().Add("on", on).Add("confirmed", confirmed)); }
 inline json::Value OptSysProgram(const std::string& exe, bool on) { return Do("opt_sys_program", Args().Add("exe", exe).Add("on", on)); }
 inline uint64_t GamesFind() { return Start("games_find"); }
 inline json::Value GamesSet(const std::string& exe, bool on) { return Do("games_set", Args().Add("exe", exe).Add("on", on)); }

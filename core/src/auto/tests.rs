@@ -1460,5 +1460,99 @@ fn rules_mode_skips_an_ended_game_that_is_still_in_the_process_list() {
     assert_eq!((AutoState::Active, 500), (x.c.state(), x.c.game_pid()), "{}", x.c.status());
 }
 
+/// 04.12.2026: a game under Easy Anti-Cheat is left alone until the user allows it, is given back when it is switched
+/// off, and is never opened with the right to read its memory.
+#[test]
+fn an_eac_game_is_taken_only_with_the_users_consent_and_given_back() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            Guard::set_eac_allowed(false);
+        }
+    }
+    // a process number of its own: the list of quiet processes is shared by all tests
+    const PID: u32 = 77_500;
+    let env = env();
+    let _off = Off;
+    AppLog::clear();
+    let f = FakeNative::cs2(PID);
+    f.lock().procs.insert(1, P::named("DomainScheduler.exe", 1));
+    let x = Fx::with(env, f, Opt { frames: Some(Arc::new(NoFrames::default())), gate: true, autostart_empty: true, watch: None });
+    crate::auto::games::Games::add("RustClient.exe").unwrap();
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    {
+        let mut f = x.f.lock();
+        let mut g = f.procs.shift_remove(&PID).unwrap();
+        g.name = "RustClient.exe".into();
+        f.procs.insert(PID, g);
+    }
+    let created = x.f.lock().procs[&PID].created;
+    x.p.s().cpu.insert(PID, (created, 0));
+    Guard::set_eac_allowed(false);
+    x.c.click();
+    x.seconds(4);
+    assert_ne!(AutoState::Active, x.c.state(), "without consent the game is left alone");
+    Guard::set_eac_allowed(true);
+    x.seconds(4);
+    assert_eq!((AutoState::Active, PID), (x.c.state(), x.c.game_pid()), "{}", x.c.status());
+    assert!(Guard::quiet(PID), "its memory is never read");
+    {
+        // an unedited profile changes nothing but the mask: class and thread priorities stay as the game set them
+        let f = x.f.lock();
+        assert_eq!((32, 0), (f.procs[&PID].cls, f.threads[&100].prio));
+    }
+    Guard::set_eac_allowed(false);
+    x.seconds(6);
+    assert_ne!(AutoState::Active, x.c.state(), "switched off: the game is let go");
+}
+
+#[test]
+fn only_listed_eac_games_pass_and_only_for_the_game_optimizer() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            Guard::set_eac_allowed(false);
+        }
+    }
+    let _g = static_hooks();
+    let _off = Off;
+    let run: [&str; 0] = [];
+    for on in [false, true] {
+        Guard::set_eac_allowed(on);
+        assert_eq!(on, Guard::gate_game("RustClient.exe", Some(&run[..]), false).is_none());
+        for other in ["VALORANT-Win64-Shipping.exe", "EscapeFromTarkov.exe", "cod.exe", "Overwatch.exe", "easyanticheat_eos.exe", "lsass.exe"] {
+            assert!(Guard::gate_game(other, Some(&run[..]), true).is_some(), "{other}");
+        }
+        // every other part of the program keeps its ban
+        assert!(Guard::gate("RustClient.exe", crate::engine::guard::Op::Process, false, crate::engine::guard::NO_RUNNING).is_some());
+        assert!(Guard::is_denied("RustClient.exe"));
+    }
+}
+
+/// Each anti-cheat has its own consent; VALORANT's switch opens VALORANT and nothing else.
+#[test]
+fn valorant_has_its_own_consent() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            Guard::set_vanguard_allowed(false);
+        }
+    }
+    let _g = static_hooks();
+    let _off = Off;
+    let run = ["vgc.exe", "vgtray.exe"];
+    for on in [false, true] {
+        Guard::set_vanguard_allowed(on);
+        assert_eq!(on, Guard::gate_game(Guard::VALORANT, Some(&run[..]), false).is_none());
+        for other in ["League of Legends.exe", "vgc.exe", "vgtray.exe", "EscapeFromTarkov.exe"] {
+            assert!(Guard::gate_game(other, Some(&run[..]), true).is_some(), "{other}");
+        }
+        assert!(Guard::gate_game("cs2.exe", Some(&run[..]), true).is_some(), "Vanguard still guards cs2 here");
+        assert!(Guard::is_denied(Guard::VALORANT));
+        assert!(Guard::gate(Guard::VALORANT, crate::engine::guard::Op::Process, false, crate::engine::guard::NO_RUNNING).is_some());
+    }
+}
+
 #[path = "virtual_cpus.rs"]
 mod virtual_cpus;

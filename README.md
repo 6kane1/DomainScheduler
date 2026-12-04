@@ -90,7 +90,9 @@ priority, EcoQoS). Nothing leaves the machine.
 - On dual-CCD X3D the big-cache CCD is the better choice for most games, not for every game.
 - If the GPU is the bottleneck, CPU scheduling has little to change.
 - CS2 under FACEIT is handled (FACEIT confirmed in writing on 25.11.2026 that their anti-cheat allows thread
-  priorities). Games under other kernel anti-cheats (Vanguard, EasyAntiCheat, BattlEye and others) are never opened. Check the rules of
+  priorities). Games under other kernel anti-cheats (Vanguard, EasyAntiCheat, BattlEye and others) are not opened. Since
+  2.0.2 the user can allow six Easy Anti-Cheat games and VALORANT with two switches (off by default, the game mask only).
+  Neither Epic nor Riot approved that: the account can be banned, with Vanguard also the PC. Check the rules of
   your league or platform before using any third-party tool.
 - The built-in presets are a starting point; review them for your own software.
 - The program runs with administrator rights (without a UAC prompt only if that playbook option was ticked; off by
@@ -490,6 +492,8 @@ carries it, so until then a leaked key could sign a fake feed. To shorten that w
 ## License
 **Domain OS License 2.0** — all rights reserved (see [LICENSE](LICENSE)). You may read the code and use the official releases free of charge, for personal non-commercial use, on your own PCs. Copying, re-uploading, publishing changed versions or builds based on this code, removing the author notices and selling are not allowed without the author's written permission. **"Domain OS", "Domain OS Toolbox" and the Domain OS logo identify the author's work: they may not be used for other playbooks, builds, tools, sites, servers or channels, and no other work may be presented as Domain OS or based on it.** Versions published before 18 November 2026 under MIT stay MIT for the copies obtained then.
 Windows is a trademark of Microsoft; this project ships no part of Windows.
+
+**Release 2.0.2** (04.12.2026). Two switches in Game profile, off by default and only with the user's own consent: games under Easy Anti-Cheat and VALORANT can get the game mask. Not approved by Epic or Riot. The process class High is no longer offered: it was never applied.
 
 **Release 2.0.1** (03.12.2026). The test builds 2.0.1-test1 and test2 below, with the same code. A restarted game is handled again by itself; the installed games are found; System threads have a second mode and a switch for every program.
 

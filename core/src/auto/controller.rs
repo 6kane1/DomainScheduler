@@ -694,6 +694,15 @@ impl AutoController {
             self.set_status(lf!("Game: {0} · no rules for this game, nothing is changed", &exe));
             return true;
         };
+        // 04.12.2026 (owner): a game under Easy Anti-Cheat and VALORANT get the mask only. An unedited profile asks for nothing else,
+        // so not one more call is made on its process.
+        let mut preset = preset;
+        if Guard::is_guarded_game(&exe) && !super::games::Games::is_own(&exe) {
+            for f in [&mut preset.class, &mut preset.io, &mut preset.mem, &mut preset.eco, &mut preset.boost] {
+                f.clear();
+            }
+            preset.threads.clear();
+        }
         let (sets_mask, aff_mask) = self.cores_now(game);
         let rep = self.e.apply(game, &preset, &ApplyOptions { do_mask: false, sets_mask, aff_mask, do_threads: true, warmup: false, game: true, first_match: true, ..Default::default() }, None);
         if !rep.failures.is_empty() && rep.handle_level < 0 {
@@ -1161,12 +1170,15 @@ impl AutoController {
 
     fn reapply_tick(&self) -> bool {
         // the rules mode re-applies every 2 s, so a new thread of the job pool gets its rule at once
-        let ms = if self.rules_mode() { Self::RULES_REAPPLY_MS } else { AutoPolicy::REAPPLY_MS };
+        // a game under Easy Anti-Cheat is opened as rarely as possible: every handle is recorded there
+        let eac = Guard::is_guarded_game(&self.game_exe());
+        let ms = if eac { Self::EAC_REAPPLY_MS } else if self.rules_mode() { Self::RULES_REAPPLY_MS } else { AutoPolicy::REAPPLY_MS };
         self.s().tick % (ms / 1000).clamp(1, 1000) == 0
     }
 
     /// The rules mode: re-apply period.
     pub const RULES_REAPPLY_MS: i32 = 2000;
+    pub const EAC_REAPPLY_MS: i32 = 60_000;
 
     /// The rules mode: a game is any running program of the watchlist, in front or not (an anti-cheat game or a
     /// protected one is still refused by the gate). The first in process order wins.
@@ -1185,9 +1197,12 @@ impl AutoController {
             if *pid == 0 || *pid == 4 || *pid == own || Self::bundled_rules(&p.0).is_none() {
                 continue;
             }
-            if let Some(why) = Guard::gate_with(&p.0, Op::Process, false, Some(&running), self.faceit_allowed()) {
+            if let Some(why) = Guard::gate_game(&p.0, Some(&running), self.faceit_allowed()) {
                 self.s().blocked = why;
                 continue;
+            }
+            if Guard::is_guarded_game(&p.0) {
+                Guard::set_quiet(*pid); // before anything is asked about it
             }
             // an ended game that another program still holds stays in the process list: the live one behind it is the game
             let (mut c, mut u) = (0i64, 0i64);
@@ -1256,6 +1271,11 @@ impl AutoController {
         if !self.process_alive(game, created) {
             note(lf!("{0} ended", &exe));
             self.leave_game(false);
+            return;
+        }
+        if Guard::is_guarded_game(&exe) && !Guard::guarded_ok(&exe) {
+            note(lf!("{0} is let go: changes in games under its anti-cheat were switched off", &exe));
+            self.leave_game(true);
             return;
         }
         // The changes stay while the game process lives, also when it is not in front (alt-tab):

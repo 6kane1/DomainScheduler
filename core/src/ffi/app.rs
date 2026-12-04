@@ -294,7 +294,7 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
         let slot = auto_slot.clone();
         engine.set_gate_hook(Some(Arc::new(move |pid: u32, exe: &str| {
             let names: Vec<String> = e2.upgrade().map(|e| e.processes_now().values().map(|v| v.0.clone()).collect()).unwrap_or_default();
-            Guard::gate(exe, crate::engine::guard::Op::Process, false, Some(&names)).or_else(|| {
+            Guard::gate_game(exe, Some(&names), Guard::faceit_cs2_allowed()).or_else(|| {
                 let a = slot.get().and_then(|w| w.upgrade());
                 if a.map(|a| a.protected(pid)).unwrap_or(false) {
                     Some(lf!("{0} is protected by an anti-cheat", exe))

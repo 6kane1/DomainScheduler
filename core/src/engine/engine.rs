@@ -631,6 +631,11 @@ impl Engine {
                     drop(st);
                     let mut prio = 0;
                     self.n.get_thread_prio(th, &mut prio);
+                    // a game under Easy Anti-Cheat: without its modules a thread without a name could belong to the
+                    // anti-cheat, so it is never offered to a rule
+                    if desc.is_empty() && Guard::quiet(pid) {
+                        return;
+                    }
                     snap.rows.push(ThreadRow { tid, rate, prio, sym, desc, born });
                 }));
                 self.n.close(th);
@@ -1914,7 +1919,7 @@ impl Engine {
             let exe = name_of(pid);
             let mut h = Handle::NULL;
             let r = catch_unwind(AssertUnwindSafe(|| {
-                if BackgroundDeny::contains(&exe) || self.gate_hook(pid, &exe).is_some() || Guard::is_anti_cheat_process(&exe) {
+                if BackgroundDeny::contains(&exe) || self.gate_hook(pid, &exe).is_some() || Guard::is_anti_cheat_process(&exe) || Guard::is_guarded_game(&exe) {
                     return;
                 }
                 let mut level = 0;
@@ -1990,7 +1995,7 @@ impl Engine {
             for &pid in timer_only {
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     let exe = name_of(pid);
-                    if Self::keeps_timer(&exe) || BackgroundDeny::contains(&exe) || self.gate_hook(pid, &exe).is_some() || Guard::is_anti_cheat_process(&exe) {
+                    if Self::keeps_timer(&exe) || BackgroundDeny::contains(&exe) || self.gate_hook(pid, &exe).is_some() || Guard::is_anti_cheat_process(&exe) || Guard::is_guarded_game(&exe) {
                         return;
                     }
                     let mut level = 0;

@@ -153,6 +153,16 @@ impl IGameProbe for WinGameProbe {
     fn cpu_time(&self, pid: u32, created: &mut i64, cpu100ns: &mut i64) -> bool {
         *created = 0;
         *cpu100ns = 0;
+        if crate::engine::guard::Guard::quiet(pid) {
+            return match system_process_times(pid) {
+                Some((c, cpu, _)) => {
+                    *created = c;
+                    *cpu100ns = cpu;
+                    true
+                }
+                None => false,
+            };
+        }
         let x = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid);
         if x.is_null() {
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };

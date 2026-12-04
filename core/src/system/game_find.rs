@@ -378,6 +378,9 @@ impl GameFind {
 
     /// Why a program name may not be put on the game list: an anti-cheat game by name or by the last search.
     pub fn refused(exe: &str) -> Option<String> {
+        if Guard::guarded_ok(exe) {
+            return None; // the user's own consent
+        }
         if let Some(why) = Guard::gate_with(exe, Op::Process, false, NO_RUNNING, true) {
             return Some(why);
         }

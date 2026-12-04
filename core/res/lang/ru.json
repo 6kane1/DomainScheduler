@@ -461,7 +461,6 @@
   "Build": "Сборка",
   "Program": "Программа",
   "Data": "Данные",
-  "Log": "Журнал",
   "Own load": "Своя нагрузка",
   "SelfTest": "Самопроверка",
   "This computer": "Этот компьютер",
@@ -1529,6 +1528,23 @@
   "Switch one off and it is left alone. Compare with a measurement, one program at a time.": "Выключите программу, и её приоритеты не меняются. Сравнивайте замером, по одной программе за раз.",
   "Only without the priority boost": "Только без временного повышения",
   "System threads: {0} is lowered": "Потоки системы: {0} понижается",
-  "System threads: {0} is left alone": "Потоки системы: {0} не меняется"
+  "System threads: {0} is left alone": "Потоки системы: {0} не меняется",
+  "Easy Anti-Cheat games: allowed by the user": "Игры Easy Anti-Cheat: разрешены пользователем",
+  "Easy Anti-Cheat games: off": "Игры Easy Anti-Cheat: выключены",
+  "Easy Anti-Cheat games": "Игры Easy Anti-Cheat",
+  "Allow changes in games under Easy Anti-Cheat?": "Разрешить изменения в играх под Easy Anti-Cheat?",
+  "Epic did not approve this. The anti-cheat records every program that opens its game and may act on it. Your account can be banned, and Domain OS cannot get it back. Many changes will be refused anyway.": "Epic это не одобрил. Античит записывает каждую программу, которая открывает его игру, и может принять меры. Ваш аккаунт могут заблокировать, и Domain OS его не вернёт. Многие изменения всё равно будут отклонены.",
+  "I understand the risk, allow": "Понимаю риск, разрешить",
+  "Off: Fortnite, Apex Legends, Rust, Elden Ring, Fall Guys and The Finals are never changed.": "Выключено: Fortnite, Apex Legends, Rust, Elden Ring, Fall Guys и The Finals не меняются.",
+  "On: these games can be ticked. Toolbox does not read their memory, opens them once a minute at most and does not repeat a refused change.": "Включено: эти игры можно отметить. Toolbox не читает их память, открывает их не чаще раза в минуту и не повторяет отклонённое изменение.",
+  "{0} is let go: changes in Easy Anti-Cheat games were switched off": "{0}: больше не меняется, изменения в играх Easy Anti-Cheat выключены",
+  "VALORANT: allowed by the user": "VALORANT: разрешён пользователем",
+  "VALORANT: off": "VALORANT: выключен",
+  "VALORANT (Riot Vanguard)": "VALORANT (Riot Vanguard)",
+  "Riot did not approve this. Vanguard can stop the game, and it can ban your account and this PC, also for new accounts. Domain OS cannot undo a ban.": "Riot это не одобрил. Vanguard может остановить игру и заблокировать ваш аккаунт и этот ПК, в том числе для новых аккаунтов. Domain OS блокировку не снимет.",
+  "Off: VALORANT is never changed.": "Выключено: VALORANT не меняется.",
+  "{0} is let go: changes in games under its anti-cheat were switched off": "{0}: больше не меняется, изменения в играх под этим античитом выключены",
+  "Allow the mask in VALORANT?": "Разрешить маску в VALORANT?",
+  "On: VALORANT can be ticked. It gets the mask only. Toolbox does not read its memory and opens it once a minute at most.": "Включено: VALORANT можно отметить. Она получит только маску. Toolbox не читает её память и открывает её не чаще раза в минуту."
  }
 }

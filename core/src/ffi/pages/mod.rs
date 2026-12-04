@@ -214,6 +214,9 @@ pub fn undo_everything() {
                 let _ = crate::base::settings::Settings::set_bool("SysThreadsStrict", false);
                 hub2.configure();
             }
+            let _ = crate::base::settings::Settings::set_bool("EacGames", false);
+            let _ = crate::base::settings::Settings::set_bool("VanguardGames", false);
+            hub2.configure();
             Ok(auto.revert_everything(L::t("Button")))
         },
         |_| did(L::t("Everything was put back"), Sev::Info),

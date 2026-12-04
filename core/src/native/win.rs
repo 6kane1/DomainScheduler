@@ -130,7 +130,8 @@ pub fn get_thread_times(thread: Handle) -> Option<(i64, i64, i64, i64)> {
 
 /// Opens a process with the most rights it allows: 2 full, 1 without VM read, 0 limited, -1 refused.
 pub fn open_process_graceful(pid: u32, level: &mut i32) -> Handle {
-    let x = open_process(P_FULL, pid);
+    // a game under Easy Anti-Cheat is never opened with the right to read its memory
+    let x = if crate::engine::guard::Guard::quiet(pid) { Handle::NULL } else { open_process(P_FULL, pid) };
     if !x.is_null() {
         *level = 2;
         return x;

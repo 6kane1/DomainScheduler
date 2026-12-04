@@ -4,6 +4,7 @@
 //! get "opt_programs"     -> {"items": ["name.exe", ...]}: running programs a game can be picked from
 //! do  "opt_sys" {on}     -> the system threads optimizer switch (the page asks for consent before the first on)
 //! do  "opt_sys_program" {exe, on}: one program of the System threads profile
+//! do  "eac_set" {on, confirmed} -> {"ok"} or {"confirm": true}: games under Easy Anti-Cheat (off by default)
 //! do  "opt_sys_mode" {always, confirmed} -> {"ok"}: only while a game runs, or always while it is on (needs its own consent)
 //! start "games_find" -> {"items": [{name, exe, folder, source, protected, on}]}; do "games_set" {exe, on} -> {"ok","error"}
 //! do  "opt_game_add" {exe} / "opt_game_remove" {exe}
@@ -150,8 +151,9 @@ fn prio_names() -> [(&'static str, &'static str); 8] {
     ]
 }
 
-fn class_names() -> [(&'static str, &'static str); 5] {
-    [("high", "High"), ("above", "Above normal"), ("normal", "Normal"), ("below", "Below normal"), ("idle", "Idle")]
+/// No High: the engine never sets it (2026-12-04: it was offered here and did nothing).
+fn class_names() -> [(&'static str, &'static str); 4] {
+    [("above", "Above normal"), ("normal", "Normal"), ("below", "Below normal"), ("idle", "Idle")]
 }
 
 fn io_names() -> [(&'static str, &'static str); 4] {
@@ -253,7 +255,7 @@ fn opt(a: &Value) -> Value {
     let sys_rules: usize = sys_profile.presets.values().map(|x| x.threads.len()).sum();
     json!({
         "game_on": game_on, "sys_on": sys_on, "sys_confirmed": Settings::get_bool(if h.strict_always() { "SysAlwaysConfirmed" } else { "SysThreadsConfirmed" }),
-        "sys_always": h.strict_always(), "sys_active": h.strict.active(), "always_confirmed": Settings::get_bool("SysAlwaysConfirmed"),
+        "eac_on": crate::engine::guard::Guard::eac_allowed(), "vanguard_on": crate::engine::guard::Guard::vanguard_allowed(), "sys_always": h.strict_always(), "sys_active": h.strict.active(), "always_confirmed": Settings::get_bool("SysAlwaysConfirmed"),
         "state": if working { 2 } else if game_on || sys_on { 1 } else { 0 },
         "running": run_exe, "changed": if state == AutoState::Active { auto.threads_view().len() } else { 0 },
         "games": games.iter().map(|g| json!({"exe": g, "own": Games::is_own(g), "factory": Games::factory(g).is_some(), "running": !run_exe.is_empty() && ci::eq(g, &run_exe)})).collect::<Vec<_>>(),
@@ -391,6 +393,36 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
                     did(if on { lf!("System threads: {0} is lowered", &p.exe) } else { lf!("System threads: {0} is left alone", &p.exe) }, Sev::Info);
                     json!({"ok": true})
                 }
+            }
+        }
+        // games under Easy Anti-Cheat (guard.rs): asks every time it is switched on
+        "eac_set" => {
+            let on = b(a, "on");
+            if on && !b(a, "confirmed") {
+                json!({"ok": false, "confirm": true})
+            } else {
+                let _ = Settings::set_bool("EacConfirmed", on);
+                let _ = Settings::set_bool("EacGames", on);
+                if let Some(h) = app::hub() {
+                    h.configure();
+                }
+                did(if on { L::t("Easy Anti-Cheat games: allowed by the user") } else { L::t("Easy Anti-Cheat games: off") }, Sev::Info);
+                json!({"ok": true})
+            }
+        }
+        // VALORANT under Riot Vanguard (guard.rs): its own consent, asked every time it is switched on
+        "vanguard_set" => {
+            let on = b(a, "on");
+            if on && !b(a, "confirmed") {
+                json!({"ok": false, "confirm": true})
+            } else {
+                let _ = Settings::set_bool("VanguardConfirmed", on);
+                let _ = Settings::set_bool("VanguardGames", on);
+                if let Some(h) = app::hub() {
+                    h.configure();
+                }
+                did(if on { L::t("VALORANT: allowed by the user") } else { L::t("VALORANT: off") }, Sev::Info);
+                json!({"ok": true})
             }
         }
         "opt_sys_mode" => {
@@ -585,7 +617,7 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
 
 pub fn start(name: &str, a: &Value) -> Option<u64> {
     Some(match name {
-        "games_find" => task(|| json!({"items": GameFind::run().iter().map(|f| json!({"name": f.name, "exe": f.exe, "folder": f.folder, "source": f.source, "protected": f.protected, "on": Games::is_game(&f.exe)})).collect::<Vec<_>>()})),
+        "games_find" => task(|| json!({"items": GameFind::run().iter().map(|f| json!({"name": f.name, "exe": f.exe, "folder": f.folder, "source": f.source, "eac": crate::engine::guard::Guard::is_guarded_game(&f.exe), "protected": if crate::engine::guard::Guard::guarded_ok(&f.exe) { String::new() } else { f.protected.clone() }, "on": Games::is_game(&f.exe)})).collect::<Vec<_>>()})),
         "clean_scan" => task(|| json!({"items": Cleanup::IDS.iter().map(|id| json!({"id": id, "bytes": Cleanup::scan(id), "where": Cleanup::shown(id)})).collect::<Vec<_>>()})),
         "clean_run" => {
             let id = s(a, "id");
@@ -634,7 +666,7 @@ mod tests {
         other["exe"] = json!("explorer.exe");
         assert!(profile_of(&other).is_err());
         // values outside the lists: a realtime class, an unknown priority, a core out of range, an unknown "which"
-        for (field, bad) in [("class", "realtime"), ("io", "critical"), ("mem", "huge"), ("eco", "maybe"), ("boost", "yes")] {
+        for (field, bad) in [("class", "realtime"), ("class", "high"), ("io", "critical"), ("mem", "huge"), ("eco", "maybe"), ("boost", "yes")] {
             let mut v = ok.clone();
             v[field] = json!(bad);
             assert!(profile_of(&v).is_err(), "{field}={bad}");
@@ -658,7 +690,7 @@ mod tests {
     fn priorities_and_classes_carry_the_names_windows_uses() {
         let names: Vec<&str> = prio_names().iter().skip(1).map(|p| p.1).collect();
         assert_eq!(names, ["Time critical", "Highest", "Above normal", "Normal", "Below normal", "Lowest", "Idle"]);
-        assert_eq!(class_names().map(|c| c.1), ["High", "Above normal", "Normal", "Below normal", "Idle"]);
+        assert_eq!(class_names().map(|c| c.1), ["Above normal", "Normal", "Below normal", "Idle"]);
         // every key the page can send exists in the engine's own tables
         for (k, _) in prio_names().iter().skip(1) {
             assert!(Engine::tprio(k).is_some(), "{k}");

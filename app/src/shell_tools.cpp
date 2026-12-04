@@ -215,7 +215,7 @@ struct ToolsState {
 	pagesb::Job findJob;
 	std::string findErr;
 	ui::Combo cWhen;
-	bool whenLoaded = false, confirmAlways = false;
+	bool whenLoaded = false, confirmAlways = false, confirmEac = false, confirmVg = false;
 	// the Autostart tool
 	json::Value startJ;
 	bool startLoaded = false;
@@ -1362,6 +1362,42 @@ void Shell::DrawToolDetail(ImRect r)
 				}
 				if (!s.findErr.empty()) ui::Text(s.findErr, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
 				NoteBox(L::T("A ticked game starts with an empty profile: its threads are not changed until you set rules. Core tools and System threads work for it at once."));
+				{
+					bool eac = s.d["eac_on"].Bool();
+					ImRect er = CtlRow(L::T("Easy Anti-Cheat games"), 40);
+					if (SwitchAt(er, "##eacsw", eac))
+					{
+						if (eac) { bridge::EacSet(false, false); s.confirmEac = false; LoadOpt(s, true); s.findJob.Start(bridge::GamesFind()); }
+						else s.confirmEac = true;
+					}
+					if (s.confirmEac)
+					{
+						ui::Text(L::T("Allow changes in games under Easy Anti-Cheat?"), 13, "Strong", false, true, ui::Thick(0, 10, 0, 0));
+						ui::Text(L::T("Epic did not approve this. The anti-cheat records every program that opens its game and may act on it. Your account can be banned, and Domain OS cannot get it back. Many changes will be refused anyway."), 12, "Strong", false, true, ui::Thick(0, 6, 0, 0));
+						if (BlockBtn(L::T("I understand the risk, allow") + "##eacyes", false)) { bridge::EacSet(true, true); s.confirmEac = false; LoadOpt(s, true); s.findJob.Start(bridge::GamesFind()); }
+						if (BlockBtn(L::T("Cancel") + "##eacno", true)) s.confirmEac = false;
+					}
+					else if (!eac) NoteBox(L::T("Off: Fortnite, Apex Legends, Rust, Elden Ring, Fall Guys and The Finals are never changed."));
+					else NoteBox(L::T("On: these games can be ticked. Toolbox does not read their memory, opens them once a minute at most and does not repeat a refused change."));
+				}
+				{
+					bool vg = s.d["vanguard_on"].Bool();
+					ImRect vr = CtlRow(L::T("VALORANT (Riot Vanguard)"), 40);
+					if (SwitchAt(vr, "##vgsw", vg))
+					{
+						if (vg) { bridge::VanguardSet(false, false); s.confirmVg = false; LoadOpt(s, true); s.findJob.Start(bridge::GamesFind()); }
+						else s.confirmVg = true;
+					}
+					if (s.confirmVg)
+					{
+						ui::Text(L::T("Allow the mask in VALORANT?"), 13, "Strong", false, true, ui::Thick(0, 10, 0, 0));
+						ui::Text(L::T("Riot did not approve this. Vanguard can stop the game, and it can ban your account and this PC, also for new accounts. Domain OS cannot undo a ban."), 12, "Strong", false, true, ui::Thick(0, 6, 0, 0));
+						if (BlockBtn(L::T("I understand the risk, allow") + "##vgyes", false)) { bridge::VanguardSet(true, true); s.confirmVg = false; LoadOpt(s, true); s.findJob.Start(bridge::GamesFind()); }
+						if (BlockBtn(L::T("Cancel") + "##vgno", true)) s.confirmVg = false;
+					}
+					else if (!vg) NoteBox(L::T("Off: VALORANT is never changed."));
+					else NoteBox(L::T("On: VALORANT can be ticked. It gets the mask only. Toolbox does not read its memory and opens it once a minute at most."));
+				}
 				if (BlockBtn(L::T("Search again") + "##findagain", false, !s.findJob.Running())) s.findJob.Start(bridge::GamesFind());
 			}
 			Sec(L::T("Games"));
