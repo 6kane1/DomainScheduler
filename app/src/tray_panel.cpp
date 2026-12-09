@@ -131,7 +131,7 @@ std::string Elapsed(double s)
 }
 
 const int kW = 320;
-int Height() { return S(52 + 84 + 34 + 52 * 2 + 40 + 30); }
+int Height() { return S(52 + 84 + 34 + 52 * 1 + 40 + 30); }   // one optimizer row: System threads removed (owner 2026-12-09)
 
 void Paint(HDC dc, RECT rc)
 {
@@ -186,7 +186,7 @@ void Paint(HDC dc, RECT rc)
 	} rows[2] = {
 		{L::T("Game threads"), working && gameOn ? L::F("{0}: {1} threads", {game, std::to_string(g.st["threads"].Int())}) : L::T("Thread priorities by the game's profile"), gameOn},
 		{L::T("System threads"), L::F("{0} programs, {1} rules", {std::to_string(sys["programs"].Int()), std::to_string(sys["rules"].Int())}), sysOn}};
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < 1; i++)   // only Game threads: System threads (lowering background) removed by the owner 2026-12-09
 	{
 		RECT r{0, y, W, y + S(52)};
 		g.hit[i] = r;
@@ -246,16 +246,8 @@ void Click(int what)
 		if (g.st["button_enabled"].Bool(true)) dos_auto_click();
 		break;
 	case 1:
-		// the first start of the system optimizer is confirmed in the window, as in the tools view
+		// System threads was removed (owner 2026-12-09): the row is gone; an old switch still on is only turned off
 		if (sysOn) bridge::OptSys(false);
-		else if (g.opt["sys_confirmed"].Bool()) bridge::OptSys(true);
-		else
-		{
-			auto open = g.open;
-			Close();
-			if (open) open();
-			return;
-		}
 		break;
 	case 2:
 	{
@@ -400,6 +392,17 @@ void Show(HWND owner, POINT at, std::function<void()> open, std::function<void()
 	// above and to the left of the cursor, kept inside the work area (the taskbar may be on any edge)
 	int x = std::clamp((int)at.x - w + S(24), (int)mi.rcWork.left + S(8), (int)mi.rcWork.right - w - S(8));
 	int y = std::clamp((int)at.y - h - S(12), (int)mi.rcWork.top + S(8), (int)mi.rcWork.bottom - h - S(8));
+	// opened from Domain Dock's tray (at the top of the screen): just under that panel, never on it (owner 2026-12-05)
+	if (HWND dock = FindWindowW(L"DomainDockTray", nullptr); dock && IsWindowVisible(dock))
+	{
+		RECT dr{};
+		GetWindowRect(dock, &dr);
+		if (at.x >= dr.left - S(40) && at.x <= dr.right + S(40) && at.y >= dr.top - S(80) && at.y <= dr.bottom + S(80))
+		{
+			x = std::clamp((int)at.x - w / 2, (int)mi.rcWork.left + S(8), (int)mi.rcWork.right - w - S(8));
+			y = std::clamp((int)dr.bottom + S(6), (int)mi.rcWork.top + S(8), (int)mi.rcWork.bottom - h - S(8));
+		}
+	}
 	g.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClass, L"Domain OS Toolbox", WS_POPUP, x, y, w, h, nullptr, nullptr, inst, nullptr);
 	if (!g.hwnd) return;
 	int round = 2;   // DWMWCP_ROUND

@@ -86,6 +86,8 @@
   "Auto: lower background programs while the game runs": "Авто: понижать фоновые программы, пока идёт игра",
   "Lower priority, low I/O and memory priority and power-saving mode for background programs (the timer guard works through this layer too). Off puts everything back. The burst guard has its own switch.": "Пониженный приоритет, низкий приоритет ввода-вывода и памяти и режим экономии для фоновых программ (защита таймера тоже работает через этот слой). Выключение возвращает всё. У защиты от всплесков свой переключатель.",
   "Game: {0} · threads untouched": "Игра: {0} · потоки не тронуты",
-  "Background layer of Auto: off, {0} values put back": "Фоновый слой Авто: выключен, возвращено значений: {0}"
+  "Background layer of Auto: off, {0} values put back": "Фоновый слой Авто: выключен, возвращено значений: {0}",
+  "Background programs put back: {0} values": "Фоновые программы возвращены: значений {0}",
+  "Domain Dock is removed. The Windows keys come back after the next restart.": "Domain Dock удалён. Клавиши Windows вернутся после перезагрузки."
  }
 }

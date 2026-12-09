@@ -17,6 +17,8 @@
 
 class Shell {
 public:
+	void OpenTool(int id);   // also from main.cpp
+	void OpenDockPage();     // Domain Dock asks for its page (main.cpp)
 	explicit Shell(HWND hwnd);
 	~Shell();
 
@@ -86,8 +88,10 @@ private:
 	void DrawRules();
 	void DrawSettingsBlock(ImRect r);
 	void DrawGpuWindow(ImRect r);
+	void DrawNvWindow(ImRect r);
+	void DrawDockWindow(ImRect r);
+	void DrawDockBody(float width);
 	void DrawPalette(ImRect body);
-	void OpenTool(int id);
 	void* tools_ = nullptr;   // ToolsState, made on first use, lives as long as the program
 	void ShowSimpleSettings(bool on);
 	void UndoEverything();

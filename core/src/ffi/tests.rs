@@ -134,7 +134,8 @@ fn configure_reads_the_switches_and_clamps_the_reapply_time() {
     Settings::set_bool("LiveIrq", true).unwrap();
     Settings::set_bool("SysThreadsStrict", true).unwrap();
     h.configure();
-    assert!(h.live_irq_on() && h.strict_enabled());
+    assert!(h.live_irq_on() && !h.strict_enabled()); // System threads removed (owner 2026-12-09): never on, the old switch is cleared
+    assert!(!Settings::get_bool("SysThreadsStrict"));
     assert_eq!(h.watch().len(), 2);
     Settings::set("ReapplyMs", "abc").unwrap();
     h.configure();

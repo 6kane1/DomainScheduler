@@ -42,6 +42,10 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+void DrawLock(HWND hwnd);   // lock.cpp (2.1.0-test38)
+void StartWinKeyRelay();   // winkey_relay.cpp (2.1.0-test43)
+void StartTrayRelay();   // tray_relay.cpp (2.1.0-test52)
+
 namespace {
 
 constexpr UINT WM_APP_REDRAW = WM_APP + 40;
@@ -138,13 +142,16 @@ void Cleanup()
 	g_dev = nullptr;
 }
 
+static bool g_locked = false;   // 2.1.0-test38: not Domain OS, the lock screen only (lock.cpp)
+
 void Render()
 {
 	if (!g_dev || !g_rtv) return;
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
 	ImGui::NewFrame();
-	if (g_shell) g_shell->Draw();
+	if (g_locked) DrawLock(g_hwnd);
+	else if (g_shell) g_shell->Draw();
 	ImGui::Render();
 	const float clear[4] = {6 / 255.0f, 6 / 255.0f, 8 / 255.0f, 1.0f};   // Bg
 	g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
@@ -153,6 +160,19 @@ void Render()
 	g_swap->Present(1, 0);
 	// A text box keeps its caret blinking (the WPF caret blinks too).
 	if (ImGui::GetIO().WantTextInput) app::WakeIn(530);
+}
+
+// Domain Dock (runs without elevation) asks Toolbox to show itself on the dock page. Windows keeps an unelevated program
+// from sending messages to an elevated window, so Toolbox lets exactly these through: this one registered message and
+// WM_CLOSE / WM_SYSCOMMAND (close, minimize, restore from the dock). "--page dock" on the command line does the same.
+static UINT g_openMsg = 0;
+static bool ArgPageDock()
+{
+	int n = 0; bool dock = false;
+	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &n);
+	for (int i = 1; argv && i + 1 < n; i++) if (!_wcsicmp(argv[i], L"--page") && !_wcsicmp(argv[i + 1], L"dock")) dock = true;
+	if (argv) LocalFree(argv);
+	return dock;
 }
 
 std::string ArgsJson()
@@ -192,9 +212,85 @@ float WindowScale(HWND h)
 	return d ? d / 96.0f : 1.0f;
 }
 
+// Every program's tray window is asked to add its icon again: top-level windows by the broadcast, message-only windows
+// (GearUP, the NVIDIA tray of NVDisplay.Container) one by one, since no broadcast reaches them. Explorer's are left out.
+static void AskTrayWindows()
+{
+	UINT tc = RegisterWindowMessageW(L"TaskbarCreated");
+	PostMessageW(HWND_BROADCAST, tc, 0, 0);
+	DWORD exPid = 0; if (HWND sh = GetShellWindow()) GetWindowThreadProcessId(sh, &exPid);
+	for (HWND t = nullptr; (t = FindWindowExW(HWND_MESSAGE, t, nullptr, nullptr)) != nullptr; )
+	{
+		DWORD p = 0; GetWindowThreadProcessId(t, &p);
+		if (p && p != exPid && p != GetCurrentProcessId()) PostMessageW(t, tc, 0, 0);
+	}
+}
+constexpr UINT_PTR kTrayAgainTimer = 79;
+constexpr UINT_PTR kTrayHostTimer = 77;
+static HWND g_lastTrayHost = nullptr;
+static int g_trayHostTicks = 0;
+static void CheckTrayHost()
+{
+	HWND h = FindWindowW(L"Shell_TrayWnd", L"DomainDockTrayHost");
+	if (h && h != g_lastTrayHost)
+	{
+		// 2.1.0-test56 (owner: "the NVIDIA panel is missing from the tray again"): the dock's own request reaches elevated
+		// and system programs only through Toolbox, and Toolbox may start after the dock; so here message-only windows
+		// are asked too, and once more 15 s later for programs that were still starting
+		AskTrayWindows();
+		SetTimer(g_hwnd, kTrayAgainTimer, 15000, nullptr);
+		core::Log("Domain Dock tray found: programs running as administrator or system are asked to add their icons again", core::Sev::Info);
+	}
+	g_lastTrayHost = h;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (msg == WM_TIMER && wp == kTrayAgainTimer) { KillTimer(hwnd, kTrayAgainTimer); AskTrayWindows(); return 0; }
+	if (msg == WM_TIMER && wp == kTrayHostTimer)
+	{
+		CheckTrayHost();
+		if (++g_trayHostTicks == 100) SetTimer(hwnd, kTrayHostTimer, 30000, nullptr);   // after 5 minutes: twice a minute
+		return 0;
+	}
 	if (g_tray && g_tray->Handle(msg, wp, lp)) return 0;
+	if (g_openMsg && msg == g_openMsg && wp == 5)
+	{
+		// 2.1.0-test54: Domain Dock asks the tray programs whose tray window is message-only (GearUP, NVIDIA) to add their
+		// icons again; the dock cannot post to elevated or system ones, Toolbox (elevated) can
+		AskTrayWindows();
+		return 1;
+	}
+	if (g_openMsg && msg == g_openMsg && wp == 4)
+	{
+		// 2.1.0-test52 (dock audit 22): a click on the dock icon of an elevated window that is in front: Windows does not let
+		// the unelevated dock minimize it, Toolbox does (a visible top-level window only, nothing else)
+		HWND t = (HWND)lp;
+		if (IsWindow(t) && IsWindowVisible(t) && GetAncestor(t, GA_ROOT) == t && !IsIconic(t)) ShowWindowAsync(t, SW_MINIMIZE);
+		return 1;
+	}
+	if (g_openMsg && msg == g_openMsg && wp == 3)
+	{
+		// 2.1.0-test52: Domain Dock's tray learned an icon of an elevated program from a change only (its version and
+		// click message unknown): that one window is asked to add its icon again ("taskbar created" for it alone)
+		HWND t = (HWND)lp;
+		if (IsWindow(t)) PostMessageW(t, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
+		return 1;
+	}
+	if (g_openMsg && msg == g_openMsg && wp == 2)
+	{
+		// Domain Dock's tray asks: programs running as administrator (GearUP...) do not hear its "taskbar created"
+		// request (Windows blocks it from an unelevated program); Toolbox is elevated, so it passes the request on
+		PostMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
+		return 1;
+	}
+	if (g_openMsg && msg == g_openMsg)
+	{
+		app::ShowWindow();
+		if (wp == 1 && g_shell) g_shell->OpenDockPage();   // the Domain Dock page
+		SetForegroundWindow(hwnd);
+		return 1;
+	}
 	switch (msg)
 	{
 	case WM_NCCALCSIZE:
@@ -206,13 +302,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	{
 		POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
 		ScreenToClient(hwnd, &pt);
-		float cap = g_shell ? g_shell->CaptionPx() : ui::S(chrome::CaptionHeight);
+		float cap = g_shell ? g_shell->CaptionPx() : ui::S(g_locked ? 44.0f : chrome::CaptionHeight);
 		return chrome::HitTest(hwnd, pt, cap, IsZoomed(hwnd) != FALSE);
 	}
 	case WM_GETMINMAXINFO:
 	{
 		auto* mm = (MINMAXINFO*)lp;
-		ImVec2 mn = g_shell ? g_shell->MinSizeDip() : ImVec2(1180, 700);
+		ImVec2 mn = g_shell ? g_shell->MinSizeDip() : g_locked ? ImVec2(760, 460) : ImVec2(1180, 700);
 		float s = WindowScale(hwnd);
 		mm->ptMinTrackSize.x = (LONG)std::lround(mn.x * s);
 		mm->ptMinTrackSize.y = (LONG)std::lround(mn.y * s);
@@ -264,6 +360,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_frames = std::max(g_frames, 2);
 		return 0;
 	case WM_CLOSE:
+		if (g_locked) { g_quit = true; PostQuitMessage(0); return 0; }   // nothing runs behind the lock screen
 		// OnClosing: cancelled; the window goes to the tray.
 		if (g_shell) g_shell->SaveGeometry();
 		ShowWindow(hwnd, SW_HIDE);
@@ -594,6 +691,8 @@ static int ShotMain()
 
 // ================================================================ entry point
 
+void DockRetire();   // shell_dock.cpp (2.1.0-test70: the dock is taken off where an earlier version set it up)
+bool WinRemapStillInEffect();   // winkey_remap.cpp
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
 	QueryPerformanceFrequency(&g_freq);
@@ -603,8 +702,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 #endif
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);   // also in app.manifest
 	int show = 1;
+	g_openMsg = RegisterWindowMessageW(L"DomainOS.Toolbox.Open");
 	int rc = dos_app_start(ArgsJson().c_str(), &show);
-	if (rc >= 0) return rc;
+	g_locked = rc == -2;   // not Domain OS: the core started nothing
+	if (rc >= 0)
+	{
+		// a second Toolbox started with --page dock: the running one opens the dock page (both elevated: allowed)
+		if (rc == 0 && ArgPageDock()) if (HWND w = FindWindowW(L"DomainOSToolbox", nullptr)) PostMessageW(w, g_openMsg, 1, 0);
+		return rc;
+	}
 
 	WNDCLASSEXW wc{};
 	wc.cbSize = sizeof wc;
@@ -635,14 +741,69 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	ImGui_ImplDX11_Init(g_dev, g_ctx);
 	ui::ApplyTheme();
 
+	if (g_locked)
+	{
+		// the lock screen: no shell, tray, dock update or error popup; a smaller centred window
+		chrome::Dwm(g_hwnd);
+		int lw = (int)std::lround(900 * ui::Dpi()), lh = (int)std::lround(560 * ui::Dpi());
+		RECT wa{};
+		SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+		SetWindowPos(g_hwnd, nullptr, wa.left + (wa.right - wa.left - lw) / 2, wa.top + (wa.bottom - wa.top - lh) / 2, lw, lh, SWP_NOZORDER | SWP_NOACTIVATE);
+		::ShowWindow(g_hwnd, SW_SHOW);
+		SetForegroundWindow(g_hwnd);
+		g_frames = 2;
+		MSG m;
+		double lastFrame = -1;
+		while (!g_quit)
+		{
+			DWORD timeout = g_frames > 0 ? 16 : INFINITE;
+			if (g_wakeAt > 0) timeout = std::min<DWORD>(timeout, (DWORD)std::max(0.0, std::ceil((g_wakeAt - app::Now()) * 1000.0)));
+			MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+			while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+			{
+				if (m.message == WM_QUIT) g_quit = true;
+				if (IsInput(m.message)) g_frames = std::max(g_frames, 3);
+				TranslateMessage(&m);
+				DispatchMessageW(&m);
+			}
+			if (g_wakeAt > 0 && app::Now() >= g_wakeAt) { g_wakeAt = 0; g_frames = std::max(g_frames, 2); }
+			if (g_frames > 0 && app::OnScreen() && app::Now() - lastFrame >= 1.0 / 60.0 - 0.0005)
+			{
+				Render();
+				lastFrame = app::Now();
+				g_frames--;
+			}
+		}
+		ImGui_ImplDX11_Shutdown();
+		ImGui_ImplWin32_Shutdown();
+		ImGui::DestroyContext();
+		Cleanup();
+		if (g_hwnd) DestroyWindow(g_hwnd);
+		return 0;
+	}
 	g_shell = std::make_unique<Shell>(g_hwnd);
 	SetTheShell(g_shell.get());
 	g_shell->OnCreated();
+	ChangeWindowMessageFilterEx(g_hwnd, g_openMsg, MSGFLT_ALLOW, nullptr);
+	ChangeWindowMessageFilterEx(g_hwnd, WM_CLOSE, MSGFLT_ALLOW, nullptr);
+	ChangeWindowMessageFilterEx(g_hwnd, WM_SYSCOMMAND, MSGFLT_ALLOW, nullptr);
+	// 2.1.0-test70: no Domain Dock, so no tray relay for it (tray_relay.cpp stays in the sources)
+	// The dock's tray runs: elevated programs (GearUP) re-add their icons to it. 2.1.0-test41 (owner: "GearUP is gone
+	// from the tray again" after a restart): the dock's tray may come up after Toolbox, and its own request is lost when
+	// Toolbox is not running yet; so Toolbox looks every 3 s for the first 5 minutes (then every 30 s) and asks again
+	// whenever the dock's tray window is new.
+	// The Windows key relay (F24 back into the Windows key) only while the key remapping of the dock era is still in
+	// effect: it is put back by DockRetire, and Windows reads it at start-up, so until the next restart the keys need it.
+	if (WinRemapStillInEffect()) StartWinKeyRelay();
+	SetTimer(g_hwnd, kTrayHostTimer, 3000, nullptr);
+	CheckTrayHost();
+	if (ArgPageDock()) { g_shell->OpenDockPage(); show = 1; }
 	g_errors = std::make_unique<ErrorPopup>(
 		[] { return core::TakeJson(dos_shell_state())["game_running"].Bool(); },
 		[] { return g_hwnd; },
 		[](const std::string& t) { app::TrayNotice(t); });
 	g_tray = std::make_unique<Tray>(g_hwnd, [] { app::ShowWindow(); }, [] { app::ExitApp(); });
+	DockRetire();   // 2.1.0-test70: Domain Dock is out of Toolbox; a dock set up earlier is taken off once (shell_dock.cpp)
 	g_shell->RestoreGeometry();
 	if (show) app::ShowWindow();
 	else g_shell->OnWindowState();

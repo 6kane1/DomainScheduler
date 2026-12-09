@@ -359,7 +359,11 @@ pub fn get(name: &str, a: &Value) -> Option<Value> {
 pub fn do_(name: &str, a: &Value) -> Option<Value> {
     Some(match name {
         "opt_sys" => {
-            let on = b(a, "on");
+            // System threads was removed (owner 2026-12-09): it can only be switched off.
+            if b(a, "on") {
+                return Some(json!({"ok": false, "removed": true}));
+            }
+            let on = false;
             if on {
                 let always = Settings::get("SysThreadsMode") == "always";
                 let _ = Settings::set_bool(if always { "SysAlwaysConfirmed" } else { "SysThreadsConfirmed" }, true);

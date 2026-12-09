@@ -46,6 +46,8 @@ for f in app/third_party/imgui/imgui.cpp app/third_party/imgui/imgui_draw.cpp ap
   if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ -n "$(find app/src -name '*.h' -newer "$o" 2>/dev/null | head -1)" ]; then $CXX -c "$f" -o "$o"; fi
   objs+=("$o")
 done
+# Domain Dock (dock/) was put aside by the owner on 2026-12-09 (2.1.0-test70): Toolbox no longer builds or carries it;
+# the sources stay in dock/ and dock/build.sh still builds it on its own.
 RES=()
 if [ -f app/src/app.rc ]; then
   x86_64-w64-mingw32-windres -Iapp/res -DDOS_V1="$V1" -DDOS_V2="$V2" -DDOS_V3="$V3" -DDOS_VERSION_STR="\\\"$VERSION\\\"" \
@@ -56,7 +58,7 @@ fi
 # same path give the same bytes (the attested build on GitHub can be rebuilt and compared).
 $CXX -mwindows -static -Wl,--no-insert-timestamp "${objs[@]}" "${RES[@]}" "${LIBS[@]}" \
   -ld3d11 -ldxgi -ld3dcompiler -ldwmapi -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -lcomctl32 -limm32 \
-  -ladvapi32 -lsetupapi -lcfgmgr32 -lhid -lwinhttp -lbcrypt -lcrypt32 -ltdh -lpowrprof -lversion -lwtsapi32 -lshlwapi -lpsapi -ltaskschd \
+  -ladvapi32 -lsetupapi -lcfgmgr32 -lhid -lwinhttp -lbcrypt -lcrypt32 -ltdh -lpowrprof -lversion -lwtsapi32 -lsecur32 -lshlwapi -lpsapi -ltaskschd \
   -lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization -o "$OUT"
 llvm-strip "$OUT"
 [ -n "${KEEP_OBJ:-}" ] || rm -rf "$OBJ"

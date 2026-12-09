@@ -12,6 +12,8 @@ MONO_REGULAR RCDATA "Fonts/JetBrainsMono-Regular.ttf"
 MONO_MEDIUM RCDATA "Fonts/JetBrainsMono-Medium.ttf"
 MONO_SEMIBOLD RCDATA "Fonts/JetBrainsMono-SemiBold.ttf"
 
+// Domain Dock is no longer carried (2.1.0-test70, owner 2026-12-09); the sources stay in dock/
+
 // File properties (Explorer, Get-Item .VersionInfo, Check-DomainOS.ps1). build.sh passes the version from
 // core/Cargo.toml; a build without those defines gets 0.0.0.
 #ifndef DOS_V1

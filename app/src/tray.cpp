@@ -32,7 +32,13 @@ Tray::Tray(HWND owner, std::function<void()> open, std::function<void()> exit)
 	icon_ = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
 	if (icon_ == nullptr) icon_ = LoadIconW(nullptr, IDI_APPLICATION);
 	taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
+	// 2.1.0-test49 (autostart check): Toolbox runs elevated and starts at sign-in, often before Explorer's taskbar exists,
+	// so the first NIM_ADD can fail. Explorer's "taskbar created" broadcast is the signal to add again, but Windows does
+	// not pass it from Explorer to an elevated window unless the window lets it through; and a retry every 2 s (for up to
+	// 3 minutes) covers a start before Explorer at all.
+	if (taskbarCreated_) ChangeWindowMessageFilterEx(hwnd_, taskbarCreated_, MSGFLT_ALLOW, nullptr);
 	Add();
+	if (!added_) SetTimer(hwnd_, kRetryTimer, 2000, nullptr);
 }
 
 Tray::~Tray()
@@ -55,6 +61,7 @@ void Tray::Add()
 	d.uCallbackMessage = WM_APP_TRAY;
 	d.hIcon = icon_;
 	Copy(d.szTip, sizeof d.szTip / sizeof d.szTip[0], kText);
+	Shell_NotifyIconW(NIM_DELETE, &d);   // an icon still there (a broadcast after a good add) would make NIM_ADD fail
 	added_ = Shell_NotifyIconW(NIM_ADD, &d) != FALSE;
 }
 
@@ -89,6 +96,13 @@ bool Tray::Handle(UINT msg, WPARAM wp, LPARAM lp)
 	if (msg == taskbarCreated_ && taskbarCreated_ != 0)
 	{
 		Add();   // Explorer restarted: the icon is added again (NotifyIcon does the same)
+		if (!added_) SetTimer(hwnd_, kRetryTimer, 2000, nullptr);
+		return true;
+	}
+	if (msg == WM_TIMER && wp == kRetryTimer)
+	{
+		Add();
+		if (added_ || ++retries_ >= 90) { KillTimer(hwnd_, kRetryTimer); retries_ = 0; core::Log(added_ ? "Tray icon added (the taskbar was not ready at start)" : "Tray icon: the taskbar did not answer for 3 minutes", added_ ? core::Sev::Info : core::Sev::Warn); }
 		return true;
 	}
 	if (msg != WM_APP_TRAY) return false;

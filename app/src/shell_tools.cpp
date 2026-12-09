@@ -1,6 +1,9 @@
 // The tools view (the owner's reference v6, 02.12.2026): the index of sections at the left, the numbered list of
 // tools in the middle, the detail panel of the selected tool at the right, a status line at the bottom. A tool
 // that still has its own page opens it in the middle. Owner: app shell.
+#include <windows.h>
+#include <shobjidl.h>
+
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -19,7 +22,7 @@
 
 namespace {
 
-enum class Kind { Game, Sys, Profile, Rules, Page, Topo, Clean, Rollback, Mask, Aff, Programs, Reserve, Irq, Startup, Snapshots, Journal };
+enum class Kind { Game, Sys, Profile, Rules, Page, Topo, Clean, Rollback, Mask, Aff, Programs, Reserve, Irq, Startup, Snapshots, Journal, NvDriver, Dock };
 
 struct Tool {
 	int id;
@@ -34,7 +37,7 @@ struct Tool {
 
 const Tool kTools[] = {
 	{1, "OPT", Kind::Game, "Game threads", "Thread priorities by the game's profile", PageId::Count, "While a game runs"},
-	{2, "OPT", Kind::Sys, "System threads", "Lowers background threads while a game runs", PageId::Count, "While a game runs"},
+	// 2 "System threads" (lowering background threads while a game runs) was removed by the owner on 2026-12-09.
 	{3, "OPT", Kind::Profile, "Game profile", "The process part of the game's profile", PageId::Count, "While a game runs"},
 	{4, "OPT", Kind::Rules, "Thread rules", "The first rule that fits wins, top-down", PageId::Count, "While a game runs"},
 	{5, "CPU", Kind::Mask, "Game mask", "Cores Windows prefers for the game", PageId::Count, "While a game runs"},
@@ -50,7 +53,9 @@ const Tool kTools[] = {
 	{15, "CLN", Kind::Clean, "Shader caches", "Built again at the first start of a game", PageId::Count, "By a button", "shaders"},
 	{16, "CLN", Kind::Clean, "Recycle bin", "Every drive", PageId::Count, "By a button", "bin"},
 	{17, "SYS", Kind::Page, "Power plan", "The Windows power scheme", PageId::Power, "Always"},
-	{18, "SYS", Kind::Page, "Graphics card", "Overclock: clocks of the core and the memory, profiles", PageId::Gpu, "Always"},
+	{18, "GPU", Kind::Page, "Graphics card", "Overclock: clocks of the core and the memory, profiles", PageId::Gpu, "Always"},
+	{24, "GPU", Kind::NvDriver, "NVIDIA driver", "3D settings of the driver by sections, like Profile Inspector", PageId::NvDriver, "Always"},
+	// 25 "Domain Dock" was put aside by the owner on 2026-12-09 (the sources stay in dock/).
 	{19, "SYS", Kind::Page, "System changes", "Windows settings, each with a way back", PageId::Changes, "Always"},
 	{20, "SYS", Kind::Startup, "Autostart", "Programs Windows starts at logon", PageId::Count, "By a button"},
 	{21, "PRF", Kind::Snapshots, "Profiles", "Snapshots of the Toolbox settings, to a file and back", PageId::Count, "By a button"},
@@ -59,8 +64,8 @@ const Tool kTools[] = {
 };
 const int kToolCount = (int)(sizeof kTools / sizeof kTools[0]);
 
-const char* kCats[][2] = {{"ALL", "All"}, {"OPT", "Optimization"}, {"CPU", "Cores"}, {"CLN", "Cleanup"}, {"SYS", "System"}, {"PRF", "Profiles"}, {"LOG", "Journal"}};
-const int kCatCount = 7;
+const char* kCats[][2] = {{"ALL", "All"}, {"OPT", "Optimization"}, {"CPU", "Cores"}, {"GPU", "Graphics"}, {"CLN", "Cleanup"}, {"SYS", "System"}, {"DSK", "Desktop"}, {"PRF", "Profiles"}, {"LOG", "Journal"}};
+const int kCatCount = 9;
 
 std::string CatName(const char* cat)
 {
@@ -231,6 +236,17 @@ struct ToolsState {
 	int progEdit = -2;
 	std::string progName, progErr;
 	uint64_t progMask = 0;
+	// the NVIDIA driver tool (gpu/nv_drs.rs): the profile's settings, one combo per catalog setting, the jobs
+	json::Value nvJ, nvPrevJ;
+	bool nvAsked = false;
+	pagesb::Job nvJob, nvAct, nvPrev;
+	std::string nvTarget = "base", nvSec = "frames", nvQuery, nvNote, nvFile;
+	bool nvNoteErr = false;
+	int nvLevel = 1;              // 0 basic, 1 + advanced, 2 + service
+	int nvOverlay = 0;            // 0 none, 1 confirm Apply, 2 the .nip files, 3 the import preview
+	std::vector<ui::Combo> nvCombo;
+	std::vector<std::string> nvOrig;
+	ui::Combo nvFor;
 	bool palette = false;
 	std::string query;
 	double lastTick = -1;
@@ -673,6 +689,20 @@ void Shell::DrawTools(ImRect r)
 		// screenshots only: DOS_SHOT_TOOLPAGE=gpu opens the overclock window at once
 		static bool once = false;
 		const char* tp = getenv("DOS_SHOT_TOOLPAGE");
+		if (!once && tp && std::string(tp) == "nvidia")
+		{
+			once = true;
+			s.page = (int)PageId::NvDriver;
+			s.pageTool = 24;
+			s.sel = 0;
+		}
+		if (!once && tp && std::string(tp) == "dock")
+		{
+			once = true;
+			s.page = (int)PageId::Dock;
+			s.pageTool = 25;
+			s.sel = 0;
+		}
 		if (!once && tp && std::string(tp) == "gpu")
 		{
 			once = true;
@@ -710,6 +740,14 @@ void Shell::DrawTools(ImRect r)
 		{
 			// the overclock window: its own three columns in the look of the tools view
 			DrawGpuWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
+		}
+		else if (s.page == (int)PageId::NvDriver)
+		{
+			DrawNvWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
+		}
+		else if (s.page == (int)PageId::Dock)
+		{
+			DrawDockWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
 		}
 		else if (s.page >= 0)
 		{
@@ -829,6 +867,16 @@ void Shell::DrawTools(ImRect r)
 		ui::LblAt(dl, ImVec2(foot.Max.x - ui::S(16) - rs.x, fy), rightText, ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
 	}
 	DrawPalette(body);
+}
+
+void Shell::OpenDockPage()
+{
+	// Domain Dock's "Dock settings": straight to the Domain Dock page, not the tools list (owner 2026-12-05)
+	OpenTool(25);
+	ToolsState& s = TS(tools_);
+	s.page = (int)PageId::Dock;
+	s.pageTool = 25;
+	s.sel = 0;
 }
 
 void Shell::OpenTool(int id)
@@ -2000,6 +2048,23 @@ void Shell::DrawToolDetail(ImRect r)
 			}
 			break;
 		}
+		case Kind::NvDriver:
+			NoteBox(L::T("Reads and writes the driver's profiles the way NVIDIA Profile Inspector does. Before the first change of a setting its original value is saved; Restore backup returns all of them. Nothing touches a running game."));
+			if (BlockBtn(L::T("Open") + "##opennv", true, true, 20))
+			{
+				s.page = (int)PageId::NvDriver;
+				s.pageTool = t.id;
+				s.nvAsked = false;
+			}
+			break;
+		case Kind::Dock:
+			NoteBox(L::T("A dock with your programs, the Domain OS Start menu and a thin top bar instead of the Windows taskbar. Everything comes back with one button."));
+			if (BlockBtn(L::T("Open") + "##opendock", true, true, 20))
+			{
+				s.page = (int)PageId::Dock;
+				s.pageTool = t.id;
+			}
+			break;
 		case Kind::Page:
 		default:
 			if (BlockBtn(L::T("Open") + "##openpage", true, true, 20))
@@ -2814,4 +2879,488 @@ void Shell::DrawGpuWindow(ImRect r)
 		ImGui::EndChild();
 		ImGui::PopID();
 	}
+}
+
+// ================================================================ the NVIDIA driver tool (2.1.0)
+// The driver's 3D settings like NVIDIA Profile Inspector (core: gpu/nv_drs.rs): the profile at the top ("For"), the
+// sections at the left with .nip import/export, the settings with a plain description under each name in the middle.
+// Changes wait in the combos until Apply; Apply shows every change first. The original values go to a backup first.
+
+namespace {
+
+std::string NvKey(const json::Value& st)
+{
+	return st["set"].Bool() && st["value"].IsNum() ? std::to_string((int64_t)st["value"].Num()) : std::string();
+}
+
+void NvLoad(ToolsState& s, const json::Value& j)
+{
+	s.nvJ = j;
+	s.nvCombo.clear();
+	s.nvOrig.clear();
+	std::vector<ui::Opt> fo;
+	for (const json::Value& t : j["targets"].Arr()) fo.emplace_back(t["key"].Str(), t["label"].Str());
+	if (fo.empty()) fo.emplace_back("base", L::T("All games (global profile)"));
+	s.nvFor = ui::Combo(230, fo);
+	s.nvFor.height = 30;
+	if (!s.nvFor.Select(s.nvTarget)) s.nvFor.Select("base");
+	for (const json::Value& st : j["settings"].Arr())
+	{
+		std::vector<ui::Opt> o;
+		// as in Inspector: not set here shows what the driver uses instead (the global profile's value or its default)
+		std::string inh = st["inherited"].Str();
+		o.emplace_back("", inh.empty() ? L::T("Driver default") : (st["from"].Str() == "global" ? L::F("Global: {0}", {inh}) : L::F("Driver: {0}", {inh})));
+		std::string cur = NvKey(st);
+		bool found = cur.empty();
+		for (const json::Value& v : st["values"].Arr())
+		{
+			std::string k = std::to_string((int64_t)v["v"].Num());
+			if (k == cur) found = true;
+			o.emplace_back(k, v["label"].Str());
+		}
+		if (!found) o.emplace_back(cur, st["label"].Str());
+		ui::Combo c(200, o);
+		c.height = 28;
+		c.margin = ui::Thick(0);
+		c.enabled = st["editable"].Bool() && o.size() > 1;
+		c.Select(cur);
+		s.nvCombo.push_back(c);
+		s.nvOrig.push_back(cur);
+	}
+}
+
+/// The Windows Open dialog for one .nip file; "" when cancelled. UTF-8 full path.
+std::string NvPickNip()
+{
+	std::string out;
+	HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	IFileOpenDialog* d = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d))))
+	{
+		COMDLG_FILTERSPEC f[] = {{L"NVIDIA Profile Inspector (*.nip)", L"*.nip"}};
+		d->SetFileTypes(1, f);
+		d->SetDefaultExtension(L"nip");
+		FILEOPENDIALOGOPTIONS o = 0;
+		d->GetOptions(&o);
+		d->SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+		std::string tu = L::T("Choose a .nip file");
+		std::wstring title(MultiByteToWideChar(CP_UTF8, 0, tu.c_str(), (int)tu.size(), nullptr, 0), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, tu.c_str(), (int)tu.size(), title.data(), (int)title.size());
+		d->SetTitle(title.c_str());
+		if (SUCCEEDED(d->Show(app::Hwnd())))
+		{
+			IShellItem* it = nullptr;
+			if (SUCCEEDED(d->GetResult(&it)))
+			{
+				PWSTR p = nullptr;
+				if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p)
+				{
+					int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+					if (n > 1)
+					{
+						out.resize((size_t)n - 1);
+						WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), n, nullptr, nullptr);
+					}
+					CoTaskMemFree(p);
+				}
+				it->Release();
+			}
+		}
+		d->Release();
+	}
+	if (ci == S_OK || ci == S_FALSE) CoUninitialize();
+	return out;
+}
+
+int NvLevelOf(const std::string& lv) { return lv == "basic" ? 0 : lv == "advanced" ? 1 : 2; }
+
+std::string NvLevelName(const std::string& lv) { return lv == "basic" ? L::T("basic") : lv == "advanced" ? L::T("advanced") : L::T("service"); }
+
+/// A small rounded tag ("BASIC") after a name.
+float NvTag(ImDrawList* dl, ImVec2 p, const std::string& t)
+{
+	ImVec2 ts = ui::LblSize(t, 8.5f, 0.1f);
+	ImRect r(p, ImVec2(p.x + ts.x + ui::S(10), p.y + ui::S(16)));
+	ui::DrawBorder(dl, r, 0, ui::C("Line2"), 1, 3);
+	ui::LblAt(dl, ImVec2(r.Min.x + ui::S(5), r.GetCenter().y - ts.y / 2), t, ui::C("Faint"), 8.5f, 0.1f, ui::Weight::Normal);
+	return r.GetWidth();
+}
+
+/// A chip of the level filter; true on a click.
+bool NvChip(ImDrawList* dl, ImVec2 p, const std::string& t, bool on, float* w)
+{
+	ImVec2 ts = ui::LblSize(t, 9.5f, 0.1f);
+	ImRect r(p, ImVec2(p.x + ts.x + ui::S(22), p.y + ui::S(26)));
+	bool hov = false;
+	bool c = Hit(t.c_str(), r, &hov);
+	ui::DrawBorder(dl, r, on ? ui::C("Accent") : hov ? ui::C("Pop") : 0, on ? ui::C("Accent") : ui::C("Line2"), 1, 13);
+	ui::LblAt(dl, ImVec2(r.Min.x + ui::S(11), r.GetCenter().y - ts.y / 2), t, ui::C(on ? "Ink" : "Dim"), 9.5f, 0.1f, ui::Weight::Normal);
+	*w = r.GetWidth();
+	return c;
+}
+
+} // namespace
+
+void Shell::DrawNvWindow(ImRect r)
+{
+	ToolsState& s = TS(tools_);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	float line = std::max(1.0f, std::round(ui::S(1)));
+	json::Value jr;
+	auto reload = [&]() { s.nvJob.Start(bridge::NvdRead(s.nvTarget)); };
+	if (!s.nvAsked)
+	{
+		s.nvAsked = true;
+		s.nvOverlay = 0;
+		reload();
+	}
+	if (s.nvJob.Poll(jr))
+	{
+		NvLoad(s, jr);
+#ifdef DOS_UI_SHOT
+		// screenshots only: DOS_SHOT_NVOV=1 changes the first setting and opens the Apply confirmation
+		if (getenv("DOS_SHOT_NVOV") && !s.nvCombo.empty() && s.nvCombo[0].Items().size() > 1)
+		{
+			s.nvCombo[0].SetIndex(1);
+			s.nvOverlay = 1;
+		}
+#endif
+	}
+	if (s.nvAct.Poll(jr))
+	{
+		s.nvNoteErr = !jr["ok"].Bool();
+		if (s.nvNoteErr) s.nvNote = jr["error"].Str();
+		else if (jr["file"].IsStr()) s.nvNote = L::F("Saved to {0}", {jr["file"].Str()});
+		else if (jr["restored"].IsNum()) s.nvNote = L::F("{0} settings put back", {std::to_string(jr["restored"].Int())});
+		else
+		{
+			s.nvNote = L::F("{0} settings written and read back", {std::to_string(jr["written"].Int())});
+			if (!jr["unknown"].Str().empty()) s.nvNote += "\n" + jr["unknown"].Str();
+		}
+		s.nvOverlay = 0;
+		reload();
+	}
+	if (s.nvPrev.Poll(jr))
+	{
+		s.nvPrevJ = jr;
+		s.nvOverlay = 3;
+	}
+	const json::Value& d = s.nvJ;
+	bool busy = s.nvJob.Running() || s.nvAct.Running() || s.nvPrev.Running();
+	if (d.IsNull() || (!d["ok"].Bool() && !busy))
+	{
+		ImGui::SetCursorScreenPos(ImVec2(r.Min.x + ui::S(24), r.Min.y + ui::S(24)));
+		ui::Box bx(r.Min.x + ui::S(24), r.Max.x - ui::S(24));
+		if (d.IsNull()) ui::Text(L::T("Reading the driver settings…"), 12, "Dim", false, true);
+		else
+		{
+			ui::Text(d["error"].Str(), 13, "Warn", false, true);
+			ui::Text(L::T("This tool works with NVIDIA graphics cards and their driver only."), 12, "Dim", false, true, ui::Thick(0, 8, 0, 0));
+		}
+		return;
+	}
+	// the pending changes
+	const auto& sets = d["settings"].Arr();
+	std::vector<int> pend;
+	for (int i = 0; i < (int)sets.size() && i < (int)s.nvCombo.size(); i++)
+		if (s.nvCombo[(size_t)i].Key() != s.nvOrig[(size_t)i]) pend.push_back(i);
+	int backup = d["backup_count"].Int();
+
+	// ---------------------------------------------------------------- the bar: For, the counts, the buttons
+	float barH = std::round(ui::S(56));
+	ImRect bar(r.Min, ImVec2(r.Max.x, r.Min.y + barH));
+	dl->AddRectFilled(ImVec2(bar.Min.x, bar.Max.y - line), bar.Max, ui::C("Line"));
+	{
+		float x = bar.Min.x + ui::S(24), cy = bar.GetCenter().y;
+		ImVec2 fs = ui::LblSize(L::T("For"), 10, 0.12f);
+		ui::LblAt(dl, ImVec2(x, cy - fs.y / 2), L::T("For"), ui::C("Dim"), 10, 0.12f, ui::Weight::Normal);
+		x += fs.x + ui::S(10);
+		ImGui::SetCursorScreenPos(ImVec2(x, cy - ui::S(15)));
+		{
+			ui::Box bx(x, x + ui::S(230));
+			s.nvFor.enabled = !busy && pend.empty();
+			if (s.nvFor.Draw("##nvfor"))
+			{
+				s.nvTarget = s.nvFor.Key();
+				s.nvNote.clear();
+				reload();
+			}
+		}
+		x += ui::S(244);
+		std::string info = L::F("Changed: {0}", {std::to_string(pend.size())}) + " \xC2\xB7 " + L::F("In the backup: {0}", {std::to_string(backup)});
+		if (!d["driver"].Str().empty()) info += " \xC2\xB7 " + L::T("Driver") + " " + d["driver"].Str();
+		ui::LblAt(dl, ImVec2(x, cy - ui::S(5)), info, ui::C("Dim"), 9.5f, 0.1f, ui::Weight::Normal, std::max(0.0f, bar.Max.x - x - ui::S(380)));
+		float bx1 = bar.Max.x - ui::S(24);
+		ui::ButtonStyle ap = ui::BtnStyle(0);
+		ap.width = 190;
+		ap.height = 32;
+		ap.margin = ui::Thick(0);
+		ap.enabled = !pend.empty() && !busy;
+		ui::Primary(ap, true);
+		ImGui::SetCursorScreenPos(ImVec2(bx1 - ui::S(190), cy - ui::S(16)));
+		{
+			ui::Box bx(bx1 - ui::S(190), bx1);
+			if (ui::Button(L::F("Apply changes: {0}", {std::to_string(pend.size())}) + "##nvapply", ap)) s.nvOverlay = 1;
+		}
+		ui::ButtonStyle rb = ui::BtnStyle(0);
+		rb.width = 160;
+		rb.height = 32;
+		rb.margin = ui::Thick(0);
+		rb.enabled = backup > 0 && !busy;
+		ImGui::SetCursorScreenPos(ImVec2(bx1 - ui::S(360), cy - ui::S(16)));
+		{
+			ui::Box bx(bx1 - ui::S(360), bx1 - ui::S(200));
+			if (ui::ConfirmBtn("nvrestore", L::T("Restore backup"), rb)) s.nvAct.Start(bridge::NvdRestore());
+		}
+	}
+	ImRect body(ImVec2(r.Min.x, bar.Max.y), r.Max);
+
+	// ---------------------------------------------------------------- overlays: confirm Apply, the import preview
+	if (s.nvOverlay == 1 || s.nvOverlay == 3)
+	{
+		float w = std::min(ui::S(760), body.GetWidth() - ui::S(48));
+		float x0 = std::round(body.GetCenter().x - w / 2);
+		ImGui::SetCursorScreenPos(ImVec2(x0, body.Min.y + ui::S(24)));
+		ImGui::BeginChild("##nvov", ImVec2(w, body.GetHeight() - ui::S(40)), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+		ImDrawList* od = ImGui::GetWindowDrawList();
+		{
+		ui::Box bx(x0, x0 + w - ui::S(14));   // closed before EndChild (its group must end inside the child)
+		bool imp = s.nvOverlay == 3;
+		const json::Value& p = s.nvPrevJ;
+		ui::Lbl(imp ? L::T("Import a profile") : L::T("Confirm"), "Dim", ui::Thick(0, 0, 0, 8));
+		ui::TextStyle h;
+		h.size = 20;
+		h.weight = ui::Weight::Medium;
+		h.brush = "Strong";
+		h.wrap = true;
+		std::string forLabel = s.nvFor.Index() >= 0 ? s.nvFor.Items()[(size_t)s.nvFor.Index()].Label : s.nvTarget;
+		ui::TextEx(imp ? p["name"].Str() : L::F("Write the changes ({0}) to the profile {1}?", {std::to_string(pend.size()), forLabel}), h);
+		if (imp && !p["ok"].Bool())
+		{
+			ui::Text(p["error"].Str(), 13, "Warn", false, true, ui::Thick(0, 8, 0, 0));
+		}
+		else
+		{
+			if (imp)
+				ui::Text(L::F("In the file: {0} settings in {1} profiles. Not known to Toolbox: {2} (written as they are). Left out: {3}. Changes: {4}.",
+				             {std::to_string(p["total"].Int()), std::to_string(p["profiles"].Int()), std::to_string(p["unknown"].Int()), std::to_string(p["skipped"].Int()), std::to_string(p["changes"].Int())}),
+				    12.5f, "Text", false, true, ui::Thick(0, 6, 0, 10));
+			if (imp)
+				for (const json::Value& nt : p["notes"].Arr()) ui::Text(nt.Str(), 12, "Warn", false, true, ui::Thick(0, 0, 0, 8));
+			if (!imp)
+				ui::Text(L::T("Games pick the new values up the next time they start."), 12.5f, "Text", false, true, ui::Thick(0, 6, 0, 10));
+			float cw = ui::AvailW();
+			auto rowOut = [&](const std::string& prof, const std::string& name, const std::string& now, const std::string& nw) {
+				ImRect rr = ui::Place(ImVec2(cw, std::round(ui::S(32))));
+				float y = rr.GetCenter().y - ui::FontPx(ui::Face::Ui, 13) / 2;
+				float px = rr.Min.x;
+				if (!prof.empty())
+				{
+					ui::TextFit(od, ImVec2(px, y + ui::S(2)), ui::Face::Mono, ui::Weight::Normal, 11, ui::C("Dim"), prof, ui::S(110), ImGui::GetID(("##p" + name + prof).c_str()));
+					px += ui::S(120);
+				}
+				float nameW = cw - (px - rr.Min.x) - ui::S(370);
+				ui::TextFit(od, ImVec2(px, y), ui::Face::Ui, ui::Weight::Normal, 13, ui::C("Strong"), name, nameW, ImGui::GetID(("##n" + name + prof).c_str()));
+				float vx = rr.Max.x - ui::S(360);
+				ui::TextFit(od, ImVec2(vx, y + ui::S(2)), ui::Face::Mono, ui::Weight::Normal, 11.5f, ui::C("Dim"), now, ui::S(160), ImGui::GetID(("##o" + name + prof).c_str()));
+				ui::TextAt(od, ImVec2(vx + ui::S(168), y + ui::S(2)), ui::Face::Mono, ui::Weight::Normal, 11.5f, ui::C("Dim"), "\xE2\x86\x92");
+				ui::TextFit(od, ImVec2(vx + ui::S(190), y + ui::S(2)), ui::Face::Mono, ui::Weight::Normal, 11.5f, ui::C("Accent"), nw, ui::S(170), ImGui::GetID(("##v" + name + prof).c_str()));
+				od->AddRectFilled(ImVec2(rr.Min.x, rr.Max.y - line), rr.Max, ui::C("Line"));
+			};
+			if (imp)
+				for (const json::Value& l : p["lines"].Arr()) rowOut(l["profile"].Str(), l["name"].Str() + (l["known"].Bool() ? "" : " (" + L::T("unknown") + ")"), l["now"].Str(), l["new"].Str());
+			else
+				for (int i : pend)
+				{
+					const ui::Combo& c = s.nvCombo[(size_t)i];
+					std::string was;
+					for (const auto& o : c.Items())
+						if (o.Key == s.nvOrig[(size_t)i]) was = o.Label;
+					rowOut("", sets[(size_t)i]["name"].Str(), was, c.Items()[(size_t)c.Index()].Label);
+				}
+			NoteBox(L::T("A backup of the original values is made first. Restore backup returns everything Toolbox changed in the driver. These are driver settings: no game process is touched, so it is the same for games under an anti-cheat."));
+		}
+		{
+			ui::ButtonStyle b = ui::BtnStyle(0);
+			b.width = -1;
+			b.height = 34;
+			b.margin = ui::Thick(0, 16, 0, 0);
+			b.enabled = !busy && (!imp || (p["ok"].Bool() && p["changes"].Int() > 0));
+			ui::Primary(b, true);
+			std::string lbl = imp ? L::F("Import settings: {0}", {std::to_string(p["changes"].Int())}) : L::F("Apply changes: {0}", {std::to_string(pend.size())});
+			if (ui::Button(lbl + "##nvok", b))
+			{
+				if (imp) s.nvAct.Start(bridge::NvdImportApply(p["file"].Str()));
+				else
+				{
+					std::string items;
+					for (int i : pend)
+					{
+						std::string k = s.nvCombo[(size_t)i].Key();
+						items += (items.empty() ? "" : ",") + std::string("{\"id\":") + json::Quote(sets[(size_t)i]["id"].Str()) + ",\"value\":" + (k.empty() ? "null" : k) + "}";
+					}
+					s.nvAct.Start(bridge::NvdApply(s.nvTarget, "[" + items + "]"));
+				}
+			}
+			if (BlockBtn(L::T("Cancel") + "##nvcancel", false, !busy)) s.nvOverlay = 0;
+		}
+		ui::Space(20);
+		}
+		ImGui::EndChild();
+		return;
+	}
+
+	// ---------------------------------------------------------------- the sections at the left
+	float leftW = std::round(ui::S(300));
+	ImRect left(body.Min, ImVec2(body.Min.x + leftW, body.Max.y));
+	dl->AddRectFilled(ImVec2(left.Max.x - line, left.Min.y), ImVec2(left.Max.x, left.Max.y), ui::C("Line"));
+	ImGui::SetCursorScreenPos(left.Min);
+	ImGui::BeginChild("##nvleft", left.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+	{
+		ImDrawList* ld = ImGui::GetWindowDrawList();
+		ImGui::SetCursorPos(ui::S(0, 10));
+		ui::Box bx(left.Min.x, left.Max.x - line);
+		int n = 0;
+		auto secRow = [&](const std::string& key, const std::string& name, int count) {
+			ImRect row = ui::Place(ImVec2(ui::AvailW(), std::round(ui::S(34))));
+			bool hov = false;
+			if (Hit(("##nvs" + key).c_str(), row, &hov)) s.nvSec = key;
+			bool on = s.nvSec == key;
+			if (on) ld->AddRectFilled(row.Min, row.Max, ui::C("Pop"));
+			else if (hov) ld->AddRectFilled(row.Min, row.Max, ui::C("Panel2"));
+			if (on) ld->AddRectFilled(row.Min, ImVec2(row.Min.x + ui::S(2), row.Max.y), ui::C("Accent"));
+			float y = row.GetCenter().y;
+			ui::LblAt(ld, ImVec2(row.Min.x + ui::S(24), y - ui::S(5)), Pad(++n), ui::C("Faint"), 10, 0.04f, ui::Weight::Normal);
+			std::string cs = std::to_string(count);
+			ImVec2 cz = ui::LblSize(cs, 10, 0.04f);
+			ui::TextFit(ld, ImVec2(row.Min.x + ui::S(52), y - ui::FontPx(ui::Face::Ui, 13.5f) / 2), ui::Face::Ui, ui::Weight::Normal, 13.5f, ui::C(on ? "Strong" : "Text"), name, row.GetWidth() - ui::S(70) - cz.x - ui::S(16), ImGui::GetID(("##nvsn" + key).c_str()));
+			ui::LblAt(ld, ImVec2(row.Max.x - ui::S(16) - cz.x, y - ui::S(5)), cs, ui::C("Faint"), 10, 0.04f, ui::Weight::Normal);
+		};
+		for (const json::Value& sc : d["sections"].Arr()) secRow(sc["key"].Str(), sc["name"].Str(), sc["count"].Int());
+		ImRect hl = ui::Place(ImVec2(ui::AvailW() - ui::S(32), line), ui::Thick(16, 10, 16, 10));
+		ld->AddRectFilled(hl.Min, hl.Max, ui::C("Line"));
+		secRow("extra", L::T("Other settings of this profile"), (int)d["extra"].Arr().size());
+		ImRect hl2 = ui::Place(ImVec2(ui::AvailW() - ui::S(32), line), ui::Thick(16, 10, 16, 6));
+		ld->AddRectFilled(hl2.Min, hl2.Max, ui::C("Line"));
+		{
+			ui::Box ib(left.Min.x + ui::S(24), left.Max.x - ui::S(24));
+			ui::Lbl(L::T("NVIDIA Profile Inspector files"), "Dim", ui::Thick(0, 8, 0, 4));
+			if (BlockBtn(L::T("Import .nip") + "##nvimp", false, !busy, 6))
+			{
+				std::string f = NvPickNip();
+				if (!f.empty()) s.nvPrev.Start(bridge::NvdImportPreview(f));
+			}
+			if (BlockBtn(L::T("Export .nip") + "##nvexp", false, !busy)) s.nvAct.Start(bridge::NvdExport(s.nvTarget));
+			ui::Text(L::T("Export writes the values you set in this profile to Downloads."), 11, "Dim", false, true, ui::Thick(0, 6, 0, 0));
+			if (!s.nvNote.empty()) ui::Text(s.nvNote, 11.5f, s.nvNoteErr ? "Warn" : "Text", false, true, ui::Thick(0, 12, 0, 0));
+		}
+		ui::Space(16);
+	}
+	ImGui::EndChild();
+
+	// ---------------------------------------------------------------- the settings
+	ImRect main(ImVec2(left.Max.x, body.Min.y), body.Max);
+	float fh = std::round(ui::S(50));
+	ImRect filt(main.Min, ImVec2(main.Max.x, main.Min.y + fh));
+	dl->AddRectFilled(ImVec2(filt.Min.x, filt.Max.y - line), filt.Max, ui::C("Line"));
+	bool extra = s.nvSec == "extra";
+	if (!extra)
+	{
+		int nb = 0, na = 0, ns = 0;
+		for (const json::Value& st : sets)
+			if (st["section"].Str() == s.nvSec) (st["level"].Str() == "basic" ? nb : st["level"].Str() == "advanced" ? na : ns)++;
+		float x = filt.Min.x + ui::S(20), y = filt.GetCenter().y - ui::S(13), w = 0;
+		if (NvChip(dl, ImVec2(x, y), L::T("Basic") + " " + std::to_string(nb), s.nvLevel == 0, &w)) s.nvLevel = 0;
+		x += w + ui::S(8);
+		if (NvChip(dl, ImVec2(x, y), L::T("+ advanced") + " " + std::to_string(na), s.nvLevel == 1, &w)) s.nvLevel = 1;
+		x += w + ui::S(8);
+		if (NvChip(dl, ImVec2(x, y), L::T("+ service") + " " + std::to_string(ns), s.nvLevel == 2, &w)) s.nvLevel = 2;
+	}
+	ImGui::SetCursorScreenPos(ImVec2(filt.Max.x - ui::S(260), filt.GetCenter().y - ui::S(15)));
+	{
+		ui::Box bx(filt.Max.x - ui::S(260), filt.Max.x - ui::S(20));
+		ui::Input("##nvq", s.nvQuery, 240, ui::Thick(0), 80);
+		if (s.nvQuery.empty()) ui::LblAt(dl, ImVec2(filt.Max.x - ui::S(250), filt.GetCenter().y - ui::S(5)), L::T("Search all settings"), ui::C("Faint"), 9.5f, 0.06f, ui::Weight::Normal);
+	}
+	ImRect list(ImVec2(main.Min.x, filt.Max.y), main.Max);
+	ImGui::SetCursorScreenPos(list.Min);
+	ImGui::BeginChild("##nvlist", list.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+	{
+		ImDrawList* cd = ImGui::GetWindowDrawList();
+		ImGui::SetCursorPos(ImVec2(0, 0));
+		ui::Box bx(list.Min.x + ui::S(20), list.Max.x - ui::S(24));
+		float cw = ui::AvailW();
+		std::string q = s.nvQuery;
+		std::transform(q.begin(), q.end(), q.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+		auto low = [](std::string t) {
+			std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+			return t;
+		};
+		if (extra)
+		{
+			ui::Text(L::F("Settings this profile holds that are not in the sections (the driver knows {0} more hidden settings). They are shown as they are; change them through a .nip import.", {std::to_string(d["hidden_total"].Int())}), 12, "Dim", false, true, ui::Thick(0, 14, 0, 8));
+			for (const json::Value& x : d["extra"].Arr())
+			{
+				if (!q.empty() && low(x["name"].Str()).find(q) == std::string::npos && low(x["id"].Str()).find(q) == std::string::npos) continue;
+				ImRect rr = ui::Place(ImVec2(cw, std::round(ui::S(40))));
+				ui::TextFit(cd, ImVec2(rr.Min.x, rr.Min.y + ui::S(5)), ui::Face::Ui, ui::Weight::Normal, 13, ui::C("Strong"), x["name"].Str(), cw - ui::S(220), ImGui::GetID(("##xn" + x["id"].Str()).c_str()));
+				ui::LblAt(cd, ImVec2(rr.Min.x, rr.Min.y + ui::S(24)), x["id"].Str() + (x["user"].Bool() ? "" : " \xC2\xB7 " + L::T("NVIDIA's value")), ui::C("Faint"), 9, 0.04f, ui::Weight::Normal);
+				ui::TextAt(cd, ImVec2(rr.Max.x - ui::S(200), rr.Min.y + ui::S(12)), ui::Face::Mono, ui::Weight::Normal, 12, ui::C("Text"), x["value"].Str());
+				cd->AddRectFilled(ImVec2(rr.Min.x, rr.Max.y - line), rr.Max, ui::C("Line"));
+			}
+			if (d["extra"].Arr().empty()) ui::Text(L::T("This profile holds no other settings."), 12, "Dim", false, true);
+		}
+		else
+		{
+			// the header row
+			ImRect hr = ui::Place(ImVec2(cw, std::round(ui::S(34))));
+			ui::LblAt(cd, ImVec2(hr.Min.x, hr.GetCenter().y - ui::S(5)), L::T("Setting and what it does"), ui::C("Dim"), 9.5f, 0.12f, ui::Weight::Normal);
+			ui::LblAt(cd, ImVec2(hr.Max.x - ui::S(200), hr.GetCenter().y - ui::S(5)), L::T("Value"), ui::C("Dim"), 9.5f, 0.12f, ui::Weight::Normal);
+			cd->AddRectFilled(ImVec2(hr.Min.x, hr.Max.y - line), hr.Max, ui::C("Line"));
+			int shown = 0;
+			for (int i = 0; i < (int)sets.size() && i < (int)s.nvCombo.size(); i++)
+			{
+				const json::Value& st = sets[(size_t)i];
+				if (q.empty())
+				{
+					if (st["section"].Str() != s.nvSec || NvLevelOf(st["level"].Str()) > s.nvLevel) continue;
+				}
+				else if (low(st["name"].Str()).find(q) == std::string::npos && low(st["inspector"].Str()).find(q) == std::string::npos && low(st["desc"].Str()).find(q) == std::string::npos && low(st["id"].Str()).find(q) == std::string::npos)
+					continue;
+				shown++;
+				ImGui::PushID(i);
+				float textW = cw - ui::S(232);
+				std::string name = st["name"].Str(), desc = st["desc"].Str(), ins = st["inspector"].Str() + " \xC2\xB7 " + st["id"].Str();
+				ImVec2 ns = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 14, name);
+				ImVec2 ds = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 12.5f, desc, textW);
+				float h = ui::S(12) + ns.y + ui::S(4) + ds.y + ui::S(6) + ui::S(14) + ui::S(12);
+				ImRect rr = ui::Place(ImVec2(cw, std::round(std::max(h, ui::S(56)))));
+				bool changed = s.nvCombo[(size_t)i].Key() != s.nvOrig[(size_t)i];
+				if (changed) cd->AddRectFilled(ImVec2(rr.Min.x - ui::S(20), rr.Min.y), ImVec2(rr.Min.x - ui::S(17), rr.Max.y), ui::C("Accent"));
+				float y = rr.Min.y + ui::S(12);
+				ui::TextAt(cd, ImVec2(rr.Min.x, y), ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), name, textW);
+				NvTag(cd, ImVec2(rr.Min.x + std::min(ns.x, textW) + ui::S(8), y + ui::S(1)), NvLevelName(st["level"].Str()));
+				y += ns.y + ui::S(4);
+				ui::TextAt(cd, ImVec2(rr.Min.x, y), ui::Face::Ui, ui::Weight::Normal, 12.5f, ui::C("Text"), desc, 0, textW);
+				y += ds.y + ui::S(6);
+				ui::LblAt(cd, ImVec2(rr.Min.x, y), ins, ui::C("Faint"), 9, 0.03f, ui::Weight::Normal, textW);
+				ImVec2 save = ImGui::GetCursorScreenPos();
+				ImGui::SetCursorScreenPos(ImVec2(rr.Max.x - ui::S(200), rr.Min.y + ui::S(10)));
+				{
+					ui::Box cb(rr.Max.x - ui::S(200), rr.Max.x);
+					s.nvCombo[(size_t)i].enabled = !busy && st["editable"].Bool();
+					s.nvCombo[(size_t)i].Draw("##nvc");
+				}
+				ImGui::SetCursorScreenPos(save);
+				if (changed) ui::LblAt(cd, ImVec2(rr.Max.x - ui::S(200), rr.Min.y + ui::S(44)), L::T("Waits for Apply"), ui::C("Accent"), 8.5f, 0.1f, ui::Weight::Normal);
+				else if (!st["set"].Bool()) ui::LblAt(cd, ImVec2(rr.Max.x - ui::S(200), rr.Min.y + ui::S(44)), st["from"].Str() == "global" ? L::T("From the global profile") : L::T("Not set in this profile"), ui::C("Faint"), 8.5f, 0.1f, ui::Weight::Normal);
+				else if (!st["user"].Bool()) ui::LblAt(cd, ImVec2(rr.Max.x - ui::S(200), rr.Min.y + ui::S(44)), L::T("NVIDIA's value"), ui::C("Faint"), 8.5f, 0.1f, ui::Weight::Normal);
+				cd->AddRectFilled(ImVec2(rr.Min.x, rr.Max.y - line), rr.Max, ui::C("Line"));
+				ImGui::PopID();
+			}
+			if (shown == 0) ui::Text(L::T("Nothing fits the search."), 12, "Dim", false, true, ui::Thick(0, 14, 0, 0));
+		}
+		ui::Space(24);
+	}
+	ImGui::EndChild();
 }

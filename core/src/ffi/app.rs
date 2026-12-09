@@ -203,6 +203,41 @@ pub fn early_switches(args: &[String]) -> Option<i32> {
     None
 }
 
+/// None when this PC runs Domain OS, else why not. The playbook leaves three marks: HKLM\SOFTWARE\Domain OS\Options,
+/// %ProgramData%\Domain OS\Undo\state.json and %ProgramData%\Domain OS\history.log ("applied" / "undone" lines).
+/// Any one mark is enough (older playbooks may lack one); a history whose last line is "undone" means Undo ran.
+pub fn domain_os_missing() -> Option<String> {
+    #[cfg(windows)]
+    let options = crate::native::reg::Key::open(crate::native::reg::Hive::LocalMachine, "SOFTWARE\\Domain OS\\Options", false).is_some();
+    #[cfg(not(windows))]
+    let options = false;
+    domain_os_missing_in(&crate::native::sys::common_app_data().join("Domain OS"), options)
+}
+
+/// The rule of [`domain_os_missing`] on a given data folder and Options-key presence (unit tests).
+pub fn domain_os_missing_in(data: &std::path::Path, options_key: bool) -> Option<String> {
+    let last = std::fs::read(data.join("history.log"))
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string())
+        .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string));
+    if let Some(l) = &last {
+        // "yyyy-MM-dd HH:mm:ss  undone   2.4.2": the word after the time
+        if l.split_whitespace().nth(2).map(|w| w.eq_ignore_ascii_case("undone")).unwrap_or(false) {
+            return Some("undone".into());
+        }
+        if l.split_whitespace().nth(2).map(|w| w.eq_ignore_ascii_case("applied")).unwrap_or(false) {
+            return None;
+        }
+    }
+    if options_key {
+        return None;
+    }
+    if data.join("Undo").join("state.json").is_file() {
+        return None;
+    }
+    Some("no install record".into())
+}
+
 /// `new Mutex(true, name, out createdNew)` (+ the wait of --after-update) on a thread that keeps owning it.
 fn take_instance(after_update: bool) -> (bool, Option<Sender<()>>) {
     let (tx, rx) = channel::<bool>();
@@ -271,6 +306,17 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
             win::close(e);
         }
         return 0;
+    }
+    // 2.1.0-test38: Toolbox runs on Domain OS only. Checked right after the single-instance check, before the settings
+    // migration, the engine or anything else that changes Windows. --revert-devices, --auto and --auto-mask are handled
+    // above; --factory-reset and --uninstall (Undo) still run. Not Domain OS: the window shows the lock screen
+    // (dos_app_start returns -2), a hidden start (--autostart, the logon task) just exits; nothing is changed.
+    if !has(&args, "--factory-reset") && !has(&args, "--uninstall") {
+        if let Some(why) = domain_os_missing() {
+            AppLog::add_sev(lf!("Domain OS is not installed here ({0}): Toolbox changes nothing", why), Sev::Warn);
+            AppLog::flush();
+            return if has(&args, "--autostart") { 0 } else { -2 };
+        }
     }
     win::below_normal();
     #[cfg(windows)]
@@ -766,5 +812,52 @@ pub fn factory_reset() {
     }
     if exit_app() {
         state::request_quit();
+    }
+}
+
+#[cfg(test)]
+mod domain_os_check_tests {
+    use super::domain_os_missing_in;
+    use std::path::PathBuf;
+
+    fn dir(name: &str, history: Option<&[u8]>, state: bool) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dos-check-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Undo")).unwrap();
+        if let Some(h) = history {
+            std::fs::write(d.join("history.log"), h).unwrap();
+        }
+        if state {
+            std::fs::write(d.join("Undo").join("state.json"), b"{}").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn nothing_is_locked() {
+        assert!(domain_os_missing_in(&dir("none", None, false), false).is_some());
+        assert!(domain_os_missing_in(&std::env::temp_dir().join("dos-check-no-such-folder"), false).is_some());
+    }
+    #[test]
+    fn any_mark_passes() {
+        assert!(domain_os_missing_in(&dir("key", None, false), true).is_none());
+        assert!(domain_os_missing_in(&dir("state", None, true), false).is_none());
+        assert!(domain_os_missing_in(&dir("hist", Some(b"2026-12-04 10:00:00  applied  2.4.2\r\n"), false), false).is_none());
+    }
+    #[test]
+    fn undo_locks_even_with_other_marks() {
+        let h = b"\xef\xbb\xbf2026-12-01 10:00:00  applied  2.4.0\r\n2026-12-04 10:00:00  undone   2.4.0, 2.4.2\r\n\r\n";
+        assert_eq!(domain_os_missing_in(&dir("undone", Some(h), true), true).as_deref(), Some("undone"));
+    }
+    #[test]
+    fn applied_again_after_undo_passes() {
+        let h = b"2026-12-01 10:00:00  applied  2.4.0\n2026-12-02 10:00:00  undone   2.4.0\n2026-12-03 10:00:00  applied  2.4.2\n";
+        assert!(domain_os_missing_in(&dir("again", Some(h), false), false).is_none());
+    }
+    #[test]
+    fn failed_undo_falls_back_to_marks() {
+        let h = b"2026-12-01 10:00:00  applied  2.4.0\n2026-12-02 10:00:00  undo-incomplete  3 failed\n";
+        assert!(domain_os_missing_in(&dir("inc1", Some(h), true), false).is_none());
+        assert!(domain_os_missing_in(&dir("inc2", Some(h), false), false).is_some());
     }
 }

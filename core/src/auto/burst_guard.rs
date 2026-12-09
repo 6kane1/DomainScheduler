@@ -60,7 +60,7 @@ impl BurstPolicy {
                 "smartscreen.exe", "dwm.exe", "explorer.exe", "csrss.exe", "ctfmon.exe", "TextInputHost.exe",
                 "NVDisplay.Container.exe", "nvcontainer.exe", "NVIDIA Overlay.exe", "nvsphelper64.exe", "NVIDIA app.exe", "NVIDIA Share.exe",
                 "RadeonSoftware.exe", "AMDRSServ.exe", "AMDRSSrcExt.exe", "amdow.exe", "atieclxx.exe", "atiesrxx.exe", "amdfendrsr.exe",
-                "DomainSchedTest.exe", "DomainOS.LoadLab.exe",
+                "DomainSchedTest.exe", "DomainOS.LoadLab.exe", "DomainDock.exe",
             ])
         })
     }

@@ -5,6 +5,7 @@
 
 mod home;
 mod hw;
+mod nvd;
 mod opt;
 mod other;
 
@@ -238,5 +239,5 @@ pub fn do_(name: &str, a: &Value) -> Value {
 }
 
 pub fn start(name: &str, a: Arc<Value>) -> u64 {
-    home::start(name, &a).or_else(|| opt::start(name, &a)).or_else(|| hw::start(name, &a)).or_else(|| other::start(name, &a)).unwrap_or(0)
+    home::start(name, &a).or_else(|| opt::start(name, &a)).or_else(|| hw::start(name, &a)).or_else(|| other::start(name, &a)).or_else(|| nvd::start(name, &a)).unwrap_or(0)
 }

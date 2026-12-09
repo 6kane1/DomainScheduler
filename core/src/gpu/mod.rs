@@ -23,6 +23,7 @@ pub mod adl_native;
 pub mod amd_oc;
 #[cfg(any(test, feature = "testsupport"))]
 pub mod fake_adl;
+pub mod nv_drs;
 pub mod nv_oc;
 pub mod profiles;
 

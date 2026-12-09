@@ -200,6 +200,12 @@ inline void CheckStop() { Do("check_stop"); }
 inline uint64_t Drivers() { return Start("drivers"); }
 inline bool DriversGuideExists() { return Get("drivers_guide")["exists"].Bool(); }
 inline void DriversGuideOpen() { Do("drivers_guide_open"); }
+inline uint64_t NvdRead(const std::string& target) { return Start("nvd_read", Args().Add("target", target)); }
+inline uint64_t NvdApply(const std::string& target, const std::string& changesJson) { return Start("nvd_apply", Args().Add("target", target).Raw("changes", changesJson)); }
+inline uint64_t NvdRestore() { return Start("nvd_restore"); }
+inline uint64_t NvdExport(const std::string& target) { return Start("nvd_export", Args().Add("target", target)); }
+inline uint64_t NvdImportPreview(const std::string& file) { return Start("nvd_import_preview", Args().Add("file", file)); }
+inline uint64_t NvdImportApply(const std::string& file) { return Start("nvd_import_apply", Args().Add("file", file)); }
 inline uint64_t PowerList() { return Start("power_list"); }
 inline uint64_t PowerSet(const std::string& guid, const std::string& name) { return Start("power_set", Args().Add("guid", guid).Add("name", name)); }
 inline json::Value Changes() { return Get("changes"); }

@@ -30,4 +30,6 @@ private:
 	UINT taskbarCreated_ = 0;
 	std::function<void()> open_, exit_;
 	bool added_ = false;
+	int retries_ = 0;
+	static constexpr UINT_PTR kRetryTimer = 78;   // re-adds the icon while the taskbar is not there yet
 };

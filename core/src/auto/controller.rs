@@ -267,7 +267,7 @@ fn launcher_deny() -> &'static CiSet {
         ci::set_of([
             "steam.exe", "steamwebhelper.exe", "EpicGamesLauncher.exe", "EpicWebHelper.exe", "Battle.net.exe", "RiotClientServices.exe",
             "RiotClientUx.exe", "EADesktop.exe", "Origin.exe", "upc.exe", "UbisoftConnect.exe", "GalaxyClient.exe", "explorer.exe",
-            "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "TextInputHost.exe", "ApplicationFrameHost.exe",
+            "DomainDock.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "TextInputHost.exe", "ApplicationFrameHost.exe",
         ])
     })
 }

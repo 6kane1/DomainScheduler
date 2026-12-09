@@ -619,7 +619,17 @@ impl Hub {
         };
         self.auto.set_game_cores(cores("GameSetsOn", "GameSetsMask"), cores("GameAffOn", "GameAffMask"));
         self.programs.set_rules(Self::program_rules());
-        self.strict_on.store(Settings::get_bool_or("SysThreadsStrict", false), Ordering::SeqCst);
+        // System threads (lowering background threads while a game runs) was removed by the owner on 2026-12-09: it is
+        // never on. A switch saved by an older version is turned off here; the next pass gives back what it held.
+        if Settings::get_bool_or("SysThreadsStrict", false) {
+            let _ = Settings::set_bool("SysThreadsStrict", false);
+        }
+        self.strict_on.store(false, Ordering::SeqCst);
+        // Ideal cores (test71) was removed by the owner on 2026-12-09 after his A/B (worse frames): its switch is cleared
+        // (the hints it gave were put back when test71 exited for the update)
+        if Settings::try_stored("IdealHint") {
+            let _ = Settings::reset("IdealHint");
+        }
         self.strict_always.store(Settings::get("SysThreadsMode") == "always", Ordering::SeqCst);
         self.strict.set_off(&Self::strict_off());
         self.engine.set_timer_guard(!rules && Settings::get_bool_or("TimerGuard", true));
@@ -642,7 +652,12 @@ impl Hub {
         dyn_.set_fixed_layout(Settings::get_bool_or("Top5Fixed", true));
         self.auto.set_threads_on(Settings::get_bool_or("AutoThreads", true));
         self.auto.set_game_class(!rules && Settings::get_bool_or("GameClassAbove", true));
-        self.auto.set_auto_bg(false); // background programs are not touched by the game optimizer (the system one has its own profile)
+        // Background programs are never lowered (owner 2026-12-09, test73: "it only harms"; the GameBgLower layer of
+        // test69-72 is removed). A switch saved by test69-72 is cleared; Auto gives back anything still held.
+        self.auto.set_auto_bg(false);
+        if Settings::try_stored("GameBgLower") {
+            let _ = Settings::reset("GameBgLower");
+        }
         // The wait probe feeds Top-5's ranking and moves; with Top-5 passive (or off) a window every 10 s is enough.
         let passive = !self.auto.threads_on() || (!dyn_.ideal() && !dyn_.prio());
         self.waits.set_period_ms(if passive { ProbePolicy::PASSIVE_PERIOD_MS as u64 } else { ProbePolicy::PERIOD_MS as u64 });
