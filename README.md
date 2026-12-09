@@ -2,17 +2,23 @@
 
 **English** | [Русский](README.ru.md)
 
-![Domain OS Toolbox 2.0.0: the list of tools and the thread rules of a game](docs/media/toolbox-en.png)
+![Domain OS Toolbox 2.1.0: the list of tools, with the thread rules of CS2 open in the detail panel](docs/media/toolbox-en.png)
 
 **Website:** [6kane1.github.io/DomainOS](https://6kane1.github.io/DomainOS/) · **Guides:** [CS2 stutters](https://6kane1.github.io/DomainOS/guide-cs2-stutter.html) · [1% low and 0.1% low](https://6kane1.github.io/DomainOS/guide-1-percent-low.html) · [DPC latency](https://6kane1.github.io/DomainOS/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
 
-A user-mode Windows utility that tunes how the scheduler places a game's threads and how much
-room background programs take. Its goal is **steadier frame times** — better 1% and 0.1% lows
-and a more even frame pacing — not a higher average FPS.
+The source of **Domain OS Toolbox** (`DomainScheduler.exe`), the user-mode program of the
+[Domain OS](https://github.com/6kane1/DomainOS) playbook. While a game runs it sets the priorities of the game's own
+threads by the rules of the game's profile. Everything else in it (cores, cleanup, power plan, graphics card, NVIDIA
+driver settings, Windows settings, autostart) is a separate tool that acts only when you use it. Its goal is
+**steadier frame times** — better 1% and 0.1% lows and a more even frame pacing — not a higher average FPS.
+
+Current version: **2.1.0** (09.12.2026), shipped with playbook 2.5.0. Toolbox is installed only with the Domain OS
+playbook and runs only on Domain OS: on any other Windows the window shows a lock screen and changes nothing. The exe
+is not offered as a download of its own; the copy attached to the GitHub release is the source of Toolbox's own update.
 
 Since 1.17.0 it is a native program: the logic is a Rust library, the window is C++20 with Dear ImGui and
-DirectX 11, and both are linked into one static `DomainScheduler.exe` of about 8 MB. It keeps the behaviour, the
-storage, the command-line switches and the scheduled task of the C# Toolbox 1.16.x (see
+DirectX 11, and both are linked into one static `DomainScheduler.exe` of about 8 MB. It keeps the storage, the
+command-line switches and the scheduled task of the C# Toolbox 1.16.x (see
 [Compatibility with the C# Toolbox](#compatibility-with-the-c-toolbox)).
 
 > **Read this first**
@@ -20,81 +26,112 @@ storage, the command-line switches and the scheduled task of the C# Toolbox 1.16
 >   the worst frames: 1% low, 0.1% low, p99 frame time.
 > - **Not every PC benefits.** On some builds the difference is within measurement noise, and on
 >   some it can be negative. Measure on your own system (see [How to check the effect](#how-to-check-the-effect)).
+> - **Only the game's own threads are changed.** Since 2.1.0 Toolbox never lowers Windows or background programs:
+>   on the author's PC lowering them made the game's frame times worse, so that layer was removed.
 > - Steadier frame times also mean a more *consistent* input-to-screen delay. The program does not
 >   measure or reduce input latency directly.
 > - Everything is reverted when the game closes, when you turn it off, and when you exit. After a
->   crash the next start restores what was changed.
+>   crash the next start restores what was changed. **Put everything back** (Journal section) returns it at once.
 
 ## What it does
 
-- **One-button Auto mode, nothing to set up.** A game the rules know (CS2, Dota 2) is recognised by its process name
-  as soon as it runs. Its threads get the priority their rule names: `MainThrd` two steps up, `GlobPool` and
-  `D3D11RenderThread` one step up, the threads of `embree3.dll` and `phonon.dll` two steps down, of `video64.dll` one
-  step down. The first rule that fits wins; the rules are applied again every 2 seconds. The game's power-saving mode
-  is switched off. The game's priority class, cores and preferred cores are not changed.
-- **Background layer, always on with Auto.** While Auto handles a game, other programs get Below-normal priority,
-  lowest I/O priority, low memory priority and EcoQoS. Audio, voice, streaming, VR, launchers and Explorer are never
-  touched. Everything goes back when the game ends.
-- **Two optional switches in Settings, both off by default:** the driver latency watch (drivers that took 1 ms or
-  more go to the log; nothing is changed) and "Optimization (testing)", which lowers threads of Windows itself (dwm,
-  Explorer, svchost, input programs and others) while a game runs.
-- System-critical processes and anti-cheat software are never opened or changed.
-- **Built-in presets** for Windows components and common background apps; your own presets with
-  import, export and profiles.
-- **Core masks** with a visual CPU map, interrupt-aware refinement and optional core reservation.
-- **Devices page**: interrupt pinning and the automatic layout (writing is open since 1.16.0 and asks for confirmation first).
-  The layout moves only the graphics card, the mouse's USB controller and the wired network card: one physical core
-  each, away from the game's five leading cores and from core 0 (1.17.4). Everything else stays where Windows
-  put it; with 6 cores or fewer nothing is moved.
-  On a desktop the layout also switches the wired network card's interrupt moderation off when its driver offers the
-  setting (1.17.4; backed up, back with "Restore all devices").
-- **Frame-time watchdog.** If p99 frame time gets worse after the changes, they are taken off,
-  re-measured, and kept off if the regression is real.
-- **Check page** (1.16.0 Test 1.1): one 30-second run while you play — FPS, 1% / 0.1% low, longest frame, hitches and
-  how long the game's threads wait for a processor; the report is saved on the desktop. Nothing in the game is opened
-  (kernel trace and DXGI frames only).
-- **Thread map** (1.17.0, Scheduler section): the game's processes and threads as a live graph (who wakes whom, who
-  waits on whose lock, who takes whose core, who calls whom) over a 30 s history. Its kernel trace runs only while the
-  page is on screen.
-- **Cache cleaner**, autostart through Task Scheduler, a one-click report, a colour-coded log. The program measures its
-  own load by thread; when threads outside the known list use a quarter of a core or more, the log names them.
+The window is a list of tools: the sections at the left, the tools in the middle, everything about the chosen tool
+at the right; search (Ctrl+K), favourites and recent tools at the top. Settings and updates are in **Parameters**
+(the button next to the search). The tray icon opens a small panel with the session, the Game threads switch and
+Open / Put all back / Exit. 23 tools:
+
+**Optimization**
+- **Game threads**: the switch of the thread optimizer. While a game of the list runs, its threads get the
+  priorities of its profile's rules; the rules are applied again every 2 seconds, so new threads are picked up.
+  Turned off, the game's threads get their own values back.
+- **Game profile**: the list of games and the process part of each profile (process class, disk priority, memory
+  priority, power saving, priority boost). `cs2.exe` is on the list by default; games found through the records of
+  Steam, Epic, GOG, EA, Ubisoft, Battle.net, Riot and Xbox can be ticked, and any program can be added. The factory
+  profile of `cs2.exe` keeps the class, disk and memory priority at the Windows defaults, switches the game's power
+  saving (EcoQoS) off and leaves the priority boost as Windows has it.
+- **Thread rules**: the rules of the game's profile, top-down; the first rule that fits a thread wins. A rule finds
+  threads by thread name or by module with a pattern, and can be edited, switched off, deleted or added. The factory
+  rules of CS2: `MainThrd` Highest, `D3D11RenderThread` and `GlobPool` Above normal, the threads of `embree3.dll` and
+  `phonon.dll` Lowest, of `video64.dll` Below normal; no preferred core. A game without a factory profile starts with
+  no rules: its threads are not changed until you add some.
+
+**Cores** (everything here is off by default)
+- **Game mask**: processor sets (soft): Windows prefers these cores for the game; the game and its anti-cheat can
+  still use others.
+- **Process affinity**: hard affinity: the game cannot run on other cores.
+- **Programs**: own cores for single programs, only while a game runs.
+- **Interrupts**: which core a device is served on. A 5-second check that only measures; writing saves the current
+  values first and restarts the device; put all back. Never while a game runs.
+- **Core reserve**: Windows keeps ordinary programs off the reserved cores. Only the non-game cores of a processor
+  with a checked split (two-die X3D, Intel hybrid); needs a restart of Windows.
+- **CPU topology**: cores, threads and caches of this processor (display only).
+
+**Graphics**
+- **Graphics card**: a careful overclock with profiles (see [GPU overclock](#gpu-overclock)).
+- **NVIDIA driver**: the driver's 3D settings with a backup, Restore backup and .nip import and export (see
+  [NVIDIA driver settings](#nvidia-driver-settings-since-210)).
+
+**Cleanup**: update cache, temporary files, error reports older than 7 days, program caches (Discord, Steam,
+browsers), shader caches, recycle bin. Only by a button and never while a game runs; files a running program holds
+are left.
+
+**System**
+- **Power plan**: the Windows power scheme.
+- **System changes**: Windows settings, each with a way back.
+- **Autostart**: programs Windows starts at logon. Switch an entry off like Task Manager does or delete it with a
+  kept copy; entries of Windows, security software, anti-cheats and of Toolbox itself are locked.
+
+**Profiles**: snapshots of the Toolbox settings (the games with their profiles and rules, the game mask and
+affinity, the programs with their cores, the favourites), to a file in Downloads and back. Nothing of Windows is in
+a profile.
+
+**Journal**: the action journal (what the program did, line by line) and **Put everything back**.
+
+![Domain OS Toolbox 2.1.0: the lower part of the list: cleanup, power plan, graphics card, NVIDIA driver, system changes, autostart](docs/media/toolbox-list-en.png)
+
+System-critical processes, anti-cheat processes and games under a kernel anti-cheat are never opened or changed
+(for the exceptions see [Honest limits](#honest-limits)).
 
 No kernel driver, no DLL injection, no hooks, no memory patching — only documented Windows APIs
-(affinity, CPU Sets, ideal processor, priority classes, thread priority and boost, I/O and memory
-priority, EcoQoS). Nothing leaves the machine.
+(thread and process priority, priority boost, I/O and memory priority, power throttling, CPU Sets, affinity,
+interrupt affinity policy, NVAPI and the AMD driver interface for the graphics tools). Nothing leaves the machine.
 
 ## Requirements
 
-- Windows 10 (1903 or newer) or Windows 11, x64
-- Administrator rights (the program asks for them at start)
-- No runtime to install: the release build is one static exe (about 8 MB)
+- Domain OS: the playbook installs Toolbox; it needs Windows 11 Pro 25H2 or 26H2 (builds 26200, 26300), x64
+- Administrator rights (the program asks for them at start, unless the playbook option that removes the UAC prompt
+  was ticked)
+- No runtime to install: one static exe (about 8 MB) in `C:\Program Files\Domain OS`
 
 ## Quick start
 
-1. Run `DomainScheduler.exe`.
-2. Press **Turn on** and start the game.
-3. To undo everything: **Turn off**, **Revert**, or exit from the tray icon.
+1. Open **Domain OS Toolbox** (desktop or Start menu shortcut; with the playbook's autostart it is already in the
+   tray).
+2. Open **Game threads** and press **Turn on**, then start the game. CS2 works with its factory profile; for another
+   game tick it in **Game profile** and add its rules in **Thread rules**.
+3. To undo everything: **Turn off**, **Put everything back** (Journal section), or Put all back / Exit from the tray.
 
 ## How to check the effect
 
 1. Pick a repeatable scene (the same map, the same demo or benchmark run).
-2. Record 1% low, 0.1% low and p99 frame time with CapFrameX or PresentMon — three runs with the
-   program off, three with it on.
+2. Record 1% low, 0.1% low and p99 frame time with CapFrameX or PresentMon — three runs with
+   Game threads off, three with it on, the same number of runs each.
 3. Compare the *typical* values. A difference of a few percent is noise.
 4. If the lows did not improve on your system, the program has nothing to give you there — turn it
    off; nothing stays changed.
 
 ## Honest limits
 
-- Thread rules exist for CS2 and Dota 2 only.
-- On dual-CCD X3D the big-cache CCD is the better choice for most games, not for every game.
+- Only CS2 has a factory profile. Other games need rules you write and measure yourself.
+- Measured on one PC (Ryzen 7 7800X3D, RTX 5060, CS2). Other machines will differ.
 - If the GPU is the bottleneck, CPU scheduling has little to change.
+- The Cores tools, the overclock on AMD cards and the NVIDIA driver tool on cards other than the author's were
+  checked by tests and screenshots, not on many real PCs.
 - CS2 under FACEIT is handled (FACEIT confirmed in writing on 25.11.2026 that their anti-cheat allows thread
   priorities). Games under other kernel anti-cheats (Vanguard, EasyAntiCheat, BattlEye and others) are not opened. Since
-  2.0.2 the user can allow six Easy Anti-Cheat games and VALORANT with two switches (off by default, the game mask only).
-  Neither Epic nor Riot approved that: the account can be banned, with Vanguard also the PC. Check the rules of
-  your league or platform before using any third-party tool.
-- The built-in presets are a starting point; review them for your own software.
+  2.0.2 the user can allow six Easy Anti-Cheat games and VALORANT (the game mask only) with two switches in Game
+  profile, off by default and each with its own warning. Neither Epic nor Riot approved that: the account can be
+  banned, with Vanguard also the PC. Check the rules of your league or platform before using any third-party tool.
 - The program runs with administrator rights (without a UAC prompt only if that playbook option was ticked; off by
   default since playbook 2.1.9). Everything it
   restores or acts on by itself is kept where only administrators can write (see below), and every restored value is
@@ -105,7 +142,7 @@ priority, EcoQoS). Nothing leaves the machine.
 
 ## GPU overclock
 
-Behind its own feature flag (Settings → feature flags → GPU overclocking, open by default since 1.16.0; nothing is written until you apply a profile) the Graphics card page
+The **Graphics card** tool (Graphics section; its feature flag `gpu-oc` is open by default since 1.16.0, and nothing is written until you apply a profile)
 offers a small, careful overclock with named profiles, one of which can be applied at every start.
 
 - **NVIDIA** (through the NVIDIA driver): core and memory clock offsets and the voltage boost (0–100 % of what the
@@ -150,7 +187,8 @@ Inspector does (NVAPI DRS in `nvapi64.dll`; `core/src/gpu/nv_drs.rs`, the window
 - Driver settings only: no game process is opened, so it is the same for games under an anti-cheat.
 - The catalog `core/res/nvidia/settings.json`: sections, names and descriptions are ours; the setting ids and value
   lists come from NVIDIA Profile Inspector (MIT License, Copyright (c) Orbmu2k).
-- Not yet run on a real NVIDIA card (tests use a driver in memory).
+- Run on the author's PC (RTX 5060) since 2.1.0-test8; other cards and drivers are not checked yet. The automated
+  tests use a driver in memory.
 
 ## Project status
 
@@ -330,7 +368,7 @@ Previous version **1.16.0** (shipped with playbook 2.3.0). New since 1.15.0:
 - **6 cores or fewer** (one cache domain, no E-cores): Auto gives the game every core and the device layout gives no device a core of its own. On a tester's i5-10400F the old mask cost 6% of the 1% low in CS2. 8 cores and more work as in 1.15.0. Setting `AutoMask` auto | on | off (`--auto-mask`), `--auto on|off|status` for scripted measurements.
 - Check page (one measured run), crash memory of the GPU overclock, own load per thread, shorter texts in Settings.
 
-Test builds are encrypted and live in a private repository that only the developer and invited testers can see. 401 automated tests run against a simulated Windows (`cargo test`, see [Tests](#tests)), including fuzz tests of every parser of outside data and a key-rotation drill. Hardware coverage is narrow: please report your CPU, Windows build and before/after numbers in the issues.
+Test builds are encrypted and live in a private repository that only the developer and invited testers can see. 466 automated tests run against a simulated Windows (`cargo test`, see [Tests](#tests)), including fuzz tests of every parser of outside data and a key-rotation drill. Hardware coverage is narrow: please report your CPU, Windows build and before/after numbers in the issues.
 
 ## Build from source
 
@@ -350,19 +388,21 @@ core/                Rust crate dos_core: all the logic; a static library for th
   src/auto           Auto, Dynamic Top-5, burst guard, tuner, HUD, the Check page's statistics
   src/etw            kernel traces: DPC/ISR, frames, wait probe, Check trace, Thread map trace
   src/system         store, updater, autostart, boot guard, legacy import, system changes, devices, maintenance
-  src/gpu            GPU overclock (NVIDIA, AMD) and its profiles
+  src/gpu            GPU overclock (NVIDIA, AMD) and its profiles; NVIDIA driver settings (nv_drs.rs)
   src/ffi            the C ABI for the app (header app/src/dos_core.h): the long-lived objects, start-up, command line,
                      single instance, update hand-over
-  res/               embedded into the exe: lang/ (en.json, ru.json, tables.json, threads.ini), ru.native.json
+  res/               embedded into the exe: lang/ (en.json, ru.json, tables.json, threads.ini), ru.native.json,
+                     nvidia/settings.json (the NVIDIA driver catalog)
   tests/             integration tests (parity_gaps.rs), signature test samples (data/sigsample)
-threadmap/           Rust crate threadmap: the Thread map logic (graph, history, layout), linked into dos_core (threadmap.h)
+threadmap/           Rust crate threadmap: the Thread map logic (graph, history, layout), linked into dos_core (threadmap.h);
+                     the Thread map page is not in the window since 2.0.0
 app/                 the window: C++20, Dear ImGui + DirectX 11 + Win32; no logic, everything that decides or changes
                      something is a call into the core
   src/               shell (main, window chrome, sidebar, theme, widgets, tray, error popup, charts, bridge to the core)
   src/pages/         one file per page
   src/app.rc         icon, manifest, embedded fonts
   third_party/imgui  Dear ImGui 1.92.9b (vendored, with its LICENSE.txt)
-  res/               app.ico, app.manifest (administrator, per-monitor DPI v2), Fonts/ (Inter, JetBrains Mono)
+  res/               app.ico, app.manifest (administrator, per-monitor DPI v2), Fonts/ (Golos Text, Inter, JetBrains Mono)
 tools/sync-lang.sh   refreshes core/res/lang from the C# source
 build.sh             the whole build
 LICENSE
@@ -407,11 +447,11 @@ embedded into the exe).
 ### Tests
 
 ```
-cd core && cargo test --locked --features testsupport   # 344 unit tests + 4 integration tests (tests/parity_gaps.rs)
+cd core && cargo test --locked --features testsupport   # 438 tests: unit tests and tests/parity_gaps.rs
 cd threadmap && cargo test --locked                     # 28 tests
 ```
 
-401 tests on Linux. A Windows build of the tests runs 364 core tests (6 of them only exist on Windows). The logic runs
+466 tests on Linux (2.1.0). A Windows build of the tests runs the core tests too (a few exist only on Windows). The logic runs
 against a fake Windows, so nothing on the PC is changed. On GitHub, `tests.yml` runs these tests on Ubuntu (area G of
 `tests/run-all.py`) and on windows-latest.
 
@@ -424,7 +464,7 @@ build-provenance attestation and an attested SPDX SBOM (`tools/make-sbom-native.
 the build tools). Check any copy with the GitHub CLI:
 
 ```
-gh attestation verify DomainOS-Toolbox-1.17.4.exe -R 6kane1/DomainOS
+gh attestation verify DomainOS-Toolbox-2.1.0.exe -R 6kane1/DomainOS
 ```
 
 ## Compatibility with the C# Toolbox
@@ -455,7 +495,7 @@ folder (`Domain-OS-<version>.apbx`; an existing file is never overwritten) and o
   `HKLM\SOFTWARE\Domain OS\Toolbox` (administrators only).
 - **Window preferences** (language, position, charts, watchlist, mask choices): `HKCU\Software\DomainScheduler`.
 - Autostart: Task Scheduler task `DomainScheduler`.
-- **Settings → Factory reset** removes all of the above.
+- **Parameters → Factory reset** removes all of the above.
 
 Versions before 1.15.0 Test 1.3 kept their data in `%LOCALAPPDATA%\DomainScheduler`, which any program of your
 account can change. At start the program takes those files over once — only entries it could have written itself (a
@@ -510,8 +550,8 @@ carries it, so until then a leaked key could sign a fake feed. To shorten that w
 
 1. Pin a short notice in Discord **02・news** and **08・changelog**, open a GitHub security advisory in
    6kane1/DomainOS and put a banner on the website: which key id leaked, since when, and what to do.
-2. What users do: update Toolbox at once (Update on the home page), or, until the fixed version is out, turn off
-   *Check for updates* in Settings and install nothing offered by Toolbox; the website and GitHub Releases (verify
+2. What users do: update Toolbox at once (Update in Parameters), or, until the fixed version is out, turn off
+   *Check for updates* in Parameters and install nothing offered by Toolbox; the website and GitHub Releases (verify
    with `gh attestation verify`) stay the trusted source.
 3. Publish the fixed Toolbox (signed with the backup key) as soon as it is built, and say so in the same places.
 4. Afterwards: in the changelog, name the revoked key id and the new key ids, and what happened.
@@ -547,7 +587,7 @@ Windows is a trademark of Microsoft; this project ships no part of Windows.
 
 **Test build 2.1.0-test47** (06.12.2026, dock 0.6.1-test45): the tray closes at once on a click outside it (owner: "after a long delay"). While the tray is open a low-level mouse hook (installed only then, removed when it closes, on the dock's key thread) sees each button press; a press outside the tray panel that is not on a menu, not on the dock and not on the program whose menu is open closes the tray immediately. dock.log names each right click on a tray icon (program, icon version, click message, window) for the elevated-program cases.
 
-**Test build 2.1.0-test48** (06.12.2026, dock 0.6.1-test46): the tray works like Windows' own notification area (owner: "Telegram Desktop no longer opens its tray menu; copy the default tray 1 to 1"). A click on an icon sends the program exactly Explorer's messages (down, up, NIN_SELECT / WM_CONTEXTMENU, double click; version-4 anchor point) after allowing it to come to the front, and nothing else: no watching, moving or taking back of the program's menu any more (the menu watcher moved Qt menus and gave the focus back to the tray, which closed them). After a right click the tray only ignores losing the focus to the program for 1.5 s; it closes on the next click outside the dock's own windows (the click still reaches the program's menu: the tray only hides) or when another window comes forward.
+**Test build 2.1.0-test48** (06.12.2026, dock 0.6.1-test46): the tray works like Windows' own notification area (owner: "a messenger's desktop app no longer opens its tray menu; copy the default tray 1 to 1"). A click on an icon sends the program exactly Explorer's messages (down, up, NIN_SELECT / WM_CONTEXTMENU, double click; version-4 anchor point) after allowing it to come to the front, and nothing else: no watching, moving or taking back of the program's menu any more (the menu watcher moved Qt menus and gave the focus back to the tray, which closed them). After a right click the tray only ignores losing the focus to the program for 1.5 s; it closes on the next click outside the dock's own windows (the click still reaches the program's menu: the tray only hides) or when another window comes forward.
 
 **Test build 2.1.0-test49** (06.12.2026): autostart check. The logon task (playbook `DomainScheduler-Task.xml`: group Users, highest available rights, `--autostart`, no time limit, normal priority; Toolbox keeps it and creates its own per-user task only on a PC without one) starts Toolbox elevated at sign-in, often before Explorer's taskbar exists: the first NIM_ADD failed and the "taskbar created" broadcast, the signal to add again, never reached the elevated window. Toolbox now lets that broadcast through (`ChangeWindowMessageFilterEx`), deletes a stale icon before adding, and retries every 2 s for up to 3 minutes while the taskbar is not there; the same covers an Explorer restart. The rest of the autostart was checked and stays: per-session instance lock (`Local\\`), a hidden start into the tray, the Domain OS check exits quietly on a PC without Domain OS or after Undo, the instance waits for the old one after an update.
 
@@ -633,7 +673,7 @@ Windows is a trademark of Microsoft; this project ships no part of Windows.
 - Smoother Start frames: a frame used to redraw and hand Windows the whole monitor with the dim. Now the dim is its own plain window that Windows fades by itself (one alpha), and Start's window covers only the band where its parts can be. Under Wine a frame went from about 90 ms to about 50 ms (software drawing; a real PC is much faster). Frames are paced by the screen refresh (DwmFlush), so a 144 or 165 Hz monitor gets that many.
 - Faster: the open / close timeline runs 1.5x (about 0.45 s).
 - Typing right after opening: Start takes the keyboard before its first frame, and keys are drawn at the next screen refresh (one frame for fast typing, not one per key).
-- Long names: a Store app's package id ("TelegramMessengerLLP.TelegramDesktop") shows as "Telegram Desktop"; every column header is cut to its column with an ellipsis.
+- Long names: a Store app's package id ("Publisher.AppName") shows as the app's display name; every column header is cut to its column with an ellipsis.
 - The log tells how long opening took and the frames' average and longest time ("start: open took", "start: frames").
 
 **Test build 2.1.0-test64** (07.12.2026, dock 0.6.1-test62), the owner's list after test63.
