@@ -86,9 +86,21 @@ Args& Args::Null(const char* key)
 
 json::Value Get(const char* name, const Args& a) { return TakeVal(dos_get(name, a.Json().c_str())); }
 
-json::Value Do(const char* name, const Args& a) { return TakeVal(dos_do(name, a.Json().c_str())); }
+static uint64_t g_edits = 0;
 
-uint64_t Start(const char* name, const Args& a) { return dos_start(name, a.Json().c_str()); }
+uint64_t Edits() { return g_edits; }
+
+json::Value Do(const char* name, const Args& a)
+{
+	g_edits++;
+	return TakeVal(dos_do(name, a.Json().c_str()));
+}
+
+uint64_t Start(const char* name, const Args& a)
+{
+	if (std::string_view(name) != "get") g_edits++;
+	return dos_start(name, a.Json().c_str());
+}
 
 std::string Fmt(const char* en, std::initializer_list<FmtArg> args)
 {

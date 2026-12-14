@@ -24,6 +24,7 @@
 //!   enumeration matters (C# enumerates in insertion order).
 //! - [`app_log`]: `AppLog::add(msg)`, `warn`, `error`, `add_sev(msg, Sev)`, `tail(n)`, `clear()`, `flush()`,
 //!   `version()`, `on_error_added(f)`, `describe(&err)`, `describe_panic(payload)`; hooks `NOW_HOOK`, `PATH_HOOK`.
+//! - [`file`]: `write_atomic`, `read_json` (missing, locked, damaged and good are different answers).
 //! - [`flags`]: `Flags::open(key)`, `set(key, open)`, `refuse(key, action)`, the key constants.
 //! - [`settings`]: trait `ISettingsBackend` (try_get / set / delete / names), `MemorySettingsBackend`,
 //!   `Settings::{get, get_or, get_bool, get_bool_or, get_int, set, set_bool, reset, language, watch, set_watch,
@@ -39,6 +40,7 @@
 
 pub mod app_log;
 pub mod ci;
+pub mod file;
 pub mod flags;
 pub mod fmt;
 pub mod hooks;

@@ -130,6 +130,8 @@ pub struct FakeState {
     pub timer_sets: i32,
     pub timer_releases: i32,
     pub process_lists: i32,
+    /// readings of the threads of every process
+    pub thread_lists: i32,
 }
 
 impl FakeState {
@@ -204,6 +206,7 @@ impl FakeNative {
                 timer_sets: 0,
                 timer_releases: 0,
                 process_lists: 0,
+                thread_lists: 0,
             }),
         }
     }
@@ -516,7 +519,8 @@ impl INative for FakeNative {
 
     fn threads_by_pid(&self) -> IndexMap<u32, Vec<u32>> {
         // GroupBy(Pid) in first-seen order, only for known processes, the TIDs in ascending order.
-        let s = self.lock();
+        let mut s = self.lock();
+        s.thread_lists += 1;
         let mut d: IndexMap<u32, Vec<u32>> = IndexMap::new();
         for (tid, t) in &s.threads {
             d.entry(t.pid).or_default().push(*tid);

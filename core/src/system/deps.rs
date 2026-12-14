@@ -33,12 +33,25 @@ pub static SESSION_IMPORT: Hook<ImportFn> = Hook::new();
 pub static GPU_IMPORT: Hook<ImportFn> = Hook::new();
 /// `Tables.Merge(new Tables.Data(), text)` (tables.json): Err when the text is refused.
 pub static TABLES_CHECK: Hook<dyn Fn(&str) -> Result<(), String> + Send + Sync> = Hook::new();
-/// `IrqAuto.RevertExtras()` (part of "Restore all devices"; errors are swallowed by the caller).
+/// `IrqAuto.RevertExtras()` (part of "Restore all devices"): Err names what could not be put back (it stays in its
+/// backup).
 pub static IRQ_AUTO_REVERT_EXTRAS: Hook<dyn Fn() -> Result<(), String> + Send + Sync> = Hook::new();
 /// `GamePower.Restore()`: a log line ("" for nothing), Err = the exception message.
 pub static GAME_POWER_RESTORE: Hook<dyn Fn() -> Result<String, String> + Send + Sync> = Hook::new();
 /// `DefenderGameExclusion.RemoveAll()`: a log line ("" for nothing), Err = the exception message.
 pub static DEFENDER_REMOVE_ALL: Hook<dyn Fn() -> Result<String, String> + Send + Sync> = Hook::new();
+
+/// Tests: whether a game runs now.
+pub static GAME_RUNNING: Hook<dyn Fn() -> bool + Send + Sync> = Hook::new();
+
+/// A game runs now: the one Auto works on, or a known one. False without a window and an engine (--revert-devices,
+/// --uninstall: Undo and Safe Mode must go through).
+pub fn game_running() -> bool {
+    if let Some(h) = GAME_RUNNING.get() {
+        return h();
+    }
+    crate::ffi::app::hub().map(|h| h.auto.game_pid() != 0 || h.running_game().0 != 0).unwrap_or(false)
+}
 
 /// The file names of the other areas' state files (the same constants as in C#).
 pub mod names {

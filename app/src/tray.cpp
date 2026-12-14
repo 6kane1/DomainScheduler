@@ -108,10 +108,19 @@ bool Tray::Handle(UINT msg, WPARAM wp, LPARAM lp)
 	if (msg != WM_APP_TRAY) return false;
 	switch ((UINT)lp)
 	{
+	// Windows sends UP, DBLCLK, UP for a double click: the panel of the first UP goes, the second UP opens none.
 	case WM_LBUTTONDBLCLK:
+		skipUp_ = true;
+		traypanel::Hide();
 		if (open_) open_();
 		break;
 	case WM_LBUTTONUP:
+		if (skipUp_)
+		{
+			skipUp_ = false;
+			break;
+		}
+		[[fallthrough]];
 	case WM_RBUTTONUP:
 		Menu();
 		break;

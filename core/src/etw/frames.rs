@@ -25,8 +25,8 @@ pub trait IFrameSource: Send + Sync {
 
 const SESSION_NAME: &str = "DomainScheduler-Frames";
 const PRESENT_START: u16 = 42;
-/// A minute of frames at up to ~660 FPS for the home chart (1.14.0; was 20000).
-const KEEP: usize = 40000;
+/// A minute of frames at up to 1000 FPS.
+const KEEP: usize = 60_000;
 
 struct Session {
     generation: u64,
@@ -42,6 +42,8 @@ pub(crate) struct Inner {
     gate: Mutex<State>,
     pid: AtomicU32,
     available: AtomicBool,
+    /// `start` found administrator rights: a session may be tried.
+    elevated: AtomicBool,
     error: Mutex<String>,
     /// the session generation the trace thread / flusher belong to (0 = none)
     current: AtomicU64,
@@ -69,6 +71,7 @@ impl EtwFrames {
                 gate: Mutex::new(State { frames: VecDeque::new(), session: None }),
                 pid: AtomicU32::new(0),
                 available: AtomicBool::new(false),
+                elevated: AtomicBool::new(false),
                 error: Mutex::new(String::new()),
                 current: AtomicU64::new(0),
                 next_gen: AtomicU64::new(1),
@@ -82,6 +85,7 @@ impl EtwFrames {
         if !is_elevated() {
             *lock(&self.inner.error) = L::t("no administrator rights").to_string();
         } else {
+            self.inner.elevated.store(true, Ordering::SeqCst);
             self.inner.available.store(true, Ordering::SeqCst);
         }
     }
@@ -89,7 +93,10 @@ impl EtwFrames {
     fn open(&self, st: &mut State, pid: u32) {
         self.close(st);
         match self.try_open(st, pid) {
-            Ok(()) => {}
+            Ok(()) => {
+                lock(&self.inner.error).clear();
+                self.inner.available.store(true, Ordering::SeqCst);
+            }
             Err(msg) => {
                 *lock(&self.inner.error) = msg;
                 self.inner.available.store(false, Ordering::SeqCst);
@@ -179,6 +186,7 @@ impl EtwFrames {
             let mut st = lock(&self.inner.gate);
             self.close(&mut st);
         }
+        self.inner.elevated.store(false, Ordering::SeqCst);
         self.inner.available.store(false, Ordering::SeqCst);
     }
 
@@ -203,12 +211,15 @@ impl IFrameSource for EtwFrames {
 
     fn watch(&self, pid: u32) {
         let mut st = lock(&self.inner.gate);
-        if pid != self.inner.pid.load(Ordering::SeqCst) || (pid != 0 && st.session.is_none()) {
+        // One refused session (all 64 in use, no resources) must not end the measuring until Toolbox restarts: the next
+        // game tries again.
+        let next = pid != self.inner.pid.load(Ordering::SeqCst);
+        if next || (pid != 0 && st.session.is_none() && self.available()) {
             self.inner.pid.store(pid, Ordering::SeqCst);
             st.frames.clear();
             if pid == 0 {
                 self.close(&mut st);
-            } else if self.available() {
+            } else if self.inner.elevated.load(Ordering::SeqCst) {
                 self.open(&mut st, pid);
             }
         }
@@ -307,6 +318,23 @@ impl EtwFrames {
 mod tests {
     use super::*;
     use crate::base::time::{Kind, TimeSpan};
+
+    /// Where no session can start (Linux, Wine): the first game fails, the next one tries again.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_refused_session_is_tried_again_at_the_next_game() {
+        let f = EtwFrames::new();
+        f.inner.elevated.store(true, Ordering::SeqCst);
+        f.inner.available.store(true, Ordering::SeqCst);
+        f.watch(100);
+        assert!(!f.available() && !f.error().is_empty());
+        lock(&f.inner.error).clear();
+        f.watch(100); // the same game: not tried every tick
+        assert!(f.error().is_empty());
+        f.watch(0);
+        f.watch(200);
+        assert!(!f.error().is_empty(), "the next game tries the session again");
+    }
 
     #[test]
     fn intervals_and_times_use_the_kept_frames() {

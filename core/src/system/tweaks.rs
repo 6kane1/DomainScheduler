@@ -272,6 +272,24 @@ pub enum TweakState {
 }
 
 static REG: RwLock<Option<Arc<dyn IRegStore>>> = RwLock::new(None);
+/// Tests: the pointer values handed to Windows (threshold 1, threshold 2, speed).
+pub static MOUSE_HOOK: Hook<dyn Fn([i32; 3]) + Send + Sync> = Hook::new();
+
+fn set_mouse(v: [i32; 3]) {
+    if let Some(h) = MOUSE_HOOK.get() {
+        h(v);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETMOUSE};
+        let mut v = v;
+        // SAFETY: SPI_SETMOUSE reads an array of three integers.
+        if unsafe { SystemParametersInfoW(SPI_SETMOUSE, 0, v.as_mut_ptr() as *mut core::ffi::c_void, SPIF_SENDCHANGE) } == 0 {
+            AppLog::add_sev(L::t("Pointer acceleration: the change works after the next sign-in (Windows did not take it now)"), Sev::Warn);
+        }
+    }
+}
 pub static BACKUP_PATH_HOOK: Hook<dyn Fn() -> PathBuf + Send + Sync> = Hook::new();
 
 const CDM: &str = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
@@ -428,7 +446,7 @@ fn build() -> Vec<Tweak> {
             "wu-feature",
             n("Windows Update"),
             n("Stay on this Windows release"),
-            n("Windows Update offers only updates for the Windows 11 release this PC runs now; the next feature release is not installed by itself."),
+            n("Windows Update offers only updates of one Windows 11 release: 26H2 on the builds 26200 (25H2) and 26300 (26H2), elsewhere the release this PC runs now. Later feature releases are not installed by themselves."),
             n("A feature update reinstalls Windows components and can undo settings and reinstall removed apps. You choose when to move on."),
             n("You get new Windows features only after switching this off. Security updates keep coming."),
             vec![
@@ -719,7 +737,10 @@ impl Tweaks {
     /// backup and is tried again at the next start. Returns lines for the log.
     pub fn revert_retired() -> Vec<String> {
         let mut log = Vec::new();
-        let backup = Self::load_backup();
+        let backup = match Self::load_backup() {
+            Ok(b) => b,
+            Err(e) => return vec![e],
+        };
         for t in Self::retired().iter().filter(|t| backup.contains_key(&t.id)) {
             log.push(match Self::revert(t) {
                 None => lf!("A removed protection switch ({0}) was put back to your previous values; restart Windows", t.id.as_str()),
@@ -761,15 +782,14 @@ impl Tweaks {
 
     // ---- backup: the values a change replaced, kept until the change is reverted ----------------------------
 
-    fn load_backup() -> Backup {
-        let r = (|| -> Option<Backup> {
-            let p = Self::backup_path().ok()?;
-            if !p.is_file() {
-                return None;
-            }
-            parse_backup(&read_all_text(&p).ok()?).ok()?
-        })();
-        r.unwrap_or_default()
+    /// Err: the file is there and cannot be read. The values in it are the only originals, so nothing is changed then.
+    fn load_backup() -> Result<Backup, String> {
+        let p = Self::backup_path()?;
+        if !p.is_file() {
+            return Ok(Backup::new());
+        }
+        let bad = |e: String| super::util::unreadable(Self::BACKUP_NAME, &e);
+        Ok(parse_backup(&read_all_text(&p).map_err(|e| bad(e.to_string()))?).map_err(bad)?.unwrap_or_default())
     }
 
     /// Whether a saved value may be written back for this change (pure): the change's own value name (the caller only
@@ -867,7 +887,8 @@ impl Tweaks {
     }
 
     pub fn has_backup(t: &Tweak) -> bool {
-        Self::load_backup().contains_key(&t.id)
+        // unreadable: whether there is one is not known, and it must not look as if there were none
+        Self::load_backup().map(|b| b.contains_key(&t.id)).unwrap_or(true)
     }
 
     fn denied_or(e: RegError) -> String {
@@ -882,7 +903,7 @@ impl Tweaks {
                 return Ok(Some(pre));
             }
             let reg = Self::reg();
-            let mut backup = Self::load_backup();
+            let mut backup = Self::load_backup().map_err(RegError::new)?;
             if !backup.contains_key(&t.id) {
                 // "\0" marks "there was no value" (an empty string is a real value).
                 let mut vals = IndexMap::new();
@@ -908,6 +929,7 @@ impl Tweaks {
                     failed.push(if c.if_key_exists { c.path.rsplit('\\').next().unwrap_or("").to_string() } else { c.name.clone() });
                 }
             }
+            Self::take_effect(t);
             Ok(if failed.is_empty() { None } else { Some(lf!("Windows refused: {0}", failed.join(", "))) })
         })();
         r.unwrap_or_else(|e| Some(Self::denied_or(e)))
@@ -917,7 +939,7 @@ impl Tweaks {
     pub fn revert(t: &Tweak) -> Option<String> {
         let r = (|| -> Result<(), RegError> {
             let reg = Self::reg();
-            let mut backup = Self::load_backup();
+            let mut backup = Self::load_backup().map_err(RegError::new)?;
             let saved: Option<IndexMap<String, Option<String>>> = backup.get(&t.id).cloned().flatten();
             let retired = Self::is_retired(t);
             for c in Self::present(t)? {
@@ -962,9 +984,50 @@ impl Tweaks {
             if backup.shift_remove(&t.id).is_some() {
                 Self::save_backup(&backup)?;
             }
+            Self::take_effect(t);
             Ok(())
         })();
         r.err().map(Self::denied_or)
+    }
+
+    /// Windows reads the pointer values only at sign-in: they are handed to it now (SPI_SETMOUSE), so the switch works at
+    /// once.
+    fn take_effect(t: &Tweak) {
+        if t.id != "mouse-accel" {
+            return;
+        }
+        let reg = Self::reg();
+        let v: Vec<Option<i32>> = ["MouseThreshold1", "MouseThreshold2", "MouseSpeed"]
+            .iter()
+            .map(|n| reg.get("HKCU", r"Control Panel\Mouse", n).ok().flatten().and_then(|s| s.trim().parse().ok()))
+            .collect();
+        let [Some(t1), Some(t2), Some(speed)] = v[..] else { return };
+        set_mouse([t1, t2, speed]);
+    }
+
+    /// The factory reset: every change this program switched on goes back to what was there before. A change that was
+    /// already on before Toolbox touched it (the playbook sets some of the same values) is left as it is. Lines for the
+    /// log; false: the backup file must stay.
+    pub fn revert_all() -> (Vec<String>, bool) {
+        let backup = match Self::load_backup() {
+            Ok(b) => b,
+            Err(e) => return (vec![e], false),
+        };
+        let (mut lines, mut ok) = (Vec::new(), true);
+        for t in Self::catalog().iter().chain(Self::withdrawn()).filter(|t| backup.contains_key(&t.id)) {
+            let saved = backup.get(&t.id).cloned().flatten().unwrap_or_default();
+            if !saved.is_empty() && t.changes.iter().all(|c| saved.get(&Self::id(c)).map(|v| v.as_deref().is_some_and(|v| ci::eq(v, &c.on))).unwrap_or(c.if_key_exists)) {
+                continue;
+            }
+            match Self::revert(t) {
+                None => lines.push(lf!("{0}: off, the previous values are back", L::t(&t.title))),
+                Some(e) => {
+                    ok = false;
+                    lines.push(format!("{}: {}", L::t(&t.title), e));
+                }
+            }
+        }
+        (lines, ok)
     }
 }
 
@@ -1074,6 +1137,38 @@ mod tests {
         let writes = e.reg.writes();
         assert!(Tweaks::revert_retired().is_empty()); // nothing left to do
         assert_eq!(writes, e.reg.writes());
+    }
+
+    /// 2.1.1-test7: the pointer values work at once, on and off.
+    #[test]
+    fn pointer_acceleration_is_handed_to_windows_at_once() {
+        let e = Env::new("backup.json");
+        let seen: Arc<Mutex<Vec<[i32; 3]>>> = Default::default();
+        let s2 = seen.clone();
+        MOUSE_HOOK.set(Some(Arc::new(move |v| lock(&s2).push(v))));
+        for (n, v) in [("MouseSpeed", "1"), ("MouseThreshold1", "6"), ("MouseThreshold2", "10")] {
+            e.set("HKCU", r"Control Panel\Mouse", n, "sz", v);
+        }
+        let t = find(Tweaks::catalog(), "mouse-accel");
+        assert_eq!(None, Tweaks::apply(t));
+        assert_eq!(None, Tweaks::revert(t));
+        assert_eq!(None, Tweaks::apply(find(Tweaks::catalog(), "game-dvr"))); // another change: not touched
+        MOUSE_HOOK.set(None);
+        assert_eq!(vec![[0, 0, 0], [6, 10, 1]], *lock(&seen));
+    }
+
+    /// 2.1.1-test7: a backup that cannot be read is never "no backup": nothing is written, the file stays.
+    #[test]
+    fn an_unreadable_backup_stops_every_change() {
+        let e = Env::new("backup.json");
+        std::fs::create_dir_all(&e.dir).unwrap();
+        std::fs::write(e.dir.join("backup.json"), "{ broken").unwrap();
+        let t = find(Tweaks::catalog(), "game-dvr");
+        assert!(Tweaks::apply(t).unwrap().contains(Tweaks::BACKUP_NAME));
+        assert!(Tweaks::revert(t).is_some() && Tweaks::has_backup(t));
+        assert_eq!((1, false), { let (l, ok) = Tweaks::revert_all(); (l.len(), ok) });
+        assert_eq!(0, e.reg.writes());
+        assert_eq!("{ broken", std::fs::read_to_string(e.dir.join("backup.json")).unwrap());
     }
 
     /// SystemToolsTests.StayOnThisReleaseUsesTheRunningRelease

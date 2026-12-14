@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "confirm.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "theme.h"
@@ -194,8 +195,13 @@ bool Button(std::string_view label, const ButtonStyle& s);
 bool ButtonCustom(const char* id, ImVec2 contentDip, const ButtonStyle& s, const std::function<void(ImRect inner, bool hovered)>& content);
 /// Ui.Btn.
 bool Btn(std::string_view label, float minWidth = 96.0f);
-/// Ui.ConfirmBtn: the first click arms it ("Click again to confirm", amber) for 4 s; the second runs it.
-bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s = BtnStyle());
+/// Ui.ConfirmBtn: the first click arms it ("Click again: <label>", amber) for 4 s; the second runs it (not the second half
+/// of a double click). `target` = what it acts on when the label does not say it: another target is asked about anew.
+bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s = BtnStyle(), std::string_view target = {});
+/// The same question for a control with its own look (the delete icons).
+ConfirmState& Confirming(ImGuiID key);
+/// A question stands somewhere (the lab answers it).
+bool ConfirmPending();
 
 // ---------------------------------------------------------------- small widgets
 /// Ui.Pill.

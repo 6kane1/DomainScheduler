@@ -340,7 +340,8 @@ impl EtwIrq {
         by.into_iter().collect()
     }
 
-    /// Tests: driver load addresses without Windows.
+    /// Where each driver is loaded. What was known about a routine belongs to the old addresses (a graphics driver that
+    /// restarted lies elsewhere) and is forgotten.
     pub fn set_drivers(&self, drivers: Vec<(u64, String)>) {
         *self.inner.drivers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(drivers);
         lock(&self.inner.gate).gpu_routine.clear();
@@ -403,7 +404,7 @@ impl EtwIrq {
     // ---- latency watchdog ---------------------------------------------------------------------------------------
 
     fn load_drivers(&self) {
-        *self.inner.drivers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(drivers());
+        self.set_drivers(drivers());
     }
 
     /// Long DPCs/ISRs since the last call, per driver: (driver, >=0.5 ms, >=1 ms, longest ms), longest first.

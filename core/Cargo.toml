@@ -1,6 +1,6 @@
 [package]
 name = "dos_core"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Domain OS Toolbox logic (Rust core of the native Toolbox)"
 license-file = "../LICENSE"
@@ -23,6 +23,9 @@ threadmap = { path = "../threadmap" }
 [features]
 # Test helpers (native::fake::FakeNative, topo::synth, base::hooks::static_hooks) for integration tests outside the crate.
 testsupport = []
+# lab/winelab.sh only: DOS_LAB_STATE names the state folder. Wine has no Windows owners, so the real folder is refused there
+# and nothing would be saved. Never in a build that leaves this machine.
+lab = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

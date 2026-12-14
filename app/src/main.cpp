@@ -1,10 +1,11 @@
 // Program.cs + the window part of App.xaml.cs: the Win32 window with our own chrome, Direct3D 11 + Dear ImGui,
-// the tray, the error popup and the on-demand render loop. Start-up logic (single instance, switches, the long-lived
+// the tray and the on-demand render loop. Start-up logic (single instance, switches, the long-lived
 // objects) is the core's (dos_app_start). Owner: app shell.
 //
 // Rendering is on demand: the loop blocks in MsgWaitForMultipleObjects until input, a timer a widget asked for
 // (app::WakeIn), the Show event or a change of the core's state version; nothing is drawn while the window is
-// hidden in the tray or minimized.
+// hidden in the tray or minimized. Direct3D, the fonts and ImGui itself exist only from the first show until some
+// minutes after the window was hidden (Toolbox starts in the tray at logon and mostly stays there).
 //
 // Like the C# app (RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly) the window never uses the graphics
 // card: Direct3D 11 runs on WARP, the software rasterizer. Only when WARP cannot be created the hardware device is
@@ -30,7 +31,9 @@
 #include "app.h"
 #include "chrome.h"
 #include "core.h"
-#include "error_popup.h"
+#include "fit.h"
+#include "im_error.h"
+#include "lab_smoke.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -43,8 +46,6 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 void DrawLock(HWND hwnd);   // lock.cpp (2.1.0-test38)
-void StartWinKeyRelay();   // winkey_relay.cpp (2.1.0-test43)
-void StartTrayRelay();   // tray_relay.cpp (2.1.0-test52)
 
 namespace {
 
@@ -56,6 +57,13 @@ ID3D11DeviceContext* g_ctx = nullptr;
 IDXGISwapChain* g_swap = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 bool g_warp = false;
+bool g_ui = false;                // the drawing side exists: ImGui, its fonts, Direct3D
+double g_hiddenAt = 0;            // since when the window is in the tray
+double g_inputAt = -100;          // the last input of the user
+#ifndef DOS_KEEP_UI
+#define DOS_KEEP_UI 300
+#endif
+constexpr double kKeepUi = DOS_KEEP_UI;   // seconds the drawing side outlives a hidden window
 bool g_quit = false;
 bool g_inSizeMove = false;
 int g_frames = 0;                 // frames still to draw (ImGui settles hover / layout over a couple of frames)
@@ -63,7 +71,6 @@ double g_wakeAt = 0;              // app::Now() of the earliest WakeIn, 0 = none
 LARGE_INTEGER g_freq{}, g_t0{};
 std::unique_ptr<Shell> g_shell;
 std::unique_ptr<Tray> g_tray;
-std::unique_ptr<ErrorPopup> g_errors;
 
 void CreateRtv()
 {
@@ -134,6 +141,12 @@ bool CreateDevice()
 void Cleanup()
 {
 	ReleaseRtv();
+	if (g_ctx)
+	{
+		// the flip model gives the window free only when the context lets go of the old swap chain
+		g_ctx->ClearState();
+		g_ctx->Flush();
+	}
 	if (g_swap) g_swap->Release();
 	if (g_ctx) g_ctx->Release();
 	if (g_dev) g_dev->Release();
@@ -144,9 +157,69 @@ void Cleanup()
 
 static bool g_locked = false;   // 2.1.0-test38: not Domain OS, the lock screen only (lock.cpp)
 
+bool UiUp()
+{
+	if (g_ui) return true;
+	if (!CreateDevice())
+	{
+		Cleanup();
+		return false;
+	}
+	static bool told = false;
+	if (!g_warp && !told) core::Log("UI: software rendering (WARP) is not available, the graphics card draws the window", core::Sev::Warn);
+	told = true;
+	IMGUI_CHECKVERSION();
+	ImGui::CreateContext();
+	imerror::Install();
+	ImGui_ImplWin32_Init(g_hwnd);
+	ImGui_ImplDX11_Init(g_dev, g_ctx);
+	ui::ApplyTheme();
+	g_ui = true;
+	return true;
+}
+
+void UiDown()
+{
+	if (!g_ui) return;
+	g_ui = false;
+	ImGui_ImplDX11_Shutdown();
+	ImGui_ImplWin32_Shutdown();
+	ImGui::DestroyContext();
+	Cleanup();
+}
+
+/// The graphics device is gone (a driver update or reset on the hardware fallback): a new one, the rest of the window
+/// stays. ImGui uploads its textures again by itself.
+void DeviceLost()
+{
+	core::Log("UI: the graphics device was lost and is created again", core::Sev::Warn);
+	ImGui_ImplDX11_Shutdown();
+	Cleanup();
+	if (CreateDevice()) ImGui_ImplDX11_Init(g_dev, g_ctx);
+	else
+	{
+		// no device now: the next show or a frame a second later tries again
+		Cleanup();
+		ImGui_ImplWin32_Shutdown();
+		ImGui::DestroyContext();
+		g_ui = false;
+	}
+}
+
 void Render()
 {
-	if (!g_dev || !g_rtv) return;
+	if (!g_ui && !UiUp())
+	{
+		app::WakeIn(1000);
+		return;
+	}
+	if (g_dev->GetDeviceRemovedReason() != S_OK)
+	{
+		DeviceLost();
+		app::WakeIn(16);
+		return;
+	}
+	if (!g_rtv) return;
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
 	ImGui::NewFrame();
@@ -157,22 +230,9 @@ void Render()
 	g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
 	g_ctx->ClearRenderTargetView(g_rtv, clear);
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-	g_swap->Present(1, 0);
+	if (FAILED(g_swap->Present(1, 0))) app::WakeIn(16);   // a lost device: seen at the next frame
 	// A text box keeps its caret blinking (the WPF caret blinks too).
 	if (ImGui::GetIO().WantTextInput) app::WakeIn(530);
-}
-
-// Domain Dock (runs without elevation) asks Toolbox to show itself on the dock page. Windows keeps an unelevated program
-// from sending messages to an elevated window, so Toolbox lets exactly these through: this one registered message and
-// WM_CLOSE / WM_SYSCOMMAND (close, minimize, restore from the dock). "--page dock" on the command line does the same.
-static UINT g_openMsg = 0;
-static bool ArgPageDock()
-{
-	int n = 0; bool dock = false;
-	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &n);
-	for (int i = 1; argv && i + 1 < n; i++) if (!_wcsicmp(argv[i], L"--page") && !_wcsicmp(argv[i + 1], L"dock")) dock = true;
-	if (argv) LocalFree(argv);
-	return dock;
 }
 
 std::string ArgsJson()
@@ -192,10 +252,17 @@ std::string ArgsJson()
 void OnCore()
 {
 	if (!g_shell) return;
-	g_shell->OnCoreChanged();
+	bool seen = app::OnScreen();
+	if (seen) g_shell->OnCoreChanged();   // in the tray nothing shows them; they are read when the window comes back
 	json::Value errs = core::TakeJson(dos_log_take_errors());
+	static bool told = false;   // one notice until the window was looked at
+	if (seen) told = false;
 	for (const auto& e : errs.Arr())
-		if (g_errors) g_errors->OnError(ErrorPopup::Entry{e["t"].Str(), e["msg"].Str()});
+	{
+		g_shell->AddError(e["t"].Str(), e["msg"].Str());
+		if (!seen && !told && g_tray) g_tray->Notice(L::T("An error happened. Open Toolbox to read it."));
+		told = told || !seen;
+	}
 	json::Value notes = core::TakeJson(dos_tray_take());
 	for (const auto& n : notes.Arr())
 	{
@@ -212,85 +279,9 @@ float WindowScale(HWND h)
 	return d ? d / 96.0f : 1.0f;
 }
 
-// Every program's tray window is asked to add its icon again: top-level windows by the broadcast, message-only windows
-// (GearUP, the NVIDIA tray of NVDisplay.Container) one by one, since no broadcast reaches them. Explorer's are left out.
-static void AskTrayWindows()
-{
-	UINT tc = RegisterWindowMessageW(L"TaskbarCreated");
-	PostMessageW(HWND_BROADCAST, tc, 0, 0);
-	DWORD exPid = 0; if (HWND sh = GetShellWindow()) GetWindowThreadProcessId(sh, &exPid);
-	for (HWND t = nullptr; (t = FindWindowExW(HWND_MESSAGE, t, nullptr, nullptr)) != nullptr; )
-	{
-		DWORD p = 0; GetWindowThreadProcessId(t, &p);
-		if (p && p != exPid && p != GetCurrentProcessId()) PostMessageW(t, tc, 0, 0);
-	}
-}
-constexpr UINT_PTR kTrayAgainTimer = 79;
-constexpr UINT_PTR kTrayHostTimer = 77;
-static HWND g_lastTrayHost = nullptr;
-static int g_trayHostTicks = 0;
-static void CheckTrayHost()
-{
-	HWND h = FindWindowW(L"Shell_TrayWnd", L"DomainDockTrayHost");
-	if (h && h != g_lastTrayHost)
-	{
-		// 2.1.0-test56 (owner: "the NVIDIA panel is missing from the tray again"): the dock's own request reaches elevated
-		// and system programs only through Toolbox, and Toolbox may start after the dock; so here message-only windows
-		// are asked too, and once more 15 s later for programs that were still starting
-		AskTrayWindows();
-		SetTimer(g_hwnd, kTrayAgainTimer, 15000, nullptr);
-		core::Log("Domain Dock tray found: programs running as administrator or system are asked to add their icons again", core::Sev::Info);
-	}
-	g_lastTrayHost = h;
-}
-
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-	if (msg == WM_TIMER && wp == kTrayAgainTimer) { KillTimer(hwnd, kTrayAgainTimer); AskTrayWindows(); return 0; }
-	if (msg == WM_TIMER && wp == kTrayHostTimer)
-	{
-		CheckTrayHost();
-		if (++g_trayHostTicks == 100) SetTimer(hwnd, kTrayHostTimer, 30000, nullptr);   // after 5 minutes: twice a minute
-		return 0;
-	}
 	if (g_tray && g_tray->Handle(msg, wp, lp)) return 0;
-	if (g_openMsg && msg == g_openMsg && wp == 5)
-	{
-		// 2.1.0-test54: Domain Dock asks the tray programs whose tray window is message-only (GearUP, NVIDIA) to add their
-		// icons again; the dock cannot post to elevated or system ones, Toolbox (elevated) can
-		AskTrayWindows();
-		return 1;
-	}
-	if (g_openMsg && msg == g_openMsg && wp == 4)
-	{
-		// 2.1.0-test52 (dock audit 22): a click on the dock icon of an elevated window that is in front: Windows does not let
-		// the unelevated dock minimize it, Toolbox does (a visible top-level window only, nothing else)
-		HWND t = (HWND)lp;
-		if (IsWindow(t) && IsWindowVisible(t) && GetAncestor(t, GA_ROOT) == t && !IsIconic(t)) ShowWindowAsync(t, SW_MINIMIZE);
-		return 1;
-	}
-	if (g_openMsg && msg == g_openMsg && wp == 3)
-	{
-		// 2.1.0-test52: Domain Dock's tray learned an icon of an elevated program from a change only (its version and
-		// click message unknown): that one window is asked to add its icon again ("taskbar created" for it alone)
-		HWND t = (HWND)lp;
-		if (IsWindow(t)) PostMessageW(t, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
-		return 1;
-	}
-	if (g_openMsg && msg == g_openMsg && wp == 2)
-	{
-		// Domain Dock's tray asks: programs running as administrator (GearUP...) do not hear its "taskbar created"
-		// request (Windows blocks it from an unelevated program); Toolbox is elevated, so it passes the request on
-		PostMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
-		return 1;
-	}
-	if (g_openMsg && msg == g_openMsg)
-	{
-		app::ShowWindow();
-		if (wp == 1 && g_shell) g_shell->OpenDockPage();   // the Domain Dock page
-		SetForegroundWindow(hwnd);
-		return 1;
-	}
 	switch (msg)
 	{
 	case WM_NCCALCSIZE:
@@ -310,16 +301,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		auto* mm = (MINMAXINFO*)lp;
 		ImVec2 mn = g_shell ? g_shell->MinSizeDip() : g_locked ? ImVec2(760, 460) : ImVec2(1180, 700);
 		float s = WindowScale(hwnd);
-		mm->ptMinTrackSize.x = (LONG)std::lround(mn.x * s);
-		mm->ptMinTrackSize.y = (LONG)std::lround(mn.y * s);
+		fit::Box work = app::WorkArea(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+		mm->ptMinTrackSize.x = fit::Min((int)std::lround(mn.x * s), work.W());
+		mm->ptMinTrackSize.y = fit::Min((int)std::lround(mn.y * s), work.H());
 		return 0;
 	}
 	case WM_DPICHANGED:
 	{
 		ui::SetDpi(HIWORD(wp) / 96.0f);
-		ui::ScaleStyle();
+		if (g_ui) ui::ScaleStyle();
 		const RECT* r = (const RECT*)lp;
-		SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+		fit::Box work = app::WorkArea(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST));
+		int w = std::min<int>(r->right - r->left, work.W()), h = std::min<int>(r->bottom - r->top, work.H());
+		SetWindowPos(hwnd, nullptr, r->left, r->top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 		g_frames = 3;
 		return 0;
 	}
@@ -327,8 +321,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (g_swap && wp != SIZE_MINIMIZED)
 		{
 			ReleaseRtv();
-			g_swap->ResizeBuffers(0, (UINT)LOWORD(lp), (UINT)HIWORD(lp), DXGI_FORMAT_UNKNOWN, 0);
-			CreateRtv();
+			if (SUCCEEDED(g_swap->ResizeBuffers(0, (UINT)LOWORD(lp), (UINT)HIWORD(lp), DXGI_FORMAT_UNKNOWN, 0))) CreateRtv();
 		}
 		if (g_shell && (wp == SIZE_MINIMIZED || wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED)) g_shell->OnWindowState();
 		g_frames = std::max(g_frames, 2);
@@ -366,14 +359,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		ShowWindow(hwnd, SW_HIDE);
 		if (g_shell) g_shell->OnWindowState();
 		return 0;
+	// The question only: another program may still refuse, and then Toolbox goes on. Everything is put back when Windows
+	// says that the session really ends; what does not fit into its 5 seconds is put back at the next start.
 	case WM_QUERYENDSESSION:
-		app::ExitApp();   // SessionEnding
 		return TRUE;
 	case WM_ENDSESSION:
-		if (wp) g_quit = true;
+		if (wp)
+		{
+			if (g_shell) g_shell->SaveGeometry();
+			app::ExitApp();
+			g_quit = true;
+		}
 		return 0;
 	case WM_MOUSEWHEEL:
 	{
+		if (!g_ui) return 0;
 		// The WPF ScrollViewer moves 48 DIP per notch (3 lines of 16); ImGui moves 5 lines of its font: scale it.
 		float notch = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
 		float fontPx = ui::FontPx(ui::Face::Ui, ui::FsBody);
@@ -404,6 +404,14 @@ bool IsInput(UINT m)
 namespace app {
 
 HWND Hwnd() { return g_hwnd; }
+
+fit::Box WorkArea(HMONITOR mon)
+{
+	MONITORINFO mi{};
+	mi.cbSize = sizeof mi;
+	if (mon && GetMonitorInfoW(mon, &mi)) return {mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom};
+	return {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
 ID3D11Device* Device() { return g_dev; }
 
 void Redraw()
@@ -596,6 +604,17 @@ static void ShotRaster(ImDrawData* dd, std::vector<float>& fb, int W, int H)
 	}
 }
 
+static void ShotFrame()
+{
+	ImGui::GetIO().DeltaTime = 0.05f;
+	g_shell->PollJobs();
+	g_shell->Refresh();
+	ImGui::NewFrame();
+	g_shell->Draw();
+	ImGui::Render();
+	ShotTextures(ImGui::GetDrawData());
+}
+
 static int ShotMain()
 {
 	int w = EnvInt("DOS_SHOT_W", 1340), h = EnvInt("DOS_SHOT_H", 840);
@@ -606,12 +625,15 @@ static int ShotMain()
 	int show = 1;
 	dos_app_start("[]", &show);
 	ImGui::CreateContext();
+	imerror::Install();
 	ImGuiIO& io = ImGui::GetIO();
 	io.DisplaySize = ImVec2((float)w, (float)h);
 	io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
 	ui::ApplyTheme();
 	g_shell = std::make_unique<Shell>(nullptr);
 	SetTheShell(g_shell.get());
+	// DOS_SMOKE=1 (lab/winelab.sh): every tool is opened and every control clicked, no picture
+	if (getenv("DOS_SMOKE")) return lab::Smoke(*g_shell, ShotFrame);
 	if (const char* a = getenv("DOS_SHOT_SIMPLE")) g_shell->SetSimple(*a == '1', false);
 	if (const char* pg = getenv("DOS_SHOT_PAGE")) g_shell->Show(atoi(pg));
 	if (getenv("DOS_SHOT_AUTO")) { dos_auto_click(); }
@@ -691,8 +713,7 @@ static int ShotMain()
 
 // ================================================================ entry point
 
-void DockRetire();   // shell_dock.cpp (2.1.0-test70: the dock is taken off where an earlier version set it up)
-bool WinRemapStillInEffect();   // winkey_remap.cpp
+void DockRetire();   // dock_retire.cpp
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
 	QueryPerformanceFrequency(&g_freq);
@@ -702,15 +723,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 #endif
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);   // also in app.manifest
 	int show = 1;
-	g_openMsg = RegisterWindowMessageW(L"DomainOS.Toolbox.Open");
 	int rc = dos_app_start(ArgsJson().c_str(), &show);
 	g_locked = rc == -2;   // not Domain OS: the core started nothing
-	if (rc >= 0)
-	{
-		// a second Toolbox started with --page dock: the running one opens the dock page (both elevated: allowed)
-		if (rc == 0 && ArgPageDock()) if (HWND w = FindWindowW(L"DomainOSToolbox", nullptr)) PostMessageW(w, g_openMsg, 1, 0);
-		return rc;
-	}
+	if (rc >= 0) return rc;
 
 	WNDCLASSEXW wc{};
 	wc.cbSize = sizeof wc;
@@ -727,28 +742,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	if (!g_hwnd) return 1;
 	ui::SetDpi(WindowScale(g_hwnd));
 	SetWindowPos(g_hwnd, nullptr, 0, 0, (int)std::lround(1340 * ui::Dpi()), (int)std::lround(840 * ui::Dpi()), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-	if (!CreateDevice())
+	if ((show || g_locked) && !UiUp())
 	{
-		Cleanup();
 		MessageBoxW(nullptr, L"Direct3D 11 is not available.", L"Domain OS Toolbox", MB_OK | MB_ICONERROR);
 		return 1;
 	}
-	if (!g_warp) core::Log("UI: software rendering (WARP) is not available, the graphics card draws the window", core::Sev::Warn);
-
-	IMGUI_CHECKVERSION();
-	ImGui::CreateContext();
-	ImGui_ImplWin32_Init(g_hwnd);
-	ImGui_ImplDX11_Init(g_dev, g_ctx);
-	ui::ApplyTheme();
 
 	if (g_locked)
 	{
 		// the lock screen: no shell, tray, dock update or error popup; a smaller centred window
 		chrome::Dwm(g_hwnd);
-		int lw = (int)std::lround(900 * ui::Dpi()), lh = (int)std::lround(560 * ui::Dpi());
-		RECT wa{};
-		SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-		SetWindowPos(g_hwnd, nullptr, wa.left + (wa.right - wa.left - lw) / 2, wa.top + (wa.bottom - wa.top - lh) / 2, lw, lh, SWP_NOZORDER | SWP_NOACTIVATE);
+		fit::Box at = fit::Centred((int)std::lround(900 * ui::Dpi()), (int)std::lround(560 * ui::Dpi()), app::WorkArea(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY)));
+		SetWindowPos(g_hwnd, nullptr, at.l, at.t, at.W(), at.H(), SWP_NOZORDER | SWP_NOACTIVATE);
 		::ShowWindow(g_hwnd, SW_SHOW);
 		SetForegroundWindow(g_hwnd);
 		g_frames = 2;
@@ -774,36 +779,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 				g_frames--;
 			}
 		}
-		ImGui_ImplDX11_Shutdown();
-		ImGui_ImplWin32_Shutdown();
-		ImGui::DestroyContext();
-		Cleanup();
+		UiDown();
 		if (g_hwnd) DestroyWindow(g_hwnd);
 		return 0;
 	}
 	g_shell = std::make_unique<Shell>(g_hwnd);
 	SetTheShell(g_shell.get());
 	g_shell->OnCreated();
-	ChangeWindowMessageFilterEx(g_hwnd, g_openMsg, MSGFLT_ALLOW, nullptr);
-	ChangeWindowMessageFilterEx(g_hwnd, WM_CLOSE, MSGFLT_ALLOW, nullptr);
-	ChangeWindowMessageFilterEx(g_hwnd, WM_SYSCOMMAND, MSGFLT_ALLOW, nullptr);
-	// 2.1.0-test70: no Domain Dock, so no tray relay for it (tray_relay.cpp stays in the sources)
-	// The dock's tray runs: elevated programs (GearUP) re-add their icons to it. 2.1.0-test41 (owner: "GearUP is gone
-	// from the tray again" after a restart): the dock's tray may come up after Toolbox, and its own request is lost when
-	// Toolbox is not running yet; so Toolbox looks every 3 s for the first 5 minutes (then every 30 s) and asks again
-	// whenever the dock's tray window is new.
-	// The Windows key relay (F24 back into the Windows key) only while the key remapping of the dock era is still in
-	// effect: it is put back by DockRetire, and Windows reads it at start-up, so until the next restart the keys need it.
-	if (WinRemapStillInEffect()) StartWinKeyRelay();
-	SetTimer(g_hwnd, kTrayHostTimer, 3000, nullptr);
-	CheckTrayHost();
-	if (ArgPageDock()) { g_shell->OpenDockPage(); show = 1; }
-	g_errors = std::make_unique<ErrorPopup>(
-		[] { return core::TakeJson(dos_shell_state())["game_running"].Bool(); },
-		[] { return g_hwnd; },
-		[](const std::string& t) { app::TrayNotice(t); });
 	g_tray = std::make_unique<Tray>(g_hwnd, [] { app::ShowWindow(); }, [] { app::ExitApp(); });
-	DockRetire();   // 2.1.0-test70: Domain Dock is out of Toolbox; a dock set up earlier is taken off once (shell_dock.cpp)
+	DockRetire();   // a Domain Dock of an older test build is taken off once (dock_retire.cpp)
 	g_shell->RestoreGeometry();
 	if (show) app::ShowWindow();
 	else g_shell->OnWindowState();
@@ -817,7 +801,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	if (stateEv) { stateIdx = n; handles[n++] = stateEv; }
 	uint64_t version = dos_state_version();
 	g_frames = 2;
-	double lastFrame = -1;
+	double lastFrame = -1, coreAt = -100;
 	bool lastSeen = app::OnScreen();
 	while (!g_quit)
 	{
@@ -836,27 +820,40 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 		}
 		if (g_frames > 0 && seen) timeout = (DWORD)std::max(0.0, std::ceil((lastFrame + 1.0 / 60.0 - now) * 1000.0));
 		else if (!seen && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd)) timeout = std::min<DWORD>(timeout, 500);   // covered: look again twice a second
+		// nothing wakes a hidden window every second: the time to free the drawing side is waited for here
+		if (g_ui && !IsWindowVisible(g_hwnd)) timeout = std::min<DWORD>(timeout, (DWORD)(std::max(0.0, g_hiddenAt + kKeepUi - now) * 1000.0) + 50);
 		DWORD w = MsgWaitForMultipleObjectsEx(n, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 		if (showIdx != (DWORD)-1 && w == WAIT_OBJECT_0 + showIdx) app::ShowWindow();
 		MSG m;
 		while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
 		{
 			if (m.message == WM_QUIT) g_quit = true;
-			if (IsInput(m.message)) g_frames = std::max(g_frames, 3);
+			if (IsInput(m.message))
+			{
+				g_frames = std::max(g_frames, 3);
+				g_inputAt = app::Now();
+			}
 			TranslateMessage(&m);
 			DispatchMessageW(&m);
 		}
 		if (g_quit) break;
 		uint64_t v = dos_state_version();
-		if (v != version)
+		// The core reports every second. While a game runs, a window on the second monitor that nobody uses follows every
+		// 5 seconds: each look is two frames drawn by the processor.
+		now = app::Now();
+		bool idle = app::OnScreen() && now - g_inputAt > 3.0 && now - coreAt < 5.0 && g_shell->GameRuns();
+		if (v != version && !idle)
 		{
 			version = v;
+			coreAt = now;
 			OnCore();
 			g_frames = std::max(g_frames, 2);
 		}
+		bool hidden = !IsWindowVisible(g_hwnd);
+		if (!hidden) g_hiddenAt = now;
+		else if (g_ui && now - g_hiddenAt > kKeepUi) UiDown();
 		g_shell->PollJobs();
 		now = app::Now();
-		g_errors->Poll(now);
 		if (g_wakeAt > 0 && now >= g_wakeAt)
 		{
 			g_wakeAt = 0;
@@ -880,13 +877,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	(void)stateIdx;
 	if (g_shell) g_shell->SaveGeometry();   // App.CleanUp: _window?.SaveGeometry() on every way out
 	g_tray.reset();
-	g_errors.reset();
 	SetTheShell(nullptr);
 	g_shell.reset();
-	ImGui_ImplDX11_Shutdown();
-	ImGui_ImplWin32_Shutdown();
-	ImGui::DestroyContext();
-	Cleanup();
+	UiDown();
 	if (g_hwnd) DestroyWindow(g_hwnd);
 	return 0;
 }

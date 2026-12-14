@@ -1,6 +1,7 @@
 //! The Optimization page (1.17.6-test8): the two optimizers, the games and the profile of the selected game.
 //!
-//! get "opt" {exe?}       -> the whole page state (see `opt`)
+//! get "opt" {exe?}       -> the whole page state (see `opt`). "why" = why a game is not handled, or not fully, as a
+//!                           sentence ("" = nothing to say); "why_kind" = "" | "anticheat" | "denied" | "refused" | "error"
 //! get "opt_programs"     -> {"items": ["name.exe", ...]}: running programs a game can be picked from
 //! do  "opt_sys" {on}     -> the system threads optimizer switch (the page asks for consent before the first on)
 //! do  "opt_sys_program" {exe, on}: one program of the System threads profile
@@ -10,13 +11,15 @@
 //! do  "opt_game_add" {exe} / "opt_game_remove" {exe}
 //! do  "opt_profile_save" {profile}  -> {"ok", "error"}; "opt_profile_reset" {exe}
 //! The game optimizer itself is the Auto switch (`dos_auto_click`).
-//! get "cores"            -> the two core tools of the game: {"sets_on","sets_mask","aff_on","aff_mask","irq","reserved"}
+//! get "cores"            -> the two core tools of the game: {"sets_on","sets_mask","aff_on","aff_mask","irq","reserved"},
+//!                           "waits" = the masks act only while Game threads is on and it is off now; "sets_note" and
+//!                           "aff_note" = what to know about each tool on this processor ("" = nothing)
 //! do  "cores_set" {tool: "sets"|"aff", on, mask} -> {"ok","error"}: stored, applied at the next 2 s pass
 //! start "clean_scan"         -> {"items": [{"id", "bytes", "where"}]}: what each Cleanup tool would free now
 //! start "clean_run" {id}     -> {"ok", "error", "freed", "skipped", "bytes"}: deletes for one tool (never while a game runs)
 
 use super::{b, did, s, task};
-use crate::auto::controller::{AutoController, AutoState};
+use crate::auto::controller::{AutoController, AutoState, WhyKind};
 use crate::auto::games::Games;
 use crate::base::app_log::Sev;
 use crate::base::ci::{self, CiMap, CiMapExt};
@@ -44,6 +47,10 @@ fn cores() -> Value {
     json!({
         "sets_on": Settings::get_bool_or("GameSetsOn", false), "sets_mask": super::hex(or_full(stored("GameSetsMask"))),
         "aff_on": Settings::get_bool_or("GameAffOn", false), "aff_mask": super::hex(or_full(stored("GameAffMask"))),
+        // from the code of CS2 (DomainOps/docs/ida/cs2-threads-tier0.txt); a thread's own sets win over the process' ones
+        "sets_note": if t.hybrid() { L::t("On a processor with P- and E-cores CS2 gives its worker threads their own CPU Sets (read in its code, not measured). The mask moves only the threads without them. Keep every P-core in it.") } else { "" },
+        "aff_note": L::t("CS2 chooses the number of its worker threads when it starts (read in its code, not measured). With fewer cores than it counted on, these threads wait for each other."),
+        "waits": !app::hub().map(|h| h.auto.on()).unwrap_or(false),
         "irq": super::hex(irq & full), "reserved": super::hex(Reservation::reserved() & full), "full": super::hex(full),
     })
 }
@@ -152,16 +159,16 @@ fn prio_names() -> [(&'static str, &'static str); 8] {
 }
 
 /// No High: the engine never sets it (2026-12-04: it was offered here and did nothing).
-fn class_names() -> [(&'static str, &'static str); 4] {
-    [("above", "Above normal"), ("normal", "Normal"), ("below", "Below normal"), ("idle", "Idle")]
+fn class_names() -> [(&'static str, &'static str); 5] {
+    [("", L::t("Do not change")), ("above", "Above normal"), ("normal", "Normal"), ("below", "Below normal"), ("idle", "Idle")]
 }
 
-fn io_names() -> [(&'static str, &'static str); 4] {
-    [("high", "High"), ("normal", "Normal"), ("low", "Low"), ("verylow", "Very low")]
+fn io_names() -> [(&'static str, &'static str); 5] {
+    [("", L::t("Do not change")), ("high", "High"), ("normal", "Normal"), ("low", "Low"), ("verylow", "Very low")]
 }
 
-fn mem_names() -> [(&'static str, &'static str); 5] {
-    [("normal", "Normal"), ("belownormal", "Below normal"), ("medium", "Medium"), ("low", "Low"), ("verylow", "Very low")]
+fn mem_names() -> [(&'static str, &'static str); 6] {
+    [("", L::t("Do not change")), ("normal", "Normal"), ("belownormal", "Below normal"), ("medium", "Medium"), ("low", "Low"), ("verylow", "Very low")]
 }
 
 fn eco_names() -> [(&'static str, &'static str); 3] {
@@ -202,7 +209,9 @@ fn shown_title(r: &ThreadRule) -> String {
 
 fn rules_json(p: &Preset, running: bool) -> Value {
     // How many threads each rule takes now, top-down, the first matching rule wins (as it is applied).
+    // "refused": of these, the threads that do not have the priority of the rule.
     let snap = if running { app::hub().and_then(|h| h.engine.last_snap()) } else { None };
+    let not_in_force = if running { app::hub().map(|h| h.auto.refused_threads()).unwrap_or_default() } else { HashSet::new() };
     let mut taken: HashSet<u32> = HashSet::new();
     let prio = prio_names();
     let mat = match_names();
@@ -210,19 +219,20 @@ fn rules_json(p: &Preset, running: bool) -> Value {
         p.threads
             .iter()
             .map(|r| {
-                let mut hits = -1i64;
+                let (mut hits, mut refused) = (-1i64, 0);
                 if let Some(sn) = &snap {
                     hits = 0;
                     if r.enabled {
                         for row in Engine::filter_tid(Engine::rule_hits(r, &sn.rows), &r.tid) {
                             if taken.insert(row.tid) {
                                 hits += 1;
+                                refused += not_in_force.contains(&row.tid) as i64;
                             }
                         }
                     }
                 }
                 json!({"title": r.title, "shown": shown_title(r), "match": r.match_, "match_label": label(&mat, &r.match_), "pattern": r.pattern,
-                    "prio": r.prio, "prio_label": label(&prio, &r.prio), "boost": r.boost, "ideal": r.ideal, "tid": r.tid, "enabled": r.enabled, "hits": hits})
+                    "prio": r.prio, "prio_label": label(&prio, &r.prio), "boost": r.boost, "ideal": r.ideal, "tid": r.tid, "enabled": r.enabled, "hits": hits, "refused": refused})
             })
             .collect(),
     )
@@ -243,8 +253,11 @@ fn opt(a: &Value) -> Value {
     let state = auto.state();
     let game_on = auto.on();
     let sys_on = h.strict_enabled();
-    let (run_pid, run_exe) = if state == AutoState::Active { (auto.game_pid(), auto.game_exe()) } else { h.running_game() };
-    let working = run_pid != 0 && (game_on || sys_on);
+    let (_, run_exe) = if state == AutoState::Active { (auto.game_pid(), auto.game_exe()) } else { h.running_game() };
+    // "Working" only when the game is really taken: one that runs but is refused by the anti-cheat rules is not.
+    let why = auto.why();
+    let denied = why.as_ref().map(|w| w.0 == WhyKind::Denied).unwrap_or(false);
+    let working = state == AutoState::Active && !denied || h.strict.active();
     let mut sel = s(a, "exe");
     if sel.is_empty() || !games.iter().any(|g| ci::eq(g, &sel)) {
         sel = if !run_exe.is_empty() && games.iter().any(|g| ci::eq(g, &run_exe)) { run_exe.clone() } else { games[0].clone() };
@@ -257,6 +270,7 @@ fn opt(a: &Value) -> Value {
         "game_on": game_on, "sys_on": sys_on, "sys_confirmed": Settings::get_bool(if h.strict_always() { "SysAlwaysConfirmed" } else { "SysThreadsConfirmed" }),
         "eac_on": crate::engine::guard::Guard::eac_allowed(), "vanguard_on": crate::engine::guard::Guard::vanguard_allowed(), "sys_always": h.strict_always(), "sys_active": h.strict.active(), "always_confirmed": Settings::get_bool("SysAlwaysConfirmed"),
         "state": if working { 2 } else if game_on || sys_on { 1 } else { 0 },
+        "why": why.as_ref().map(|w| w.1.as_str()).unwrap_or(""), "why_kind": why.as_ref().map(|w| w.0.key()).unwrap_or(""),
         "running": run_exe, "changed": if state == AutoState::Active { auto.threads_view().len() } else { 0 },
         "games": games.iter().map(|g| json!({"exe": g, "own": Games::is_own(g), "factory": Games::factory(g).is_some(), "running": !run_exe.is_empty() && ci::eq(g, &run_exe)})).collect::<Vec<_>>(),
         "selected": sel,
@@ -278,6 +292,13 @@ fn profile_of(v: &Value) -> Result<Preset, String> {
     if !Games::is_game(&exe) {
         return Err(L::t("This program is not on the game list").to_string());
     }
+    profile_fields(v)
+}
+
+/// The checks of a game profile the editor sends (the process part and every rule), without the game-list check:
+/// also used for the profiles of a settings file (2.1.1-test5, pages::transfer).
+pub(super) fn profile_fields(v: &Value) -> Result<Preset, String> {
+    let exe = s(v, "exe");
     let mut p = Games::blank(&exe);
     p.class = s(v, "class");
     p.io = s(v, "io");
@@ -694,12 +715,15 @@ mod tests {
     fn priorities_and_classes_carry_the_names_windows_uses() {
         let names: Vec<&str> = prio_names().iter().skip(1).map(|p| p.1).collect();
         assert_eq!(names, ["Time critical", "Highest", "Above normal", "Normal", "Below normal", "Lowest", "Idle"]);
-        assert_eq!(class_names().map(|c| c.1), ["Above normal", "Normal", "Below normal", "Idle"]);
+        assert_eq!(class_names().map(|c| c.1)[1..], ["Above normal", "Normal", "Below normal", "Idle"]);
+        // "do not change" is the first choice of the three priorities and passes the check of a saved profile
+        assert!(class_names()[0].0.is_empty() && io_names()[0].0.is_empty() && mem_names()[0].0.is_empty());
+        assert!(profile_fields(&json!({"exe": "game.exe", "class": "", "io": "", "mem": "", "eco": "off", "boost": "", "rules": []})).is_ok());
         // every key the page can send exists in the engine's own tables
         for (k, _) in prio_names().iter().skip(1) {
             assert!(Engine::tprio(k).is_some(), "{k}");
         }
-        assert!(io_names().iter().all(|(k, _)| Engine::iop(k).is_some()) && mem_names().iter().all(|(k, _)| Engine::mem(k).is_some()));
+        assert!(io_names().iter().skip(1).all(|(k, _)| Engine::iop(k).is_some()) && mem_names().iter().skip(1).all(|(k, _)| Engine::mem(k).is_some()));
         assert!(!class_names().iter().any(|(k, _)| *k == "realtime"));
     }
 

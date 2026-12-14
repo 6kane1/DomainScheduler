@@ -297,6 +297,10 @@ mod tests {
         assert!(h.hybrid());
         assert_eq!(24, h.physical_count);
         assert_eq!(0xFFFF_FFFF, h.full_mask());
+        // more than 64 processors: a mask names those of group 0 only, and Windows refuses a bit that does not exist
+        let big: Vec<CpuSet> = (0..96u32).map(|i| CpuSet { id: 256 + i, group: (i / 48) as u16, lp: (i % 48) as u8, core: (i % 48) as u8, ..Default::default() }).collect();
+        let big = TopoBuilder::build(big, &[], "two groups", 96);
+        assert_eq!((2, (1u64 << 48) - 1), (big.groups, big.full_mask()));
     }
 
     /// TopoTests.DetectBigCache

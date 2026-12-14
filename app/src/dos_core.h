@@ -159,8 +159,6 @@ char* dos_tm_status(void);
         "background_count"}
    get "home_chart"      -> ChartTick (call at 4 Hz while chart_wanted and on screen; it notes its own time):
        {"max":[240], "end":[240], "median_ms", "p99_ms"}  (HudMath.Buckets of the last minute, 250 ms buckets)
-   start "devices_optimize" -> BusyTask: Flags devices-write open, IrqAuto.Apply(PlanNow()), InvalidateIrq, every line
-                            logged, "Restart Windows: ..." logged. 0 when done/busy/a game runs.
    start "devices_put_back" -> BusyTask: Devices.RevertAll (+ the home/Devices message). 0 when busy or a game runs.
    do  "self_thread_window" -> SelfThreads.Register(L.N("window")) for the calling (UI) thread (HomeView's
                             constructor; appended by pages A)
@@ -181,18 +179,13 @@ char* dos_tm_status(void);
    do  "mask_toggle"     -> AutoMask flipped as the C# button does, Did(msg); {"msg"}
 
    ---- devices (DevicesPage.cs) ------------------------------------------------------------------------------
-   start "devices_plan"  -> Task: IrqAuto.PlanNow() (kept for "devices_apply_plan"):
-       {"error": text|null, "empty", "in_place", "in_place_text", "flag_open", "has_backup",
-        "confirm_title","confirm_text": the OK/Cancel question, "lines":[PlanLine..]}
    do  "devices_allow"   -> Flags.Set("devices-write", true)
-   start "devices_apply_plan" -> BusyTask: IrqAuto.Apply(the plan of the last devices_plan), lines logged, restart note
    start "devices_restore" {"from":"layout"|"device"} -> BusyTask: Devices.RevertAll, the page's message logged
-   start "devices_list"  -> BusyTask: {"rows":[{"name","msi","pinned": ranges text,"prio": text,"assign":"0x.."}]}
-                            (sorted by name; kept for device_facts / device_write by index)
+   start "devices_list"  -> BusyTask: {"rows":[{"name","msi","pinned": ranges text,"assign":"0x.."}]}
+                            (sorted by name; kept for device_facts by index); "warn": text when a pin is gone ("" = none)
    start "device_facts" {"index"} -> {"index","name","driver","location","boot","restarted",
        "resources":[text..], "mine":"0x..","others":"0x..", "write": 0 allowed / 1 flag closed / 2 game runs /
-       3 storage / 4 no MSI, "write_note": text, "lp_options":[{"key","label"}], "prio_options":[{"key","label"}]}
-   start "device_write" {"index","lp": "" or "n","prio": "" or "1".."3"} -> Devices.Write, message logged
+       3 storage / 4 no MSI, "write_note": text, "lp_options":[{"key","label"}]}
 
    ---- masks (MasksPage.cs) ------------------------------------------------------------------------------------
    get "masks_stored"    -> LoadStored: {"spec","irq","nosmt","nocore0","add":"0x..","drop":"0x.."}
@@ -220,6 +213,20 @@ char* dos_tm_status(void);
        "profiles":[{"name","core","mem","last","at_start","tip","selected"}], "last_header": "P"|"U",
        "selected": name or "", "actions": null or {"at_start","at_start_label","note": text or "","note_warn"}}
    get "gpu_temp"        -> {"value": °C or 0}
+   2.1.1-test2, the NVIDIA undervolt mode (core/src/gpu/undervolt.rs): get "gpu" also has "uv": {"show","available",
+       "why","on","limit","limit_lo","limit_hi","limit_hint","explain","state","safety"}; with "on" the core slider
+       runs 0..+500 and "gpu_apply" writes the core offset + the clock limit only (a profile is refused)
+   2.1.1-test6: in undervolt mode the "mem" slider stays; "gpu_apply" also writes its memory offset (after the lock and
+       the curve; a memory change alone writes only the memory). A slider may have "warn_above" + "warn": the text is
+       shown under it while its value is above warn_above (the memory slider above +1000 MHz)
+   get "gpu_live"        -> {"ok","rev","clock","power","temp","load","lock"} (texts; polled every second while the window
+       is open; "rev" moves when a confirmation or a driver reset changed the mode: read "gpu" again)
+   start "gpu_uv_switch" {"on"} -> on: the slider's offset + the limit written (lock first, pending marker); off: the
+       offset before the mode back, lock removed; result = get "gpu"
+   do  "gpu_uv_limit" {"value"} -> the limit clamped to the card's range (0 = empty: nothing can be applied); {"value"}
+   2.1.1-test3, the V/F curve (core/src/gpu/nv_curve.rs): "uv" also has "seen_max","oc_warn","curve_ok","curve" (text);
+   do "gpu_uv_check" -> {"ask","title"} before the first curve write on a card (the planned curve), else {};
+   do "gpu_uv_confirm" -> the card's plan confirmed; do "gpu_uv_dump" -> vf-curve.txt in the log folder, opened (read only)
    do  "gpu_set" {"key","value"} -> the slider value snapped to its range; {"value","value_text"}
    do  "gpu_select" {"name"} -> selects (or unselects) a profile row
    start "gpu_apply" {"profile": name or null} -> GpuOcApply with the page's values (or the profile's), lines logged,
@@ -234,7 +241,21 @@ char* dos_tm_status(void);
    get "settings"        -> {"sys_presets","home_charts","reapply":"10000","reapply_options":[{"key","label"}],
        "lang","languages":[{"key","label"}], "functions":[{"key","label","hint","value"}] (the Functions toggles in
        order), "flags":[{"key","label","open"}], "watch":[exe..] (sorted), "known":[{"key","label"}],
-       "check_updates"}
+       "check_updates", "undo_import": a backup of an import exists, "undo_import_day": "yyyy-MM-dd" of it}
+   start "get" {"name","args"} -> the answer of get name args, read off the calling thread
+   get "tool_states"     -> the list of tools: {"cores": get "cores","programs","snapshots","startup_on",
+       "reserve":{"now","pending"},"journal","journal_warn"}
+   ---- the settings file (2.1.1-test5, ffi/pages/transfer.rs) -----------------------------------------------------
+   do  "settings_export" -> {"ok","file"} | {"ok": false,"error"}: DomainOS-Toolbox-settings-<date>.dostb in Downloads,
+       Explorer shows it
+   get "settings_text"   -> {"text"}: the same JSON in one line (for the clipboard)
+   do  "settings_import_preview" {"file": full path or "", "text"} -> {"ok","source":{"toolbox","created","cpu","gpu"},
+       "here":{"cpu","gpu"},"skipped":[text..],"sections":[{"key","name","machine","why","note","ticked","changes",
+       "rows":[{"name","was","will"}]}],"changes"} | {"ok": false,"error"}; the checked data waits for the apply
+   do  "settings_import_apply" {"sections":[key..]} -> {"ok","sections"} | {"ok": false,"error"} (backup first; not
+       while a game runs)
+   do  "settings_import_undo" {"later": ""|"keep"|"back"} -> {"ok"} | {"ok": false,"error"} | {"ok": false,"ask": true,
+       "changed":[text..]}: changed again after the import, nothing written, call again with keep or back; do "settings_import_cancel" -> {}
    start "autostart_read" -> {"exists"}
    start "autostart_set" {"value"} -> {"exists"} (message logged)
    do  "setting_toggle" {"key","value"} -> Toggle(): SetBool, Configure, Did(on/off), the follow-up of BgOn/TimerGuard
@@ -242,7 +263,7 @@ char* dos_tm_status(void);
        "watch_set" {"exe","on"} / "flag_set" {"key","open"} / "check_updates" {"value"}
    start "resync"        -> worker: TopoBuilder.Invalidate, InvalidateIrq, Tables.Reload, LoadPresets, Configure,
                             Did("Resynced: ...")
-   do  "factory_reset"   -> revert, Maintenance.FactoryReset, ExitApp (the app quits)
+   do  "factory_reset"   -> revert, Maintenance.FactoryReset, ExitApp (the app quits); {"ok": false,"error"} when refused
 
    ---- updates (UpdateService.cs, UpdatePage.cs, UpdateCard) ----------------------------------------------------
    get "update"          -> {"show_home": the home card is visible, "head","this_text","toolbox": null or

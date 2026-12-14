@@ -14,6 +14,14 @@
 #include <string_view>
 #include <vector>
 
+// The lab build fills freed memory with 0xDD (lab_smoke.cpp): a value read through a reference that outlived its data
+// has no kind any more and ends the program, so the lab finds it at the first read.
+#ifdef DOS_UI_SHOT
+#define DOS_JSON_ALIVE() ((unsigned)k_ <= (unsigned)Kind::Obj ? (void)0 : (fprintf(stderr, "JSON: read after free\n"), fflush(stderr), std::_Exit(4)))
+#else
+#define DOS_JSON_ALIVE() ((void)0)
+#endif
+
 namespace json {
 
 class Value {
@@ -34,22 +42,23 @@ public:
 	bool IsStr() const { return k_ == Kind::Str; }
 	bool IsNum() const { return k_ == Kind::Num; }
 
-	bool Bool(bool def = false) const { return k_ == Kind::Bool ? b_ : (k_ == Kind::Num ? n_ != 0 : def); }
+	bool Bool(bool def = false) const { DOS_JSON_ALIVE(); return k_ == Kind::Bool ? b_ : (k_ == Kind::Num ? n_ != 0 : def); }
 	double Num(double def = 0) const { return k_ == Kind::Num ? n_ : (k_ == Kind::Bool ? (b_ ? 1 : 0) : (k_ == Kind::Str ? Parse(s_, def) : def)); }
 	int Int(int def = 0) const { return k_ == Kind::Num || k_ == Kind::Bool || k_ == Kind::Str ? (int)Num(def) : def; }
 	int64_t I64(int64_t def = 0) const { return k_ == Kind::Num ? (int64_t)n_ : (k_ == Kind::Str ? (int64_t)std::strtoll(s_.c_str(), nullptr, 0) : def); }
 	/// A 64-bit mask: a string ("0x1F" or decimal) or a number.
 	uint64_t U64(uint64_t def = 0) const { return k_ == Kind::Str ? (uint64_t)std::strtoull(s_.c_str(), nullptr, 0) : (k_ == Kind::Num ? (uint64_t)n_ : def); }
-	const std::string& Str() const { static const std::string empty; return k_ == Kind::Str ? s_ : empty; }
+	const std::string& Str() const { DOS_JSON_ALIVE(); static const std::string empty; return k_ == Kind::Str ? s_ : empty; }
 	std::string StrOr(const char* def) const { return k_ == Kind::Str ? s_ : std::string(def); }
 
-	const std::vector<Value>& Arr() const { static const std::vector<Value> empty; return k_ == Kind::Arr ? *a_ : empty; }
+	const std::vector<Value>& Arr() const { DOS_JSON_ALIVE(); static const std::vector<Value> empty; return k_ == Kind::Arr ? *a_ : empty; }
 	const std::map<std::string, Value>& Obj() const { static const std::map<std::string, Value> empty; return k_ == Kind::Obj ? *o_ : empty; }
 	size_t size() const { return k_ == Kind::Arr ? a_->size() : (k_ == Kind::Obj ? o_->size() : 0); }
 	bool Has(const std::string& key) const { return k_ == Kind::Obj && o_->count(key) > 0; }
 
 	const Value& operator[](const std::string& key) const
 	{
+		DOS_JSON_ALIVE();
 		static const Value none;
 		if (k_ != Kind::Obj) return none;
 		auto it = o_->find(key);
@@ -78,6 +87,29 @@ private:
 	std::string s_;
 	std::shared_ptr<std::vector<Value>> a_;
 	std::shared_ptr<std::map<std::string, Value>> o_;
+};
+
+/// What the Kept values of this frame held before they were replaced. The shell empties it when a new frame begins.
+inline std::vector<Value>& Retired()
+{
+	static std::vector<Value> r;
+	return r;
+}
+
+/// Data a page keeps and reloads while it draws: a click in the middle of a frame replaces it, and the rest of the frame
+/// still reads through references taken before (`const json::Value& p = s.d["profile"]`). The old content therefore lives
+/// until the next frame. (2.1.1-test3 and test6 crashed on exactly this.)
+class Kept : public Value {
+public:
+	Kept() = default;
+	Kept(const Kept&) = delete;
+	Kept& operator=(const Kept&) = delete;
+	Kept& operator=(Value v)
+	{
+		Retired().push_back(static_cast<Value&>(*this));
+		static_cast<Value&>(*this) = std::move(v);
+		return *this;
+	}
 };
 
 namespace detail {

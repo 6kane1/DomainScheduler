@@ -36,7 +36,11 @@ impl Topo {
         self.split.get_or_init(|| CoreSplit::detect(self))
     }
 
+    /// Every processor a mask can name: with more than one processor group the ones of group 0.
     pub fn full_mask(&self) -> u64 {
+        if self.groups > 1 {
+            return self.sets.iter().filter(|s| s.group == 0 && s.lp < 64).fold(0, |m, s| m | 1 << s.lp);
+        }
         if self.logical_count >= 64 { u64::MAX } else { (1u64 << self.logical_count) - 1 }
     }
 

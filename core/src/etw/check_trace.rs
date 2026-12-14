@@ -58,7 +58,9 @@ pub type CheckSnapshot = (Vec<i64>, Vec<i64>, i64, i64);
 pub struct CheckTrace {
     inner: Arc<Inner>,
     error: Mutex<String>,
-    lost: Mutex<u32>,
+    /// Lost by each session up to begin(), and by both since then.
+    lost_before: Mutex<(Option<u32>, Option<u32>)>,
+    lost: Mutex<Option<u32>>,
     run: Mutex<Run>,
 }
 
@@ -79,7 +81,8 @@ impl CheckTrace {
                 running: AtomicBool::new(false),
             }),
             error: Mutex::new(String::new()),
-            lost: Mutex::new(0),
+            lost_before: Mutex::new((None, None)),
+            lost: Mutex::new(None),
             run: Mutex::new(Run::default()),
         }
     }
@@ -96,8 +99,8 @@ impl CheckTrace {
         self.inner.running.load(Ordering::SeqCst)
     }
 
-    /// Events lost by the kernel session, read at `end`.
-    pub fn lost(&self) -> u32 {
+    /// Events both sessions lost between `begin` and `end`; None when Windows does not say.
+    pub fn lost(&self) -> Option<u32> {
         *lock(&self.lost)
     }
 
@@ -173,12 +176,13 @@ impl CheckTrace {
             st.first = 0;
             st.last = 0;
         }
+        *lock(&self.lost_before) = (raw::lost(KERNEL_NAME), raw::lost(FRAMES_NAME));
         self.inner.collect.store(true, Ordering::SeqCst);
     }
 
     pub fn end(&self) {
         self.inner.collect.store(false, Ordering::SeqCst);
-        *lock(&self.lost) = raw::lost(KERNEL_NAME);
+        *lock(&self.lost) = lost_since(*lock(&self.lost_before), (raw::lost(KERNEL_NAME), raw::lost(FRAMES_NAME)));
     }
 
     /// A copy of what was collected (the sessions keep running until Dispose).
@@ -224,6 +228,12 @@ impl CheckTrace {
     }
 }
 
+/// (kernel, frames) counters before and after. The frames session is optional: without it only the kernel's count.
+fn lost_since(before: (Option<u32>, Option<u32>), after: (Option<u32>, Option<u32>)) -> Option<u32> {
+    let kernel = after.0?.saturating_sub(before.0?);
+    Some(kernel + after.1.unwrap_or(0).saturating_sub(before.1.unwrap_or(0)))
+}
+
 impl Inner {
     /// One Thread-provider event: opcode, payload length, the payload's first u32 fields, time stamp.
     fn kernel(&self, opcode: u8, len: u16, u: &[u32], ts: i64) {
@@ -234,6 +244,8 @@ impl Inner {
                 // Thread Start / DCStart: ProcessId, TThreadId
                 if len >= 8 && u[0] == self.pid {
                     st.game_tids.insert(u[1]);
+                } else if len >= 8 {
+                    st.game_tids.shift_remove(&u[1]); // the id of an ended game thread, given to another program
                 }
             }
             50 => {
@@ -312,6 +324,24 @@ unsafe extern "system" fn on_frames(record: *mut core::ffi::c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losses_are_counted_for_both_sessions_from_begin() {
+        assert_eq!(Some(5), lost_since((Some(10), Some(1)), (Some(12), Some(4))));
+        assert_eq!(Some(2), lost_since((Some(10), None), (Some(12), None)));
+        assert_eq!(None, lost_since((Some(10), Some(1)), (None, Some(4))), "not known is not none");
+    }
+
+    #[test]
+    fn a_reused_thread_id_is_not_the_game() {
+        let c = CheckTrace::new(100);
+        c.on_thread_for_tests(100, 11);
+        c.on_thread_for_tests(200, 11);
+        c.begin();
+        c.on_ready_for_tests(11, 100);
+        c.on_switch_for_tests(11, 5, 400);
+        assert!(c.snapshot().0.is_empty());
+    }
 
     #[test]
     fn waits_of_the_game_threads_between_begin_and_end() {

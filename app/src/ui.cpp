@@ -10,6 +10,8 @@
 #include <map>
 #include <unordered_map>
 
+#include "lab_smoke.h"
+
 #include "app.h"
 #include "core.h"
 
@@ -969,6 +971,7 @@ bool Button(std::string_view label, const ButtonStyle& s)
 	size_t hash = full.find("##");
 	std::string shown = hash == std::string::npos ? full : full.substr(0, hash);
 	ImGuiID id = ImGui::GetID(full.c_str());
+	LAB_NAMED(id, full);
 	float em = s.fontSize > 0 ? s.fontSize : FsBody;
 	ImVec2 ts = Measure(Face::Ui, s.weight, em, shown);
 	ButtonResult br = ButtonFrame(id, ts, s);
@@ -991,52 +994,39 @@ bool ButtonCustom(const char* id, ImVec2 contentDip, const ButtonStyle& s, const
 
 bool Btn(std::string_view label, float minWidth) { return Button(label, BtnStyle(minWidth)); }
 
-namespace {
-struct Confirm {
-	bool armed = false;
-	double since = 0;
-	int lastFrame = -10;
-};
-std::unordered_map<ImGuiID, Confirm> g_confirm;
+static std::unordered_map<ImGuiID, ConfirmState>& Questions()
+{
+	static std::unordered_map<ImGuiID, ConfirmState> all;
+	return all;
 }
 
-bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s)
+ConfirmState& Confirming(ImGuiID key) { return Questions()[key]; }
+
+bool ConfirmPending()
 {
-	ImGuiID key = ImGui::GetID(id);
-	Confirm& c = g_confirm[key];
-	int frame = ImGui::GetFrameCount();
-	// A button that was not on screen in the last frame is a new one (WPF builds the page again; Unloaded stops
-	// the timer).
-	if (c.lastFrame < frame - 1) c.armed = false;
-	c.lastFrame = frame;
+	for (auto& [id, c] : Questions())
+		if (c.armed && c.lastFrame >= ImGui::GetFrameCount() - 1 && app::Now() - c.since < ConfirmState::Hold) return true;
+	return false;
+}
+
+bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s, std::string_view target)
+{
+	ConfirmState& c = Confirming(ImGui::GetID(id));
 	double now = app::Now();
-	if (c.armed && now - c.since >= 4.0) c.armed = false;   // the 4 s DispatcherTimer: Disarm
-	ButtonStyle look = s;
+	bool armed = c.Armed(now, ImGui::GetFrameCount(), std::string(label) + "|" + std::string(target));
 	std::string text = std::string(label);
-	if (c.armed)
+	if (armed)
 	{
-		text = L::T("Click again to confirm");
-		look.fg = "Warn";
-		look.bg = "WarnSoft";
-		look.line = "Warn";
+		text = L::F("Click again: {0}", {label});
+		s.fg = "Warn";
+		s.bg = "WarnSoft";
+		s.line = "Warn";
 	}
 	text += "##";
 	text += id;
-	bool clicked = Button(text, look);
-	if (!clicked)
-	{
-		if (c.armed) app::WakeIn((int)std::ceil((4.0 - (now - c.since)) * 1000.0) + 10);
-		return false;
-	}
-	if (!c.armed)
-	{
-		c.armed = true;
-		c.since = now;
-		app::WakeIn(4010);
-		return false;
-	}
-	c.armed = false;
-	return true;
+	bool yes = Button(text, s) && c.Click(now);
+	if (c.armed) app::WakeIn((int)std::ceil((ConfirmState::Hold - (now - c.since)) * 1000.0) + 10);
+	return yes;
 }
 
 // ================================================================ small widgets

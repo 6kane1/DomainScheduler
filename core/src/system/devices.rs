@@ -1,11 +1,12 @@
 //! PCI devices and their interrupt affinity (section 7), port of `Devices.cs`. Reading is used by the game mask
-//! (pinned interrupts are kept off the game's cores); writing is a separate, manual operation: backup -> registry ->
-//! device restart -> read-back -> rollback on mismatch. The Auto path never writes.
+//! (pinned interrupts are kept off the game's cores); writing is a separate, manual operation: backup -> boot guard ->
+//! registry -> device restart -> read-back -> rollback on mismatch. Nothing writes a pin by itself.
+//! The registry is reached through `irq_store` only (tests: in memory).
 
 use super::boot_guard::BootGuard;
 use super::deps;
-#[cfg_attr(not(windows), allow(unused_imports))]
-use super::util::{create_parent, from_hex, hex_upper, move_overwrite, parse_stj_date, read_all_text, stj_date, write_all_text};
+use super::irq_store::{irq_store, IIrqStore, IrqValue};
+use super::util::{create_parent, move_overwrite, parse_stj_date, read_all_text, stj_date, write_all_text};
 use crate::base::app_log::{AppLog, Sev};
 use crate::base::ci::{self, CiMap, CiMapExt};
 use crate::base::flags::Flags;
@@ -18,7 +19,7 @@ use crate::lf;
 use crate::topo::reservation::Reservation;
 use indexmap::IndexMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqKind {
@@ -65,12 +66,12 @@ pub static READ_HOOK: Hook<dyn Fn(&str) -> IrqConfig + Send + Sync> = Hook::new(
 pub static STATE_PATH_HOOK: Hook<dyn Fn() -> PathBuf + Send + Sync> = Hook::new();
 
 static WRITE_CALLS: AtomicI32 = AtomicI32::new(0);
+/// A graphics card was restarted by this program: its driver lost the clock values.
+static CARD_RESTARTED: AtomicBool = AtomicBool::new(false);
+static CARD_AT_STOCK: AtomicBool = AtomicBool::new(false);
 
-#[cfg_attr(not(windows), allow(dead_code))]
 const ENUM_ROOT: &str = r"SYSTEM\CurrentControlSet\Enum\";
-#[cfg_attr(not(windows), allow(dead_code))]
 const POLICY_SUB: &str = r"\Device Parameters\Interrupt Management\Affinity Policy";
-#[cfg_attr(not(windows), allow(dead_code))]
 const MSI_SUB: &str = r"\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties";
 const BACKED_UP_NAMES: [&str; 5] = ["AssignmentSetOverride", "DevicePolicy", "DevicePriority", "MSISupported", "MessageNumberLimit"];
 
@@ -148,35 +149,18 @@ fn instance_rx(s: &str) -> bool {
     (1..=32).contains(&p[0].chars().count()) && p[0].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && rest(p[1]) && rest(p[2])
 }
 
-fn dword_enc(enc: &str, lo: i64, hi: i64) -> bool {
-    enc.starts_with("d:") && crate::base::settings::parse_int_leading_sign(&enc[2..]).map(|v| v >= lo && v <= hi).unwrap_or(false)
-}
-
-fn bin_enc(enc: &str, max_bytes: usize) -> bool {
-    enc.starts_with("b:") && enc.len() - 2 <= max_bytes * 2 && (enc.len() - 2) % 2 == 0 && enc[2..].chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// `IrqAuto.ValidIrqValue`: the interrupt values of a device's Affinity Policy / MSI key, each in its registry type.
-fn valid_irq_value(name: &str, enc: &str) -> bool {
-    if enc.is_empty() {
-        return BACKED_UP_NAMES.contains(&name);
-    }
-    match name {
-        "DevicePriority" | "DevicePolicy" | "MSISupported" | "MessageNumberLimit" => dword_enc(enc, i32::MIN as i64, i32::MAX as i64),
-        "AssignmentSetOverride" => bin_enc(enc, 64),
-        _ => false,
-    }
-}
-
 /// `IrqAuto.HasBackup` (irq-auto-backup.json exists; false when the state folder cannot be used).
 pub(crate) fn irq_auto_has_backup() -> bool {
     store_dir().map(|d| d.join(deps::names::IRQ_AUTO_BACKUP).is_file()).unwrap_or(false)
 }
 
-/// The manual device backup: PCI instance -> value name -> "" (absent) / "d:int" / "b:hex". C# Dictionary order.
+/// The manual device backup: PCI instance -> value name -> "" (absent) / "d:int" / "q:number" / "b:hex" (`IrqValue::enc`).
+/// C# Dictionary order.
 #[derive(Default, Clone)]
 struct Backup {
     devices: IndexMap<String, Option<IndexMap<String, Option<String>>>>,
+    /// 2.1.1-test7: the processors this program pinned the device to (what `lost_card_pins` compares with).
+    pins: IndexMap<String, u64>,
 }
 
 fn parse_backup(json: &str) -> Result<Option<Backup>, String> {
@@ -214,6 +198,9 @@ fn parse_backup(json: &str) -> Result<Option<Backup>, String> {
         }
         Some(_) => return Err("The JSON value could not be converted to Dictionary.".into()),
     }
+    if let Some(serde_json::Value::Object(p)) = o.get("Pins") {
+        b.pins = p.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect();
+    }
     Ok(Some(b))
 }
 
@@ -235,6 +222,9 @@ fn backup_json(b: &Backup) -> String {
     // serde_json's map is sorted; the C# file keeps insertion order. Both read the same.
     let mut root = serde_json::Map::new();
     root.insert("Devices".into(), serde_json::Value::Object(devs));
+    if !b.pins.is_empty() {
+        root.insert("Pins".into(), serde_json::Value::Object(b.pins.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect()));
+    }
     serde_json::Value::Object(root).to_string()
 }
 
@@ -277,14 +267,23 @@ impl Devices {
         if let Some(h) = READ_HOOK.get() {
             return h(instance);
         }
-        #[cfg(windows)]
-        {
-            win::read_irq(instance)
+        Self::read_irq_in(&*irq_store(), instance)
+    }
+
+    fn read_irq_in(st: &dyn IIrqStore, instance: &str) -> IrqConfig {
+        let get = |sub: &str, n: &str| st.get("HKLM", &format!("{}{}{}", ENUM_ROOT, instance, sub), n).ok().flatten();
+        let int = |sub: &str, n: &str| match get(sub, n) {
+            Some(IrqValue::Dword(d)) => Some(d as i32),
+            _ => None,
+        };
+        let mut c = IrqConfig { assign: get(POLICY_SUB, "AssignmentSetOverride").and_then(|v| v.mask()), priority: int(POLICY_SUB, "DevicePriority"), ..Default::default() };
+        if let Some(m) = int(MSI_SUB, "MSISupported") {
+            c.msi = m != 0;
         }
-        #[cfg(not(windows))]
-        {
-            IrqConfig::default()
+        if let Some(n) = int(MSI_SUB, "MessageNumberLimit") {
+            c.msg_limit = n;
         }
+        c
     }
 
     /// Devices whose interrupts are pinned to given processors (AssignmentSetOverride != 0).
@@ -372,7 +371,6 @@ impl Devices {
         r.unwrap_or_default()
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn mark_restarted(pdo: &str) {
         let _ = (|| -> Result<(), String> {
             let mut st = Self::read_state();
@@ -428,13 +426,20 @@ impl Devices {
 
     // ---- writing (manual only) -----------------------------------------------------------------------------
 
+    /// 2.1.1-test1: the manual write may delete the device's DevicePriority (pure): only when the backup of its first
+    /// change says the value did not exist then, i.e. an older version of the program wrote it. A value the device
+    /// had before stays.
+    pub fn drop_own_priority(vals: Option<&IndexMap<String, Option<String>>>) -> bool {
+        vals.and_then(|v| v.get("DevicePriority")).is_some_and(|e| e.as_deref().unwrap_or("").is_empty())
+    }
+
     /// One device of the backup may be restored (pure): a PCI instance ID and, for every value, a name and range this
     /// program writes (`IrqAuto.ValidIrqValue`).
     pub fn valid_backup_device(pdo: &str, vals: Option<&IndexMap<String, Option<String>>>) -> bool {
         let Some(vals) = vals else { return false };
         ci::starts_with(pdo, "PCI\\")
             && instance_rx(pdo)
-            && vals.iter().all(|(k, v)| BACKED_UP_NAMES.contains(&k.as_str()) && valid_irq_value(k, v.as_deref().unwrap_or("")))
+            && vals.iter().all(|(k, v)| BACKED_UP_NAMES.contains(&k.as_str()) && crate::etw::IrqAuto::valid_irq_value(k, v.as_deref().unwrap_or("")))
     }
 
     fn clean(b: Option<Backup>, mut dropped: Option<&mut Vec<String>>) -> Backup {
@@ -449,18 +454,29 @@ impl Devices {
         c
     }
 
-    fn load_backup() -> Result<Backup, String> {
+    /// The backup and the entries in it that are not values this program writes. Err: the file is there and cannot be
+    /// read (it is kept, and nothing may be written as if there were no backup).
+    fn load_backup() -> Result<(Backup, Vec<String>), String> {
         let p = Self::backup_path()?;
         if !p.is_file() {
-            return Ok(Backup::default());
+            return Ok((Backup::default(), Vec::new()));
         }
+        let why = |e: String| lf!("the backup {0} cannot be read ({1})", Self::BACKUP_NAME, e);
         let mut dropped = Vec::new();
-        let b = Self::clean(parse_backup(&read_all_text(&p).map_err(|e| e.to_string())?)?, Some(&mut dropped));
-        if !dropped.is_empty() {
-            let first: Vec<&str> = dropped.iter().take(5).map(|s| s.as_str()).collect();
-            AppLog::add_sev(lf!("Device backup: entries that are not values the program writes were ignored: {0}", first.join(", ")), Sev::Warn);
-        }
-        Ok(b)
+        let raw = parse_backup(&read_all_text(&p).map_err(|e| why(e.to_string()))?).map_err(why)?;
+        let pins = raw.as_ref().map(|b| b.pins.clone()).unwrap_or_default();
+        let mut b = Self::clean(raw, Some(&mut dropped));
+        b.pins = pins;
+        Ok((b, dropped))
+    }
+
+    fn save_backup(b: &Backup) -> Result<(), String> {
+        let io = |e: std::io::Error| if e.kind() == std::io::ErrorKind::PermissionDenied { L::t("Access denied: run as administrator").to_string() } else { e.to_string() };
+        let p = Self::backup_path()?;
+        create_parent(&p).map_err(io)?;
+        let tmp = PathBuf::from(format!("{}.tmp", p.display()));
+        write_all_text(&tmp, &backup_json(b)).map_err(io)?;
+        move_overwrite(&tmp, &p).map_err(io)
     }
 
     /// Takes over the manual device backup of an older version: only valid devices; None when none is left.
@@ -497,22 +513,97 @@ impl Devices {
         if Self::is_storage(Some(dev)) {
             return Some(L::t("Storage controllers are never changed: a wrong value there can stop Windows from starting").to_string());
         }
-        // The boot guard's marker first: Windows that does not start fine afterwards gets the backup back.
-        if let Err(e) = BootGuard::mark_pending() {
-            return Some(lf!("Nothing was written: the safety marker could not be saved ({0})", e));
+        match Self::write_in(&*irq_store(), dev, want, restart) {
+            Ok(r) => r,
+            Err(e) => Some(e),
         }
-        #[cfg(windows)]
-        {
-            match win::write(dev, want, restart) {
-                Ok(r) => r,
-                Err(e) => Some(e),
+    }
+
+    fn write_in(st: &dyn IIrqStore, dev: &PciDevice, want: &IrqConfig, restart: bool) -> Result<Option<String>, String> {
+        let (mut bk, dropped) = Self::load_backup()?;
+        if !dropped.is_empty() {
+            // The original of one of them would be lost under our own value: the user puts everything back first.
+            return Err(lf!("Nothing was written: the backup holds entries this version cannot use ({0}). \"Put all back\" first.", dropped.iter().take(5).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        // The original values, kept from the first change.
+        if !bk.devices.contains_key(&dev.pdo) {
+            let mut vals = IndexMap::new();
+            for n in BACKED_UP_NAMES {
+                let e = IrqValue::enc(st.get("HKLM", &Self::key_of(&dev.pdo, n), n)?.as_ref()).and_then(|e| {
+                    if crate::etw::IrqAuto::valid_irq_value(n, &e) { Ok(e) } else { Err(lf!("{0} has a type or size this program cannot put back", n)) }
+                });
+                vals.insert(n.to_string(), Some(e.map_err(|e| lf!("Nothing was written: {0}", e))?));
+            }
+            if !Self::valid_backup_device(&dev.pdo, Some(&vals)) {
+                return Err(lf!("Nothing was written: {0}", lf!("{0} has a type or size this program cannot put back", dev.pdo.as_str())));
+            }
+            bk.devices.insert(dev.pdo.clone(), Some(vals));
+            Self::save_backup(&bk)?;
+        }
+        // The boot guard's marker before the first registry value: Windows that does not start fine afterwards gets the
+        // backup back.
+        BootGuard::mark_pending().map_err(|e| lf!("Nothing was written: the safety marker could not be saved ({0})", e))?;
+        let vals = bk.devices.get(&dev.pdo).cloned().flatten();
+        let mut forget_pin = || {
+            if bk.pins.shift_remove(&dev.pdo).is_some() {
+                let _ = Self::save_backup(&bk);
+            }
+        };
+        if let Err(e) = Self::write_values(st, &dev.pdo, want, Self::drop_own_priority(vals.as_ref())) {
+            forget_pin();
+            return Err(match Self::restore_values(st, &dev.pdo, vals.as_ref()) {
+                Ok(_) => lf!("{0}; the values of the backup were put back", e),
+                Err(e2) => lf!("{0}; the values of the backup could not be put back ({1}): use \"Put all back\"", e, e2),
+            });
+        }
+        let restarted = if restart { Self::restart(st, dev) } else { None };
+        let got = Self::read_irq_in(st, &dev.pdo);
+        if got.assign.unwrap_or(0) != want.assign.unwrap_or(0) || got.msi != want.msi || got.msg_limit != want.msg_limit {
+            forget_pin();
+            Self::restore_values(st, &dev.pdo, vals.as_ref())?;
+            if restart {
+                Self::restart(st, dev);
+            }
+            Self::after_restarts();
+            return Ok(Some(L::t("The values did not stick: the backup was put back").to_string()));
+        }
+        match want.assign.filter(|a| *a != 0) {
+            Some(a) => bk.pins.insert(dev.pdo.clone(), a),
+            None => bk.pins.shift_remove(&dev.pdo),
+        };
+        if let Err(e) = Self::save_backup(&bk) {
+            AppLog::add_sev(lf!("Devices: {0}", e), Sev::Warn);
+        }
+        Self::after_restarts();
+        Ok(restarted)
+    }
+
+    /// The registry key a backed-up value lives in.
+    fn key_of(pdo: &str, name: &str) -> String {
+        format!("{}{}{}", ENUM_ROOT, pdo, if matches!(name, "MSISupported" | "MessageNumberLimit") { MSI_SUB } else { POLICY_SUB })
+    }
+
+    fn write_values(st: &dyn IIrqStore, pdo: &str, want: &IrqConfig, drop_priority: bool) -> Result<(), String> {
+        let set = |n: &str, v: IrqValue| st.set("HKLM", &Self::key_of(pdo, n), n, &v);
+        let del = |n: &str| st.delete("HKLM", &Self::key_of(pdo, n), n);
+        match want.assign.filter(|a| *a != 0) {
+            Some(a) => {
+                set("AssignmentSetOverride", IrqValue::Binary(a.to_le_bytes().to_vec()))?;
+                set("DevicePolicy", IrqValue::Dword(4))?; // IrqPolicySpecifiedProcessors
+            }
+            None => {
+                del("AssignmentSetOverride")?;
+                del("DevicePolicy")?;
             }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (want, restart);
-            Some("Device writes need Windows".into())
+        // 2.1.1-test1: DevicePriority is never written (acpi.sys overwrites it before the vectors are chosen: no effect);
+        // only a value an older version wrote where the device had none is deleted. Undo still puts the backed-up value
+        // back.
+        if drop_priority {
+            del("DevicePriority")?;
         }
+        set("MSISupported", IrqValue::Dword(want.msi as u32))?;
+        if want.msg_limit > 0 { set("MessageNumberLimit", IrqValue::Dword(want.msg_limit as u32)) } else { del("MessageNumberLimit") }
     }
 
     /// A storage controller or disk (never written; see `IrqAuto.IsStorage`).
@@ -520,91 +611,168 @@ impl Devices {
         dev.map(|d| irq_is_storage(&d.class, &d.name, &d.service)).unwrap_or(false)
     }
 
-    /// Puts every backed-up device back and removes the backup (and the boot guard's marker).
+    /// Puts every backed-up device back and removes the backup (and the boot guard's marker). One device that cannot be
+    /// put back does not stop the others: it stays in the backup, the marker stays too, and the text says which.
     pub fn revert_all() -> Option<String> {
+        let mut errors = Vec::new();
         if let Some(h) = deps::IRQ_AUTO_REVERT_EXTRAS.get() {
-            let _ = h();
+            if let Err(e) = h() {
+                errors.push(e);
+            }
         }
-        if !Self::has_backup() {
+        if Self::has_backup() {
+            if let Err(e) = Self::revert_manual(&*irq_store()) {
+                errors.push(e);
+            }
+            Self::after_restarts();
+        }
+        if errors.is_empty() {
             BootGuard::clear();
             return None;
         }
-        let r = (|| -> Result<(), String> {
-            let bk = Self::load_backup()?;
-            let mut devs: CiMap<PciDevice> = CiMap::new();
-            for d in Self::list() {
-                // ToDictionary: a duplicate instance id would throw; SetupAPI lists each device once.
-                if !devs.ci_contains(&d.pdo) {
-                    let k = d.pdo.clone();
-                    devs.ci_insert(&k, d);
-                }
-            }
-            for (pdo, vals) in &bk.devices {
-                Self::restore_values(pdo, vals.as_ref())?;
-                if let Some(d) = devs.ci_get(pdo) {
-                    Self::restart(d);
-                }
-            }
-            std::fs::remove_file(Self::backup_path()?).map_err(|e| e.to_string())?;
-            BootGuard::clear();
-            Ok(())
-        })();
-        r.err()
+        BootGuard::mark_revert_failed();
+        Some(errors.join("; "))
     }
 
-    fn restore_values(pdo: &str, vals: Option<&IndexMap<String, Option<String>>>) -> Result<(), String> {
-        if !Self::valid_backup_device(pdo, vals) {
-            AppLog::add_sev(lf!("Device backup: {0} holds values the program does not write; it was not restored", pdo), Sev::Warn);
-            return Ok(());
+    fn revert_manual(st: &dyn IIrqStore) -> Result<(), String> {
+        let (mut bk, dropped) = Self::load_backup()?;
+        let path = Self::backup_path()?;
+        let mut errors = Vec::new();
+        if !dropped.is_empty() {
+            // Never written back (the backup does not say what to write with administrator rights), never thrown away.
+            let bad = PathBuf::from(format!("{}.bad", path.display()));
+            std::fs::copy(&path, &bad).map_err(|e| e.to_string())?;
+            errors.push(lf!("entries of the backup that are not values the program writes were not put back: {0} (kept in {1})", dropped.iter().take(5).cloned().collect::<Vec<_>>().join(", "), format!("{}.bad", Self::BACKUP_NAME)));
         }
-        #[cfg(windows)]
-        {
-            win::restore_values(pdo, vals.unwrap_or(&IndexMap::new()))
+        let mut devs: CiMap<PciDevice> = CiMap::new();
+        for d in Self::list() {
+            // ToDictionary: a duplicate instance id would throw; SetupAPI lists each device once.
+            if !devs.ci_contains(&d.pdo) {
+                let k = d.pdo.clone();
+                devs.ci_insert(&k, d);
+            }
         }
-        #[cfg(not(windows))]
-        {
-            Ok(())
+        let mut back = Vec::new();
+        for (pdo, vals) in bk.devices.clone() {
+            let name = devs.ci_get(&pdo).map(|d| d.name.clone()).unwrap_or_else(|| pdo.clone());
+            match Self::restore_values(st, &pdo, vals.as_ref()) {
+                Ok(there) => {
+                    bk.devices.shift_remove(&pdo);
+                    bk.pins.shift_remove(&pdo);
+                    if there {
+                        back.push(pdo);
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {}", name, e)),
+            }
+        }
+        // The file first (a device restart can take the screen away), then the restarts.
+        let left = if bk.devices.is_empty() { std::fs::remove_file(&path).map_err(|e| e.to_string()) } else { Self::save_backup(&bk) };
+        if let Err(e) = left {
+            errors.push(e);
+        }
+        for d in back.iter().filter_map(|pdo| devs.ci_get(pdo)) {
+            if let Some(e) = Self::restart(st, d) {
+                AppLog::add(format!("{}: {}", d.name, e));
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
+    /// The values of one device as the backup has them. Ok(false): Windows no longer knows this device (its Enum key is
+    /// gone, for example after the card was replaced): there is nothing to put back.
+    fn restore_values(st: &dyn IIrqStore, pdo: &str, vals: Option<&IndexMap<String, Option<String>>>) -> Result<bool, String> {
+        let Some(vals) = vals.filter(|v| Self::valid_backup_device(pdo, Some(v))) else {
+            return Err(lf!("Device backup: {0} holds values the program does not write; it was not restored", pdo));
+        };
+        if !st.has_key("HKLM", &format!("{}{}", ENUM_ROOT, pdo))? {
+            AppLog::add(lf!("Device backup: {0} is no longer in this PC: nothing to put back", pdo));
+            return Ok(false);
+        }
+        // Every value is tried, the first error is reported.
+        let mut err = None;
+        for n in BACKED_UP_NAMES {
+            let enc = vals.get(n).cloned().flatten().unwrap_or_default();
+            if let Err(e) = st.put("HKLM", &Self::key_of(pdo, n), n, &enc) {
+                err.get_or_insert(e);
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(true),
         }
     }
 
     /// Restarts a device so the interrupt policy takes effect (DIF_PROPERTYCHANGE / DICS_PROPCHANGE).
-    fn restart(dev: &PciDevice) -> Option<String> {
-        #[cfg(windows)]
-        {
-            win::restart(dev)
+    fn restart(st: &dyn IIrqStore, dev: &PciDevice) -> Option<String> {
+        let card = ci::eq(&dev.class, "Display");
+        if card {
+            crate::gpu::tdr::expect_restart(); // the events of our own restart are no driver reset
         }
-        #[cfg(not(windows))]
-        {
-            let _ = dev;
-            None
+        let r = st.restart(dev);
+        if card {
+            CARD_RESTARTED.store(true, Ordering::SeqCst);
+        }
+        if r.is_none() {
+            Self::mark_restarted(&dev.pdo);
+        }
+        r
+    }
+
+    /// Whether a graphics card was restarted since the last call (the window names a lost overclock profile).
+    pub fn take_card_restarted() -> bool {
+        CARD_AT_STOCK.swap(false, Ordering::SeqCst)
+    }
+
+    /// A restarted graphics card is back at stock: the undervolt mode writes its confirmed values again.
+    fn after_restarts() {
+        if CARD_RESTARTED.swap(false, Ordering::SeqCst) {
+            CARD_AT_STOCK.store(true, Ordering::SeqCst);
+            for (line, sev) in crate::gpu::undervolt::Undervolt::after_card_restart() {
+                AppLog::add_sev(line, sev);
+            }
         }
     }
-}
 
-/// `Enc(object)`: "b:HEX" for a binary value, "d:int" for a DWORD, "" for none or anything else.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn enc(v: Option<crate_reg::Value>) -> String {
-    match v {
-        Some(crate_reg::Value::Binary(b)) => format!("b:{}", hex_upper(&b)),
-        Some(crate_reg::Value::Dword(d)) => format!("d:{}", d as i32),
-        _ => String::new(),
+    // ---- a pin that is gone (2.1.1-test7) --------------------------------------------------------------------
+
+    /// Graphics cards whose interrupt pin written by this program is no longer there: (name, the processors it was
+    /// pinned to (0: written by an older version, not known), the processors now). A driver update writes the device's
+    /// keys anew. Read only: nothing is ever pinned again by itself.
+    pub fn lost_card_pins() -> Vec<(String, u64, u64)> {
+        let Ok((bk, _)) = Self::load_backup() else { return Vec::new() };
+        if bk.devices.is_empty() {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        for d in Self::list().into_iter().filter(|d| ci::eq(&d.class, "Display")) {
+            if !bk.devices.keys().any(|k| ci::eq(k, &d.pdo)) {
+                continue;
+            }
+            let want = bk.pins.iter().find(|(k, _)| ci::eq(k, &d.pdo)).map(|(_, m)| *m).unwrap_or(0);
+            let now = Self::read_irq(&d.pdo).assign.unwrap_or(0);
+            if if want != 0 { now != want } else { now == 0 } {
+                v.push((d.name, want, now));
+            }
+        }
+        v
     }
-}
 
-/// The registry value kinds `enc` tells apart (a platform-neutral mirror of `native::reg::RegValue`).
-#[allow(dead_code)]
-mod crate_reg {
-    pub enum Value {
-        Binary(Vec<u8>),
-        Dword(u32),
-        Other,
+    /// The sentence for the window and the journal; None when no pin is missing.
+    pub fn pin_warning() -> Option<String> {
+        let (name, want, now) = Self::lost_card_pins().into_iter().next()?;
+        let text = |m: u64| if m == 0 { L::t("any").to_string() } else { crate::topo::Masks::ranges(m) };
+        Some(if want != 0 {
+            lf!("The interrupt pin of {0} is gone: it was written for processor {1}, now: {2}. A driver update usually resets it. Nothing is written by itself: choose the core and press Write if you want it back.", name, text(want), text(now))
+        } else {
+            lf!("The interrupt pin of {0} is gone. A driver update usually resets it. Nothing is written by itself: choose the core and press Write if you want it back.", name)
+        })
     }
 }
 
 #[cfg(windows)]
-mod win {
+pub(super) mod win {
     use super::*;
-    use crate::native::reg::{error_text, Hive, Key, RegValue};
     use crate::native::win::wide;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 
@@ -616,18 +784,6 @@ mod win {
     const SPDRP_FRIENDLYNAME: u32 = 0xC;
     const SPDRP_LOCATION_INFORMATION: u32 = 0xD;
     const CR_SUCCESS: u32 = 0;
-
-    fn to_value(v: Option<RegValue>) -> Option<crate_reg::Value> {
-        v.map(|v| match v {
-            RegValue::Binary(b) => crate_reg::Value::Binary(b),
-            RegValue::Dword(d) => crate_reg::Value::Dword(d),
-            _ => crate_reg::Value::Other,
-        })
-    }
-
-    fn err(msg: String) -> String {
-        if msg == error_text(5) { L::t("Access denied: run as administrator").to_string() } else { msg }
-    }
 
     fn new_data() -> SP_DEVINFO_DATA {
         let mut d: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
@@ -689,32 +845,6 @@ mod win {
         list
     }
 
-    pub fn read_irq(instance: &str) -> IrqConfig {
-        let mut c = IrqConfig::default();
-        if let Some(k) = Key::open(Hive::LocalMachine, &format!("{}{}{}", ENUM_ROOT, instance, POLICY_SUB), false) {
-            if let Some(RegValue::Binary(b)) = k.get("AssignmentSetOverride") {
-                if !b.is_empty() {
-                    let mut full = [0u8; 8];
-                    let n = b.len().min(8);
-                    full[..n].copy_from_slice(&b[..n]);
-                    c.assign = Some(u64::from_le_bytes(full));
-                }
-            }
-            if let Some(RegValue::Dword(p)) = k.get("DevicePriority") {
-                c.priority = Some(p as i32);
-            }
-        }
-        if let Some(k) = Key::open(Hive::LocalMachine, &format!("{}{}{}", ENUM_ROOT, instance, MSI_SUB), false) {
-            if let Some(RegValue::Dword(m)) = k.get("MSISupported") {
-                c.msi = m != 0;
-            }
-            if let Some(RegValue::Dword(n)) = k.get("MessageNumberLimit") {
-                c.msg_limit = n as i32;
-            }
-        }
-        c
-    }
-
     pub fn resources(dev_inst: u32) -> Vec<IrqResource> {
         let mut list = Vec::new();
         let mut conf: usize = 0;
@@ -746,93 +876,12 @@ mod win {
         list
     }
 
-    fn set_or_delete(k: &Key, name: &str, e: &str) -> Result<(), String> {
-        if let Some(h) = e.strip_prefix("b:") {
-            let b = from_hex(h).ok_or_else(|| "The input is not a valid hex string as it contains a non-hex character.".to_string())?;
-            k.set(name, &RegValue::Binary(b)).map_err(err)
-        } else if let Some(n) = e.strip_prefix("d:") {
-            let v = crate::base::settings::parse_int_integer_style(n).ok_or_else(|| format!("The input string '{}' was not in a correct format.", n))?;
-            k.set(name, &RegValue::Dword(v as u32)).map_err(err)
-        } else {
-            k.delete_value(name, false).map_err(err)
-        }
-    }
-
-    pub fn write(dev: &PciDevice, want: &IrqConfig, restart: bool) -> Result<Option<String>, String> {
-        let pol_path = format!("{}{}{}", ENUM_ROOT, dev.pdo, POLICY_SUB);
-        let msi_path = format!("{}{}{}", ENUM_ROOT, dev.pdo, MSI_SUB);
-        // Backup of the original values (kept from the first change).
-        let mut bk = Devices::load_backup()?;
-        if !bk.devices.contains_key(&dev.pdo) {
-            let pk = Key::open(Hive::LocalMachine, &pol_path, false);
-            let mk = Key::open(Hive::LocalMachine, &msi_path, false);
-            let g = |k: &Option<Key>, n: &str| enc(to_value(k.as_ref().and_then(|k| k.get(n))));
-            let mut vals = IndexMap::new();
-            vals.insert("AssignmentSetOverride".to_string(), Some(g(&pk, "AssignmentSetOverride")));
-            vals.insert("DevicePolicy".to_string(), Some(g(&pk, "DevicePolicy")));
-            vals.insert("DevicePriority".to_string(), Some(g(&pk, "DevicePriority")));
-            vals.insert("MSISupported".to_string(), Some(g(&mk, "MSISupported")));
-            vals.insert("MessageNumberLimit".to_string(), Some(g(&mk, "MessageNumberLimit")));
-            bk.devices.insert(dev.pdo.clone(), Some(vals));
-            // An UnauthorizedAccessException of the file calls is "access denied" too.
-            let io = |e: std::io::Error| err(if e.kind() == std::io::ErrorKind::PermissionDenied { error_text(5) } else { e.to_string() });
-            std::fs::create_dir_all(store_dir()?).map_err(io)?;
-            let p = Devices::backup_path()?;
-            let tmp = PathBuf::from(format!("{}.tmp", p.display()));
-            write_all_text(&tmp, &backup_json(&bk)).map_err(io)?;
-            move_overwrite(&tmp, &p).map_err(io)?;
-        }
-        {
-            let pk = Key::create(Hive::LocalMachine, &pol_path).map_err(err)?;
-            match want.assign.filter(|a| *a != 0) {
-                Some(a) => {
-                    pk.set("AssignmentSetOverride", &RegValue::Binary(a.to_le_bytes().to_vec())).map_err(err)?;
-                    pk.set("DevicePolicy", &RegValue::Dword(4)).map_err(err)?; // IrqPolicySpecifiedProcessors
-                }
-                None => {
-                    pk.delete_value("AssignmentSetOverride", false).map_err(err)?;
-                    pk.delete_value("DevicePolicy", false).map_err(err)?;
-                }
-            }
-            match want.priority {
-                Some(p) => pk.set("DevicePriority", &RegValue::Dword(p as u32)).map_err(err)?,
-                None => pk.delete_value("DevicePriority", false).map_err(err)?,
-            }
-        }
-        {
-            let mk = Key::create(Hive::LocalMachine, &msi_path).map_err(err)?;
-            mk.set("MSISupported", &RegValue::Dword(if want.msi { 1 } else { 0 })).map_err(err)?;
-            if want.msg_limit > 0 {
-                mk.set("MessageNumberLimit", &RegValue::Dword(want.msg_limit as u32)).map_err(err)?;
-            } else {
-                mk.delete_value("MessageNumberLimit", false).map_err(err)?;
-            }
-        }
-        let restarted = if restart { super::win::restart(dev) } else { None };
-        let got = read_irq(&dev.pdo);
-        let same = got.assign.unwrap_or(0) == want.assign.unwrap_or(0) && got.priority == want.priority && got.msi == want.msi && got.msg_limit == want.msg_limit;
-        if !same {
-            let vals = bk.devices.get(&dev.pdo).cloned().flatten();
-            Devices::restore_values(&dev.pdo, vals.as_ref())?;
-            if restart {
-                super::win::restart(dev);
-            }
-            return Ok(Some(L::t("The values did not stick: the backup was put back").to_string()));
-        }
-        Ok(restarted)
-    }
-
-    pub fn restore_values(pdo: &str, vals: &IndexMap<String, Option<String>>) -> Result<(), String> {
-        let get = |n: &str| vals.get(n).cloned().flatten().unwrap_or_default();
-        let pk = Key::create(Hive::LocalMachine, &format!("{}{}{}", ENUM_ROOT, pdo, POLICY_SUB)).map_err(err)?;
-        for n in ["AssignmentSetOverride", "DevicePolicy", "DevicePriority"] {
-            set_or_delete(&pk, n, &get(n))?;
-        }
-        let mk = Key::create(Hive::LocalMachine, &format!("{}{}{}", ENUM_ROOT, pdo, MSI_SUB)).map_err(err)?;
-        for n in ["MSISupported", "MessageNumberLimit"] {
-            set_or_delete(&mk, n, &get(n))?;
-        }
-        Ok(())
+    /// SetupAPI took the request but only a restart of the PC completes it (DI_NEEDREBOOT / DI_NEEDRESTART).
+    fn needs_reboot(set: HDEVINFO, d: &SP_DEVINFO_DATA) -> bool {
+        let mut p: SP_DEVINSTALL_PARAMS_W = unsafe { std::mem::zeroed() };
+        p.cbSize = std::mem::size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
+        // SAFETY: the set and the element of the call before, a zeroed block with its size set.
+        unsafe { SetupDiGetDeviceInstallParamsW(set, d, &mut p) != 0 && (p.Flags as u32 & (DI_NEEDREBOOT as u32 | DI_NEEDRESTART as u32)) != 0 }
     }
 
     pub fn restart(dev: &PciDevice) -> Option<String> {
@@ -858,8 +907,9 @@ mod win {
                 && unsafe { SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &d) } != 0;
             result = if !ok {
                 Some(lf!("The device did not restart (error {0}): the change applies after a reboot", crate::native::win::last_error()))
+            } else if needs_reboot(set, &d) {
+                Some(L::t("Windows asks for a restart of the PC for this device: the change applies after it").to_string())
             } else {
-                Devices::mark_restarted(&dev.pdo);
                 None
             };
             break;
@@ -874,7 +924,9 @@ mod tests {
     use super::*;
     use crate::base::hooks::static_hooks;
     use crate::base::settings::{MemorySettingsBackend, Settings};
+    use crate::base::state_dir::STORE_DIR_HOOK;
     use crate::base::time::Kind;
+    use crate::system::irq_store::{MemIrqStore, IRQ_STORE_HOOK};
     use std::sync::Arc;
 
     /// DevicesTests.PinnedIrqsTakeNonZeroOverrides
@@ -967,6 +1019,198 @@ mod tests {
 
     fn vals(list: &[(&str, &str)]) -> IndexMap<String, Option<String>> {
         list.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+    }
+
+    /// 2.1.1-test1: DevicePriority is never written; the manual write deletes it only when the backup says the device
+    /// had none (an older version wrote it). A value the device had before stays; the backup still restores it.
+    #[test]
+    fn manual_write_drops_only_a_device_priority_the_program_wrote() {
+        assert!(Devices::drop_own_priority(Some(&vals(&[("DevicePolicy", "d:4"), ("DevicePriority", "")]))));
+        let mut null = IndexMap::new();
+        null.insert("DevicePriority".to_string(), None);
+        assert!(Devices::drop_own_priority(Some(&null)));
+        assert!(!Devices::drop_own_priority(Some(&vals(&[("DevicePriority", "d:3")]))));
+        assert!(!Devices::drop_own_priority(Some(&vals(&[("DevicePolicy", "d:4")]))));
+        assert!(!Devices::drop_own_priority(None));
+        // backups that hold a DevicePriority stay valid, so Undo can put the old value back
+        let pdo = r"PCI\VEN_10DE&DEV_2D04&SUBSYS_00000000&REV_A1\4&2f9a8b1&0&0008";
+        assert!(Devices::valid_backup_device(pdo, Some(&vals(&[("DevicePriority", "d:3")]))));
+        assert!(Devices::valid_backup_device(pdo, Some(&vals(&[("DevicePriority", "")]))));
+    }
+
+    const CARD: &str = r"PCI\VEN_10DE&DEV_2D04&SUBSYS_00000000&REV_A1\4&2f9a8b1&0&0008";
+    const USB: &str = r"PCI\VEN_1022&DEV_43F7&SUBSYS_00000000&REV_01\4&11&0&0010";
+
+    /// A PC with a graphics card and a USB controller, its registry in memory, the state folder in %TEMP%.
+    struct Pc {
+        st: Arc<MemIrqStore>,
+        dir: PathBuf,
+        _b: crate::base::settings::BackendGuard,
+        _g: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn dev(pdo: &str) -> PciDevice {
+        let card = pdo == CARD;
+        PciDevice { name: if card { "Card" } else { "USB" }.into(), pdo: pdo.into(), class: if card { "Display" } else { "USB" }.into(), ..Default::default() }
+    }
+    fn pol(pdo: &str) -> String {
+        format!("{}{}{}", ENUM_ROOT, pdo, POLICY_SUB)
+    }
+    fn msi(pdo: &str) -> String {
+        format!("{}{}{}", ENUM_ROOT, pdo, MSI_SUB)
+    }
+    fn pin(lp: u32) -> IrqConfig {
+        IrqConfig { assign: Some(1 << lp), msi: true, ..Default::default() }
+    }
+
+    impl Pc {
+        fn new() -> Pc {
+            let g = static_hooks();
+            let b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+            let _ = Flags::set(Flags::DEVICES_WRITE, true);
+            let dir = std::env::temp_dir().join(format!("ds-irq-{}", super::super::util::guid_n()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let d2 = dir.clone();
+            STORE_DIR_HOOK.set(Some(Arc::new(move || d2.clone())));
+            let st = Arc::new(MemIrqStore::default());
+            for p in [CARD, USB] {
+                st.create_key("HKLM", &format!("{}{}", ENUM_ROOT, p)).unwrap();
+                st.set("HKLM", &msi(p), "MSISupported", &IrqValue::Dword(1)).unwrap();
+            }
+            IRQ_STORE_HOOK.set(Some(st.clone()));
+            LIST_HOOK.set(Some(Arc::new(|| vec![dev(CARD), dev(USB)])));
+            Pc { st, dir, _b: b, _g: g }
+        }
+        fn assign(&self, pdo: &str) -> Option<IrqValue> {
+            self.st.value(&pol(pdo), "AssignmentSetOverride")
+        }
+    }
+
+    impl Drop for Pc {
+        fn drop(&mut self) {
+            STORE_DIR_HOOK.set(None);
+            IRQ_STORE_HOOK.set(None);
+            LIST_HOOK.set(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 2.1.1-test7: the write path as a whole: backup and marker first, the values, the restart, and back to exactly
+    /// what was there, in its own registry type.
+    #[test]
+    fn a_pin_is_written_with_a_backup_and_goes_back_exactly() {
+        let pc = Pc::new();
+        pc.st.set("HKLM", &pol(CARD), "AssignmentSetOverride", &IrqValue::Dword(0x10)).unwrap();
+        pc.st.set("HKLM", &pol(USB), "AssignmentSetOverride", &IrqValue::Qword(0x20)).unwrap();
+        pc.st.set("HKLM", &pol(USB), "DevicePolicy", &IrqValue::Dword(4)).unwrap();
+        assert_eq!((Some(0x10), Some(0x20)), (Devices::read_irq(CARD).assign, Devices::read_irq(USB).assign)); // shown as a pin
+        for p in [CARD, USB] {
+            assert_eq!(None, Devices::write(Some(&dev(p)), &pin(14)));
+            assert_eq!(Some(IrqValue::Binary((1u64 << 14).to_le_bytes().to_vec())), pc.assign(p));
+            assert_eq!(Some(IrqValue::Dword(4)), pc.st.value(&pol(p), "DevicePolicy"));
+        }
+        assert!(BootGuard::load().unwrap().pending);
+        assert_eq!(None, Devices::write(Some(&dev(USB)), &pin(12))); // a second write keeps the first original
+        assert_eq!(None, Devices::revert_all());
+        assert_eq!((Some(IrqValue::Dword(0x10)), Some(IrqValue::Qword(0x20))), (pc.assign(CARD), pc.assign(USB)));
+        assert_eq!((None, Some(IrqValue::Dword(4))), (pc.st.value(&pol(CARD), "DevicePolicy"), pc.st.value(&pol(USB), "DevicePolicy")));
+        let mut r = crate::base::hooks::lock(&pc.st.restarts).clone();
+        r.sort();
+        assert_eq!(vec![USB, USB, USB, CARD, CARD], r); // every write and the undo restart the device once
+        assert!(!Devices::has_backup() && BootGuard::load().is_none());
+    }
+
+    /// 2.1.1-test7: one device that refuses does not stop the others; it stays in the backup with the marker, and the
+    /// next try finishes the job.
+    #[test]
+    fn one_failing_device_does_not_stop_the_undo() {
+        let pc = Pc::new();
+        for p in [CARD, USB] {
+            assert_eq!(None, Devices::write(Some(&dev(p)), &pin(14)));
+        }
+        *crate::base::hooks::lock(&pc.st.denied) = vec![pol(CARD)];
+        let e = Devices::revert_all().unwrap();
+        assert!(e.contains("Card") && e.contains("denied") && !e.contains("USB"), "{}", e);
+        assert!(pc.assign(CARD).is_some() && pc.assign(USB).is_none());
+        assert!(Devices::has_backup() && BootGuard::load().unwrap().pending);
+        crate::base::hooks::lock(&pc.st.denied).clear();
+        assert_eq!(None, Devices::revert_all());
+        assert!(pc.assign(CARD).is_none() && !Devices::has_backup() && BootGuard::load().is_none());
+    }
+
+    /// 2.1.1-test7: a device Windows no longer knows (the card was replaced and its keys cleaned) is dropped from the
+    /// backup; its Enum key is never created again.
+    #[test]
+    fn a_device_that_is_gone_is_dropped_from_the_backup() {
+        let pc = Pc::new();
+        for p in [CARD, USB] {
+            assert_eq!(None, Devices::write(Some(&dev(p)), &pin(14)));
+        }
+        let gone = format!("hklm|{}{}", ENUM_ROOT, CARD).to_lowercase();
+        crate::base::hooks::lock(&pc.st.keys).retain(|k| !k.starts_with(&gone));
+        crate::base::hooks::lock(&pc.st.values).retain(|k, _| !k.0.starts_with(&gone));
+        assert_eq!(None, Devices::revert_all());
+        assert!(pc.assign(USB).is_none() && !Devices::has_backup());
+        assert!(!pc.st.has_key("HKLM", &format!("{}{}", ENUM_ROOT, CARD)).unwrap());
+    }
+
+    /// 2.1.1-test7: a backup that cannot be read, or holds an entry the program does not write, is never "no backup":
+    /// nothing is written over it and nothing is deleted.
+    #[test]
+    fn an_unreadable_device_backup_stops_the_write_and_is_kept() {
+        let pc = Pc::new();
+        std::fs::write(Devices::backup_path().unwrap(), "{ broken").unwrap();
+        assert!(Devices::write(Some(&dev(CARD)), &pin(14)).unwrap().contains(Devices::BACKUP_NAME));
+        assert!(Devices::revert_all().unwrap().contains(Devices::BACKUP_NAME));
+        assert_eq!("{ broken", std::fs::read_to_string(Devices::backup_path().unwrap()).unwrap());
+        assert!(pc.assign(CARD).is_none() && crate::base::hooks::lock(&pc.st.restarts).is_empty());
+        // an entry of another program's making
+        let j = format!(r#"{{"Devices":{{"{}":{{"DevicePolicy":"s:x"}}}}}}"#, CARD.replace('\\', "\\\\"));
+        std::fs::write(Devices::backup_path().unwrap(), &j).unwrap();
+        assert!(Devices::write(Some(&dev(USB)), &pin(14)).unwrap().contains("Nothing was written"));
+        assert!(Devices::revert_all().is_some()); // said once, the file is kept aside
+        assert_eq!(j, std::fs::read_to_string(format!("{}.bad", Devices::backup_path().unwrap().display())).unwrap());
+        assert_eq!(None, Devices::revert_all());
+    }
+
+    /// 2.1.1-test7: a refused value in the middle, a value that does not stick and an original of a type the backup
+    /// cannot hold: the device is as it was.
+    #[test]
+    fn a_failed_write_puts_the_device_back() {
+        let pc = Pc::new();
+        pc.st.set("HKLM", &pol(CARD), "AssignmentSetOverride", &IrqValue::Binary(vec![4])).unwrap();
+        *crate::base::hooks::lock(&pc.st.denied) = vec![msi(CARD)];
+        assert!(Devices::write(Some(&dev(CARD)), &pin(14)).is_some());
+        assert_eq!(Some(IrqValue::Binary(vec![4])), pc.assign(CARD));
+        crate::base::hooks::lock(&pc.st.denied).clear();
+        *crate::base::hooks::lock(&pc.st.drops) = vec!["DevicePolicy".into(), "MessageNumberLimit".into()];
+        let w = IrqConfig { msg_limit: 2, ..pin(14) };
+        assert!(Devices::write(Some(&dev(CARD)), &w).unwrap().contains("did not stick"));
+        assert_eq!(Some(IrqValue::Binary(vec![4])), pc.assign(CARD));
+        pc.st.set("HKLM", &pol(USB), "AssignmentSetOverride", &IrqValue::Other(7)).unwrap();
+        assert!(Devices::write(Some(&dev(USB)), &pin(14)).unwrap().contains("Nothing was written"));
+        assert_eq!(Some(IrqValue::Other(7)), pc.assign(USB));
+    }
+
+    /// 2.1.1-test7: the pin of the graphics card that a driver update took away is named, and nothing is written.
+    #[test]
+    fn a_lost_card_pin_is_only_named() {
+        let pc = Pc::new();
+        assert_eq!(None, Devices::pin_warning());
+        for p in [CARD, USB] {
+            assert_eq!(None, Devices::write(Some(&dev(p)), &pin(14)));
+        }
+        assert_eq!(None, Devices::pin_warning());
+        // the driver update wrote the keys anew, for both devices
+        for p in [CARD, USB] {
+            pc.st.delete("HKLM", &pol(p), "AssignmentSetOverride").unwrap();
+        }
+        let w = Devices::pin_warning().unwrap();
+        assert!(w.contains("Card") && w.contains("14"), "{}", w);
+        assert_eq!(vec![("Card".to_string(), 1 << 14, 0)], Devices::lost_card_pins());
+        assert_eq!(None, pc.assign(CARD));
+        assert_eq!(None, Devices::revert_all());
+        assert_eq!(None, Devices::pin_warning());
     }
 
     /// SecurityTests.DeviceLayoutBackupAcceptsOnlyWhatTheLayoutWrites (the manual device backup part; the IrqAuto

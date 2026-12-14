@@ -3,13 +3,16 @@
 //! A game is a program of the list (setting "Watch", `cs2.exe` by default). Its profile is a [`Preset`]: the process
 //! part (class, I/O priority, memory priority, power saving, priority boost) and the thread rules, top-down, the
 //! first rule that fits a thread wins. A game the program ships a profile for starts with that factory profile;
-//! any other game starts with an empty one. An edited profile is stored in `games.json` in the data folder and marked
-//! "own"; a reset removes the stored copy.
+//! any other game starts with an empty one ("" in the class, the I/O and the memory priority = not changed). An edited
+//! profile is stored in `games.json` in the data folder and marked "own"; a reset removes the stored copy. The file is
+//! written in one step, and one that cannot be read is never taken for "no profiles" and overwritten.
 
+use crate::base::app_log::{AppLog, Sev};
 use crate::base::ci::{self, CiMap, CiMapExt};
 use crate::base::hooks::lock;
 use crate::base::model::{Preset, ThreadRule};
 use crate::base::settings::Settings;
+use crate::lf;
 use crate::system::Store;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -53,9 +56,10 @@ impl Games {
         Some(p)
     }
 
-    /// A game without a factory profile starts with nothing to change (the Windows defaults, no rules).
+    /// A game without a factory profile starts with nothing to change: no rules, and its class, I/O and memory priority
+    /// stay as the game sets them. Only power saving is off, as for every game.
     pub fn blank(exe: &str) -> Preset {
-        Preset { exe: exe.to_string(), class: "normal".into(), io: "normal".into(), mem: "normal".into(), eco: "off".into(), ..Default::default() }
+        Preset { exe: exe.to_string(), class: String::new(), io: String::new(), mem: String::new(), eco: "off".into(), ..Default::default() }
     }
 
     fn path() -> Option<PathBuf> {
@@ -63,29 +67,44 @@ impl Games {
     }
 
     fn stored() -> CiMap<Preset> {
-        let Some(path) = Self::path() else { return CiMap::new() };
+        Self::load().unwrap_or_default()
+    }
+
+    /// The stored profiles. Err: the file is there but cannot be read now (it is asked again, and nothing may be written
+    /// over it meanwhile). A file that is not valid is copied to games.json.bad first and then counts as empty.
+    fn load() -> Result<CiMap<Preset>, String> {
+        let Some(path) = Self::path() else { return Ok(CiMap::new()) };
         let mut c = lock(&CACHE);
         if let Some((p, m)) = c.as_ref() {
             if *p == path {
-                return m.clone();
+                return Ok(m.clone());
             }
         }
         let mut m: CiMap<Preset> = CiMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(root) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-                for v in root.get("games").and_then(|g| g.as_array()).into_iter().flatten() {
-                    if let Some(mut p) = Store::preset_of(v) {
-                        if !p.exe.trim().is_empty() {
-                            p.builtin = false;
-                            let exe = p.exe.clone();
-                            m.ci_insert(&exe, p);
-                        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(lf!("The saved game profiles cannot be read now ({0}): nothing was changed", e.to_string())),
+        };
+        if let Some(bytes) = bytes {
+            let root = serde_json::from_str::<Value>(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}')).ok();
+            match root.as_ref().and_then(|r| r.get("games")).and_then(|g| g.as_array()) {
+                Some(list) => {
+                    for mut p in list.iter().filter_map(Store::preset_of).filter(|p| !p.exe.trim().is_empty()) {
+                        p.builtin = false;
+                        let exe = p.exe.clone();
+                        m.ci_insert(&exe, p);
                     }
+                }
+                None => {
+                    let bad = path.with_extension("json.bad");
+                    std::fs::write(&bad, &bytes).map_err(|e| lf!("The saved game profiles cannot be read now ({0}): nothing was changed", e.to_string()))?;
+                    AppLog::add_sev(lf!("The file with the saved game profiles is damaged. It is kept as {0}; the games have their factory profiles now", bad.to_string_lossy().to_string()), Sev::Warn);
                 }
             }
         }
         *c = Some((path, m.clone()));
-        m
+        Ok(m)
     }
 
     fn write(m: &CiMap<Preset>) -> Result<(), String> {
@@ -94,7 +113,8 @@ impl Games {
         list.sort_by_key(|p| ci::upper(&p.exe));
         let root = json!({"version": 1, "games": list.into_iter().map(Store::preset_value).collect::<Vec<_>>()});
         let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
         *lock(&CACHE) = Some((path, m.clone()));
         Ok(())
     }
@@ -109,6 +129,7 @@ impl Games {
 
     /// Replaces the edited profiles with those of a snapshot; an entry that is not a profile is left out.
     pub fn import(list: &Value) -> Result<(), String> {
+        Self::load()?; // a file that cannot be read now is not replaced
         let mut m: CiMap<Preset> = CiMap::new();
         for v in list.as_array().into_iter().flatten() {
             if let Some(mut p) = Store::preset_of(v) {
@@ -154,7 +175,7 @@ impl Games {
         let mut own = p.clone();
         own.builtin = false;
         own.enabled = true;
-        let mut m = Self::stored();
+        let mut m = Self::load()?;
         let same = Self::factory(&own.exe).map(|mut f| { f.builtin = false; f == own }).unwrap_or(false);
         if same {
             m.ci_remove(&own.exe);
@@ -167,7 +188,7 @@ impl Games {
 
     /// Back to the factory profile (or to an empty one for a game without it).
     pub fn reset(exe: &str) -> Result<(), String> {
-        let mut m = Self::stored();
+        let mut m = Self::load()?;
         if m.ci_remove(exe).is_none() {
             return Ok(());
         }
@@ -178,7 +199,8 @@ impl Games {
     pub fn add(exe: &str) -> Result<String, String> {
         let name = exe.trim().rsplit(['\\', '/']).next().unwrap_or("").trim().to_string();
         let name = if name.is_empty() || ci::lower(&name).ends_with(".exe") { name } else { format!("{name}.exe") };
-        if name.len() < 5 || name.len() > 80 || name.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) {
+        // , ; and + separate the names of the stored list
+        if name.len() < 5 || name.len() > 80 || name.chars().any(|c| c.is_control() || "<>:\"|?*,;+".contains(c)) {
             return Err("not a program name".into());
         }
         let mut list = Self::list();
@@ -261,6 +283,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A damaged file is kept beside the new one, one that cannot be read now is not written over, and no half-written
+    /// file is left.
+    #[test]
+    fn a_damaged_or_unreadable_profile_file_is_never_lost() {
+        let _g = crate::base::hooks::static_hooks();
+        let _b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+        let d = temp("bad");
+        let file = d.join("games.json");
+        for broken in ["{\"version\": 1, \"games\": [{\"exe\": \"cs2.exe\", \"cla", "{}"] {
+            std::fs::write(&file, broken).unwrap();
+            *lock(&CACHE) = None;
+            let mut p = Games::profile("cs2.exe");
+            assert!(p.builtin, "a damaged file counts as empty");
+            assert_eq!(broken, std::fs::read_to_string(d.join("games.json.bad")).unwrap());
+            p.threads[2].prio = "highest".into();
+            Games::save(&p).unwrap();
+            *lock(&CACHE) = None;
+            assert!(Games::is_own("cs2.exe"));
+            assert!(!d.join("games.json.tmp").exists());
+        }
+        // a folder in the file's place: reading fails, as for a file another program holds
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        *lock(&CACHE) = None;
+        let p = Games::profile("cs2.exe");
+        assert!(Games::save(&Preset { class: "above".into(), ..p }).is_err() && Games::import(&json!([])).is_err() && Games::reset("cs2.exe").is_err());
+        assert!(file.is_dir());
+        STORE_DIR_HOOK.set(None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn no_game_under_an_anti_cheat_has_a_factory_profile() {
         for other in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", "r5apex.exe", "RustClient.exe", "eldenring.exe"] {
@@ -277,7 +330,15 @@ mod tests {
         assert!(Games::add("  ").is_err() && Games::add("a<b.exe").is_err());
         assert_eq!(Games::list(), vec!["cs2.exe".to_string(), "game.exe".to_string()]);
         let p = Games::profile("game.exe");
-        assert!(p.threads.is_empty() && !p.builtin && p.class == "normal");
+        assert!(p.threads.is_empty() && !p.builtin);
+        assert_eq!(("", "", "", "off", ""), (p.class.as_str(), p.io.as_str(), p.mem.as_str(), p.eco.as_str(), p.boost.as_str()), "nothing to change");
+        // stored and read again it still changes nothing
+        Games::save(&p).unwrap();
+        *lock(&CACHE) = None;
+        assert_eq!(("", "", ""), (Games::profile("game.exe").class.as_str(), Games::profile("game.exe").io.as_str(), Games::profile("game.exe").mem.as_str()));
+        for bad in ["game+.exe", "a,b.exe", "a;b.exe"] {
+            assert!(Games::add(bad).is_err(), "{bad}: the stored list would be split there");
+        }
         Games::remove("cs2.exe").unwrap();
         assert_eq!(Games::list(), vec!["game.exe".to_string()]);
         Games::remove("game.exe").unwrap(); // the last one stays

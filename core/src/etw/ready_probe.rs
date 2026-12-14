@@ -286,7 +286,7 @@ impl ReadyProbe {
         }
         let th = raw::spawn_process("probe", -1, Some(L::n("Wait probe")), t, self.inner.clone());
         lock(&self.inner.run).thread = th;
-        lock(&self.inner.gate).lost_seen = raw::lost(NAME);
+        lock(&self.inner.gate).lost_seen = raw::lost(NAME).unwrap_or(0);
         true
     }
 
@@ -321,6 +321,7 @@ impl Inner {
         let lost = raw::lost(NAME);
         let mut st = lock(&self.gate);
         st.window = false;
+        let Some(lost) = lost else { return }; // not known: this window is not trusted
         let sec = (qpc::timestamp() - st.window_start) as f64 / self.tpm / 1000.0;
         if lost != st.lost_seen {
             st.lost_seen = lost;
@@ -336,6 +337,8 @@ impl Inner {
         st.tid_pid.insert(tid, pid);
         if pid == st.pid {
             st.game_tids.insert(tid);
+        } else {
+            st.game_tids.shift_remove(&tid); // Windows gave the id of an ended game thread to another program
         }
     }
 
@@ -449,6 +452,23 @@ impl ReadyProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_id_that_went_to_another_program_is_not_the_game() {
+        let p = ReadyProbe::new();
+        p.test_window(
+            100,
+            |pr| {
+                pr.on_thread(100, 11);
+                pr.on_thread(200, 11); // the game thread ended, its id was given out again
+                for _ in 0..25 {
+                    pr.on_hard_fault(11);
+                }
+            },
+            0.25,
+        );
+        assert_eq!(Some(0.0), p.hard_faults_per_sec());
+    }
 
     /// ReadyProbeTests.AWindowGivesP99WaitsOfGameThreadsAndTheirHardFaults
     #[test]

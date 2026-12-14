@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "dos_core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes-gcm",
  "base64",

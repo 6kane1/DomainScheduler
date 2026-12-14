@@ -226,6 +226,7 @@ void ApplyTheme()
 	ImGuiIO& io = ImGui::GetIO();
 	io.IniFilename = nullptr;
 	io.LogFilename = nullptr;
+	g_files.clear();   // of an earlier context (the window was long in the tray)
 	// The Mono family is "JetBrains Mono, Inter, Consolas": Inter covers the narrow spaces of the captions.
 	// Inter is "Inter, <language fonts>, Segoe UI". Segoe UI Symbol covers the rest (arrows, check marks).
 	Blob inter[3] = {Resource(L"GOLOS_REGULAR"), Resource(L"GOLOS_MEDIUM"), Resource(L"GOLOS_SEMIBOLD")};   // the UI face: Golos Text

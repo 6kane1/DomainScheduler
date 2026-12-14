@@ -56,7 +56,6 @@ enum class PageId {
 	Settings,
 	Update,
 	NvDriver,    // the NVIDIA driver tool: drawn by the tools view itself (no Page class)
-	Dock,        // the Domain Dock tool (2.1.0 Test 9): drawn by the tools view itself (shell_dock.cpp)
 	Count
 };
 

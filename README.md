@@ -12,7 +12,7 @@ threads by the rules of the game's profile. Everything else in it (cores, cleanu
 driver settings, Windows settings, autostart) is a separate tool that acts only when you use it. Its goal is
 **steadier frame times** — better 1% and 0.1% lows and a more even frame pacing — not a higher average FPS.
 
-Current version: **2.1.0** (09.12.2026), shipped with playbook 2.5.0. Toolbox is installed only with the Domain OS
+Current version: **2.1.1** (14.12.2026), shipped with playbook 2.5.1. Toolbox is installed only with the Domain OS
 playbook and runs only on Domain OS: on any other Windows the window shows a lock screen and changes nothing. The exe
 is not offered as a download of its own; the copy attached to the GitHub release is the source of Toolbox's own update.
 
@@ -146,7 +146,9 @@ The **Graphics card** tool (Graphics section; its feature flag `gpu-oc` is open 
 offers a small, careful overclock with named profiles, one of which can be applied at every start.
 
 - **NVIDIA** (through the NVIDIA driver): core and memory clock offsets and the voltage boost (0–100 % of what the
-  maker allows).
+  maker allows). Since 2.1.1-test2 also an **undervolt mode**: the core offset plus a graphics clock limit (NVML),
+  with a pending marker, a 2-minute confirmation and a revert on a driver reset (see Project status); since
+  2.1.1-test6 the memory clock offset too, in the same confirmation.
 - **AMD Radeon** (through the AMD driver's own interface, `atiadlxx.dll`, installed with every Radeon driver):
   - RX 5000/6000/7000/9000 (Overdrive8): the maximum GPU clock, the maximum memory clock, the power limit (percent)
     and, where the driver offers it, a voltage offset — lowering only (undervolt), never raising;
@@ -191,6 +193,210 @@ Inspector does (NVAPI DRS in `nvapi64.dll`; `core/src/gpu/nv_drs.rs`, the window
   tests use a driver in memory.
 
 ## Project status
+
+**Release 2.1.1** (14.12.2026), shipped with playbook 2.5.1. Everything of the test builds 2.1.1-test1 to test9 below, in short:
+- **NVIDIA undervolt mode** in the graphics card tool: core offset with a clock limit, or one flat point of the voltage
+  curve, and the memory clock in the same confirmation. A value is applied again at the start only after two minutes
+  without a driver reset; a reset or a crash takes it back. Run on an RTX 5060 and an RTX 3050 Laptop; the memory part and
+  other cards are not checked. On the RTX 5060 it gave 10% less power and no more frames in CS2.
+- **Save all settings to a file** and load them on another PC, with a preview and one-click undo of the import.
+- **Game threads is remembered** after a restart of Windows. CS2 is also handled while VALORANT's tray program runs.
+- **Less own work in a game:** 2.0 ms of processor time per second in the first two minutes of a game and below 0.5 ms
+  after them, measured on one PC; 2.1.0 was not measured the same way, its later test builds used 5 to 7 ms.
+- **Repairs after a review of every source file:** backups are written whole and never over an unreadable one, what could
+  not be put back is said and kept, an ended game is let go at once.
+
+**Test build 2.1.1-test9** (testers only, 14.12.2026): the **Ideal processor** switch of test8 is removed. It did what it was made
+for (the game's threads woke half as often on the main thread's core), but the frames did not change: 6 runs without and 6
+with it in two launches of CS2 gave a 1% low of 493 and 491. A saved setting is cleared at start. **Less own work in a game:** the thread rules are checked every 2 s for the
+first two minutes of a game (and after any change of the settings), then every 10 s. In traces of 2.1.1-test5 and test6
+Toolbox used about 4.9 ms of processor time per second, 95% of it in this pass and in an empty second beside it; the
+empty second was removed in test7. Expected now: about 0.5-0.7 ms per second, not measured yet.
+
+**Test build 2.1.1-test7** (testers only, 13.12.2026): **no new tool, repairs after a review of every source file.**
+- **Game threads is remembered**: after a restart of Windows or an update the switch is as you left it (a new PC starts
+  with it off, Put everything back clears it). Game mask and Process affinity act only while it is on and now say so.
+- **Why a game is not handled** is shown in the window: anti-cheat, the process cannot be opened, Windows refused a
+  change. One refused access no longer switches Game threads off, it is tried again.
+- **"Do not change"** for the class, disk and memory priority of a game; it is the default of a game without a factory
+  profile. Values a running program refuses after a crash stay saved and are put back later.
+- **CS2 is handled also while VALORANT's tray program runs.** VALORANT and other games under Vanguard stay refused.
+- **Factory reset and Undo** put back the NVIDIA settings, Core reserve, System changes and deleted autostart entries. What
+  fails keeps its backup, is named, and `--uninstall` / `--factory-reset` return 1. Refused while a game runs.
+- **Undervolt**: all events of one driver reset count once; an error of a program no longer ends a confirmed value; "in
+  force" is read from the card (the clock lock cannot be read back); written again after Toolbox restarted the card; the
+  reason is shown, with a button to apply the confirmed values again.
+- **Interrupts**: nothing is placed automatically any more, also not after an update from before 1.12. One failing device
+  does not stop the undo, "Put all back" is refused during a game, a lost pin of the graphics card is named.
+- **Undo import** puts back only what the import changed; a second import keeps the first backup; an imported graphics
+  card profile never becomes the one applied at start.
+- **Programs** sets only the affinity (it also wrote class, disk, memory priority and EcoQoS); programs started by a
+  listed one get their normal cores back.
+- **Window**: a crash in Game profile fixed; deleting and emptying the Recycle Bin ask first, a double click does not
+  confirm; fits at 125 % and 150 %; a cancelled shutdown no longer ends Toolbox; the Domain Dock code is gone.
+- **Own load**: while waiting, the names of the processes every 2 s instead of all processes and threads every second; no
+  frame trace during a game; no reads of Downloads and the registry by the window. Exe 7.1 MB (8.8).
+- Cleanup refuses a TEMP that is a drive root or a system folder. The updater writes the new file whole before it swaps.
+- Tested on Linux, under Wine and with a graphics driver in memory. Not run on Windows yet.
+
+**Test build 2.1.1-test6** (testers only, 11.12.2026): **memory overclock in undervolt mode** (owner's request).
+Do not expect a gain: on the owner's RTX 5060 memory +1500 MHz gave no FPS gain in CS2 (3 runs, within noise). The
+window says so too: measure before and after.
+- In undervolt mode the **Memory clock offset** slider stays in the Graphics card window, with the same range as the
+  normal overclock: the driver's reported range cut by Toolbox's own cap (+1500 MHz, never below -300 MHz), 25 MHz
+  steps. Above +1000 MHz a note asks to raise in steps of 250-500 and check FPS at each step (GDDR7 can lose
+  performance before it shows artifacts).
+- How it is written: the memory domain (4) of the driver's P-state table (`NvAPI_GPU_SetPstates20`, the same call as
+  the normal memory offset), read back. Order: the NVML clock lock and the V/F curve (or the core offset) first, the
+  memory last. Applying new core/limit values keeps the memory offset in force; changing only the memory writes only
+  the memory domain, the curve and the lock are not touched.
+- Safety: the memory offset is part of `gpu-undervolt.json` (`PendingMemMhz`, `MemMhz`, `PrevMemMhz`) and of the same
+  2-minute confirmation. A driver reset goes back to the last confirmed values including their memory offset (or to
+  stock: memory 0); a restart before the confirmation, a crash, Reset to stock and Undo put the memory to 0 with the
+  undervolt; switching the mode off puts back the memory offset from before the mode. A refused memory write rolls
+  back what this Apply wrote.
+- The settings file (`.dostb`) carries the confirmed undervolt with its memory offset (`"mem_mhz"`, shown in the import
+  preview, still never written to the card; a test5 file without it reads as 0). GPU profiles already carried the
+  memory offset.
+- The point deltas of the curve are read before and after a memory write and written again if the driver dropped them. A
+  state file of an older build has no memory value: the memory offset on the card is then left alone until the next
+  Apply.
+- Tests: memory kept when the undervolt is applied, undervolt kept when only the memory changes, memory reset on a
+  driver reset / no confirmation / restart / Reset, memory clamped to the reported range, the file's memory value.
+- Not run on Windows yet: the memory write in undervolt mode was tested only against a driver in memory.
+
+**Test build 2.1.1-test5** (testers only, 10.12.2026): **save all Toolbox settings and share them** (owner's request).
+- **Settings and updates** (the icon next to Search) has a new block **Settings file**:
+  - **Export settings** writes one file `DomainOS-Toolbox-settings-<date>.dostb` (UTF-8 JSON,
+    `{"format":"domainos-toolbox-settings","version":1,"toolbox","created","cpu","gpu","sections":{...}}`) to Downloads
+    (a Downloads folder that is a link is refused, as for the playbook copy) and shows it in Explorer.
+  - **Copy as text** puts the same JSON on one line on the clipboard, to paste into Discord (no compressor is in the
+    tree, so it is plain JSON).
+  - **Import settings** (the Windows Open dialog) or **Paste text** (the clipboard) shows a preview: "was -> will be"
+    per section, a tick per section, what was left out. Nothing is written before "Import the ticked sections".
+  - **Undo import**: before every import the current settings are saved in the same format to
+    `settings-before-import.dostb` in the protected state folder; Undo import puts every section back exactly
+    (keys the import added are removed again) and deletes the backup.
+- **What is in the file** (an allow-list, `core/src/ffi/pages/transfer.rs`):
+  - Program: Language, CheckUpdates, LiveIrq, HomeCharts, Advanced, ToolsFav, ToolsRecent.
+  - Auto switches: AutoThreads, Top5Ideal, Top5Prio, Top5Fixed, SysPresets, ReapplyMs.
+  - Games: the game list (WatchList) and every edited game profile (games.json), checked with the editor's rules.
+  - Machine-specific (start unticked, the preview says why, e.g. "Processor differs: 7800X3D here, 13600KF in the
+    file"): Masks and cores (MaskName, MaskNoSmt, MaskNoCore0, MaskAdd, MaskDrop, MaskSig, IrqMode, AutoMask,
+    AutoNoMask, GameSetsOn/Mask, GameAffOn/Mask, the programs' cores); Saved profiles (the Profiles tool, they hold
+    masks); GPU profiles (gpu-profiles.json: name and values only); Games too when a rule names an ideal processor.
+  - The confirmed undervolt (offset, limit) is written to the file but never imported: the preview only shows it.
+- **Never in the file**: the tester key and update channel, update/playbook markers, window position, autostart
+  (a scheduled task), the HKLM machine values (GPU start values, one-shot markers) and the feature flags, the
+  anti-cheat switches and every other confirmation, removed features' leftovers, and from the state folder every
+  backup and marker (device and interrupt backups, nvidia-backup.json, gpu-undervolt.json, session, boot guard,
+  reserve backup, removed autostart entries), the log and the updates. The interrupt layout itself lives in
+  Windows' device keys, not in Toolbox settings, so it is not in the file.
+- **Import rules**: wrong format or a newer version refuses the whole file; an unknown section or key is reported and
+  left out; a value that fails its check is reported and the current value stays. Sections program, auto, games and
+  masks replace the whole section (a key missing in the file goes back to its default); GPU profiles and saved
+  profiles are added by name; no GPU profile is marked "apply at start" and nothing is applied to the card. The
+  anti-cheat switches are not in the file, so imported games stay behind the same locks. Not while a game runs.
+- Tests: round trip export -> import, secrets and backups never exported (and refused when planted), unknown/invalid
+  values rejected, machine-specific sections unticked, only ticked sections written, undo restores.
+- Not run on Windows yet: the Settings page and the import preview were checked in screenshots under Wine; the Open
+  dialog, the clipboard, Explorer and a real export/import were not run.
+
+**Test build 2.1.1-test4** (testers only, 10.12.2026), fixes from the owner's run of test3 on his RTX 5060:
+- **The core slider no longer jumps back to 0 in undervolt mode.** With the curve the global core offset is 0, and the
+  slider read that back; it now shows the undervolt offset in force (from `gpu-undervolt.json`), also its "applied"
+  mark.
+- **The crash is fixed**: the owner's crash event (0xc0000005, symbolized on an unstripped build of test3) is in
+  the window's JSON reader. Moving the core slider reloads the window's data in the middle of a frame, and the
+  undervolt block (and other parts) still read through references into the old, freed data; Apply then crashed. The
+  window now keeps its own copy of the data for the whole frame (the same in the NVIDIA driver tool).
+- **The switch is always clickable on a supported card** (the laptop RTX 3050 in the report read its 127-point curve
+  fine; the switch was disabled only because the limit field was empty, which nothing said). With an empty limit a
+  click writes nothing: the field gets the focus and a red line says "Enter the clock limit first"; Apply stays
+  disabled until a number is typed, and the core still refuses a write without a limit.
+- **Laptops / Optimus**: only NVIDIA GPUs count (an Intel/AMD iGPU
+  next to the NVIDIA card never blocks). A writable V/F curve alone is enough: without NVML, a clock lock the driver
+  refuses or an editable P-state offset, the flat curve limits the clock by itself (the limit range then comes from
+  the curve's highest stock point, and nothing is unlocked that was never locked). When the mode is not offered, the
+  line under the switch names every check that failed: V/F curve not readable, no NVML clock lock, core clock
+  offset not editable or not readable, more than one NVIDIA card.
+- **More hardening**:
+  - every NvAPI V/F block is allocated twice its claimed size (zeros), so a driver that writes a bigger block than
+    the version word claims writes into padding, not past the allocation (the most likely cause of a random crash);
+  - one lock for every graphics driver call: NvAPI (offsets, curve) and NVML (lock, readings) never run at the same
+    time on different threads; the curve's read-modify-write runs in one critical section;
+  - the window's 1-second poll (temperature, NVML readings, the seen maximum) skips a reading instead of waiting
+    behind a write on another thread;
+  - breadcrumbs: before each driver call of the undervolt mode a line `uv: ...` is written to the Toolbox log at once
+    (`C:\ProgramData\Domain OS Toolbox\log.txt`), so the next crash shows the last step. A Rust panic is logged there
+    as "Unhandled error".
+
+**Test build 2.1.1-test3** (testers only, 10.12.2026), fixes from the owner's first run of the undervolt mode on his
+RTX 5060 (test2 worked: the whole curve +350 in Afterburner, Toolbox's lock in force):
+- **The clock limit is never prefilled with the card's highest clock.** test2 offered 3090 MHz because no load had
+  been measured yet; with +350 that is an overclock to 3090 MHz at about 1000 mV, not an undervolt (at stock the card
+  holds 2752-2900 MHz under load). Now the field is filled only from a confirmed limit or from the highest clock
+  Toolbox measured with the card at least 80 % busy, the mode off and the core offset at 0. Without one the field is
+  empty, the hint says to enter the clock the card holds in games at stock, and the mode cannot be switched on or
+  applied without a number.
+- **Overclock warning**: a limit above the clock measured under load at stock shows "this is an overclock, not an
+  undervolt" under the field and in the log (still allowed).
+- **"The card now"**: the first tile is now "Curve top" (stock top of the curve plus the offset, from the driver's
+  P-state table; test2 showed it as "Core", 3,785 MHz, which read like the real clock). The real clock is in the Live
+  block. On AMD the tile is "Core max".
+- **The V/F curve itself is flattened** (owner: with test2 Afterburner still showed the curve rising to 3480 MHz above
+  the 3090 lock line). Where the driver offers NvAPI's VF point functions (the ones curve editors use; ids and layouts
+  from public work on them, own code: GetInfo 0x507B4B59 / GetStatus 0x21537AD4 / GetControl 0x23F1B133 /
+  SetControl 0x0733E009, version 1, 6188 / 7208 / 9248 bytes, `core/src/gpu/nv_curve.rs`), undervolt mode writes
+  per-point deltas: +offset for every point whose stock clock + offset stays at or under the limit, and exactly the
+  limit for every point above it (flat), with the global core offset at 0. The NVML clock lock stays as well. The
+  original deltas are saved in the pending marker and written back by Off, Reset to stock, Put everything back,
+  Factory reset, Undo and the restart/driver-reset reverts. The write is read back (15 MHz tolerance) and rolled back
+  when it differs. Refused (window says so, offset + lock are used instead): cards older than Turing, a call the
+  driver rejects, fewer than 16 or more than 127 core points, a curve without a real boost clock, a control block too
+  small. **"Show the curve (read only)"** writes `vf-curve.txt` in the log folder (voltage, stock, now, delta per
+  point) and opens it: compare it with Afterburner's curve before the first write. The first curve write on a card
+  shows the planned curve and asks (default No). Only checked with fakes; not yet run on a real card.
+**Test build 2.1.1-test2** (testers only, 10.12.2026):
+- **Undervolt mode for NVIDIA cards** (Graphics card window, middle column). Switch it on, set the **clock limit**
+  and raise the core offset: the offset shifts the whole voltage/frequency curve up, the limit stops the card at that
+  clock, so it reaches it at a lower voltage (the flat curve people draw by hand in curve editors). The higher the
+  offset, the lower the voltage at the limit. Written: the core offset (NvAPI, in this mode 0 to +500 MHz inside the
+  driver's range) and a graphics clock lock (NVML `nvmlDeviceSetGpuLockedClocks`, the call behind `nvidia-smi -lgc`),
+  the lock first. Never the voltage boost, power limit, temperature limit or memory clock. The limit is prefilled
+  with the highest clock Toolbox saw with the card at least 80 % busy and the mode off (else the card's highest
+  clock), cut to half the card's highest clock up to the highest. Live readout: clock, power, temperature, load and
+  Toolbox's clock limit, every second while the window is open. Measured by the owner on an RTX 5060 by hand
+  (+150 MHz, limit 2900, CS2, 3 vs 3 runs): loaded clock 2752 to 2857 MHz, power 104.8 to 93.8 W, 67 to 65 C, FPS
+  and lows unchanged within noise.
+- **Safety**: a pending marker (`gpu-undervolt.json` in the protected state folder) is saved before every new value;
+  the value is confirmed after 2 minutes in force without a driver reset. Windows restarted or crashed before that:
+  at the next start the card goes back to stock (lock removed, offset 0), the log says "Undervolt +X MHz was reset
+  after an unexpected restart", and the last confirmed value stays the one offered. A driver reset (System log:
+  Display 4101, nvlddmkm errors, watched by an event-log subscription and checked again before confirming) goes back
+  to the last confirmed value, or to stock when the confirmed value itself was in force. At start only a confirmed
+  value is applied again, and not after a crash or a driver reset since. Switching the mode off puts the offset from
+  before the mode back and removes the lock. Reset to stock, Put everything back, Factory reset and Undo remove the
+  lock and set the offset to 0. Not yet run on a real NVIDIA card.
+- **RSS profile of 2.1.1-test1 dropped**: `*RssProfile` is no longer written on hybrid CPUs (owner decision). A value
+  2.1.1-test1 wrote is still accepted from the backup and put back when the layout is applied again or by Undo.
+  DevicePriority stays as in test1.
+
+**Test build 2.1.1-test1** (testers only, 10.12.2026), two changes to "Optimize devices" and the manual Interrupts
+write, both from a reading of the Windows binaries (acpi.sys, pci.sys, ndis.sys):
+- **DevicePriority is no longer written.** acpi.sys reads `Interrupt Management\Affinity Policy\DevicePriority` but
+  overwrites it before the interrupt vectors are chosen, so the value has no effect. Toolbox never writes a new
+  DevicePriority. When the layout or a manual write is applied again, a DevicePriority that an earlier Toolbox wrote
+  where the device had none is deleted (only when the backup shows it was absent); any value the device had before
+  stays. DevicePolicy and AssignmentSetOverride (the pin itself) are unchanged. Backups that hold a DevicePriority are
+  still accepted, so "Restore all devices" and Undo put the old value back. The layout's line "high priority, no core
+  of its own" is now "no core of its own, Windows decides".
+- **RSS profile on hybrid CPUs.** On a CPU with more than one efficiency class (Intel P+E) NDIS defaults to the
+  Balanced RSS profile and then ignores `*RssBaseProcNumber` / `*RssMaxProcNumber`, so the receive queue could land on
+  CPU 0 instead of the chosen core. When the layout pins a network card's RSS on such a CPU it also writes
+  `*RssProfile` = 4 (NUMA static), backed up and put back like the other RSS values. On a CPU with one efficiency class
+  (for example Ryzen 7 7800X3D) nothing changes. Check after the restart: `Get-NetAdapterRss` (Profile,
+  BaseProcessor). Not yet run on a hybrid PC.
 
 **Release 2.1.0** (09.12.2026), shipped with playbook 2.5.0. The test builds 2.1.0-test1 to test73 since 2.0.2, as they
 ended up:
@@ -368,7 +574,7 @@ Previous version **1.16.0** (shipped with playbook 2.3.0). New since 1.15.0:
 - **6 cores or fewer** (one cache domain, no E-cores): Auto gives the game every core and the device layout gives no device a core of its own. On a tester's i5-10400F the old mask cost 6% of the 1% low in CS2. 8 cores and more work as in 1.15.0. Setting `AutoMask` auto | on | off (`--auto-mask`), `--auto on|off|status` for scripted measurements.
 - Check page (one measured run), crash memory of the GPU overclock, own load per thread, shorter texts in Settings.
 
-Test builds are encrypted and live in a private repository that only the developer and invited testers can see. 466 automated tests run against a simulated Windows (`cargo test`, see [Tests](#tests)), including fuzz tests of every parser of outside data and a key-rotation drill. Hardware coverage is narrow: please report your CPU, Windows build and before/after numbers in the issues.
+Test builds are encrypted and live in a private repository that only the developer and invited testers can see. 501 automated tests run against a simulated Windows (`cargo test`, see [Tests](#tests)), including fuzz tests of every parser of outside data and a key-rotation drill. Hardware coverage is narrow: please report your CPU, Windows build and before/after numbers in the issues.
 
 ## Build from source
 
@@ -447,11 +653,11 @@ embedded into the exe).
 ### Tests
 
 ```
-cd core && cargo test --locked --features testsupport   # 438 tests: unit tests and tests/parity_gaps.rs
+cd core && cargo test --locked --features testsupport   # 473 tests: unit tests and tests/parity_gaps.rs
 cd threadmap && cargo test --locked                     # 28 tests
 ```
 
-466 tests on Linux (2.1.0). A Windows build of the tests runs the core tests too (a few exist only on Windows). The logic runs
+508 tests on Linux (2.1.1-test6). A Windows build of the tests runs the core tests too (a few exist only on Windows). The logic runs
 against a fake Windows, so nothing on the PC is changed. On GitHub, `tests.yml` runs these tests on Ubuntu (area G of
 `tests/run-all.py`) and on windows-latest.
 
@@ -464,7 +670,7 @@ build-provenance attestation and an attested SPDX SBOM (`tools/make-sbom-native.
 the build tools). Check any copy with the GitHub CLI:
 
 ```
-gh attestation verify DomainOS-Toolbox-2.1.0.exe -R 6kane1/DomainOS
+gh attestation verify DomainOS-Toolbox-2.1.1.exe -R 6kane1/DomainOS
 ```
 
 ## Compatibility with the C# Toolbox

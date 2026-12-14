@@ -100,9 +100,10 @@ fn export(a: &Value) -> u64 {
                 Target::App(e) => e.trim_end_matches(".exe").to_string(),
             };
             let day = DateTime::utc_now().to_o().chars().take(10).collect::<String>();
-            let path = downloads().join(format!("DomainOS-NVIDIA-{}-{}.nip", name, day));
-            std::fs::write(&path, nv_drs::nip_bytes(&nv_drs::write_nip(&[p]))).map_err(|e| e.to_string())?;
-            Ok((path, n))
+            // a new file, never through a link and never over another one
+            let path = crate::ffi::update_service::UpdateService::put_in_downloads(&format!("DomainOS-NVIDIA-{}-{}.nip", name, day), &nv_drs::nip_bytes(&nv_drs::write_nip(&[p])))
+                .ok_or_else(|| L::t("The file could not be written to Downloads").to_string())?;
+            Ok((PathBuf::from(path), n))
         });
         match r {
             Ok((p, n)) => {

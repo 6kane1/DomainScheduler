@@ -67,6 +67,11 @@ pub fn store_dir() -> Result<PathBuf, String> {
     if let Some(h) = STORE_DIR_HOOK.get() {
         return Ok(h());
     }
+    #[cfg(feature = "lab")]
+    if let Some(p) = std::env::var_os("DOS_LAB_STATE").map(PathBuf::from) {
+        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+        return Ok(p);
+    }
     StateDir::ensure()
 }
 

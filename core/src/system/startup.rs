@@ -22,6 +22,9 @@ pub struct Entry {
     pub locked: String,
 }
 
+/// Tests: the registry write of `put_back` (Ok(false): an entry with this name exists again).
+pub static PUT_HOOK: crate::base::hooks::Hook<dyn Fn(&Entry) -> Result<bool, String> + Send + Sync> = crate::base::hooks::Hook::new();
+
 pub struct Startup;
 
 impl Startup {
@@ -118,16 +121,24 @@ impl Startup {
         Ok(crate::base::state_dir::store_dir()?.join(Self::STORE))
     }
 
+    /// The deleted entries for the window (an unreadable file shows none; nothing is ever written on that).
     pub fn removed() -> Value {
-        Self::store_path().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).filter(|v: &Value| v.is_array()).unwrap_or_else(|| json!([]))
+        Self::try_removed().unwrap_or_else(|_| json!([]))
+    }
+
+    /// The deleted entries. Err: the file is there and cannot be read: it is never overwritten.
+    fn try_removed() -> Result<Value, String> {
+        let p = Self::store_path()?;
+        if !p.is_file() {
+            return Ok(json!([]));
+        }
+        let bad = |e: String| super::util::unreadable(Self::STORE, &e);
+        let v: Value = serde_json::from_str(&super::util::read_all_text(&p).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
+        if v.is_array() { Ok(v) } else { Err(bad("not a list".into())) }
     }
 
     fn save_removed(v: &Value) -> Result<(), String> {
-        let p = Self::store_path()?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(p, v.to_string()).map_err(|e| e.to_string())
+        super::util::save_user_json(&Self::store_path()?, &v.to_string())
     }
 
     // ---- the registry ----------------------------------------------------------------------------------------------
@@ -204,7 +215,7 @@ impl Startup {
     /// Deletes an entry; it is written to the store first, so `restore` brings it back as it was.
     pub fn remove(id: &str, when: &str) -> Result<(), String> {
         let e = Self::find(id)?;
-        Self::save_removed(&Self::store_add(&Self::removed(), &e, when))?;
+        Self::save_removed(&Self::store_add(&Self::try_removed()?, &e, when))?;
         #[cfg(windows)]
         {
             use crate::native::reg::Key;
@@ -217,10 +228,21 @@ impl Startup {
 
     /// Puts a deleted entry back exactly as it was; an entry with that name that exists now is not overwritten.
     pub fn restore(id: &str) -> Result<(), String> {
-        let (rest, found) = Self::store_take(&Self::removed(), id);
+        let (rest, found) = Self::store_take(&Self::try_removed()?, id);
         let e = found.ok_or_else(|| "The entry is not in the list of deleted ones".to_string())?;
+        if !Self::put_back(&e)? {
+            return Err("An entry with this name exists again: it is left as it is".to_string());
+        }
+        Self::save_removed(&rest)
+    }
+
+    /// Ok(false): an entry with this name exists again.
+    fn put_back(e: &Entry) -> Result<bool, String> {
         if Self::split_id(&e.id).is_none() {
             return Err("The stored entry is damaged".to_string());
+        }
+        if let Some(h) = PUT_HOOK.get() {
+            return h(e);
         }
         #[cfg(windows)]
         {
@@ -228,11 +250,36 @@ impl Startup {
             let (run, _) = Self::keys(&e.place);
             let k = Key::create(Self::hive(&e.place), run)?;
             if k.get(&e.name).is_some() {
-                return Err("An entry with this name exists again: it is left as it is".to_string());
+                return Ok(false);
             }
             k.set(&e.name, &if e.expand { RegValue::ExpandSz(e.command.clone()) } else { RegValue::Sz(e.command.clone()) })?;
         }
-        Self::save_removed(&rest)
+        Ok(true)
+    }
+
+    /// The factory reset: every deleted entry is put back before the file that keeps them goes (one whose name exists
+    /// again is done). The number, and what could not be put back (it stays in the file).
+    pub fn restore_all() -> (usize, Vec<String>) {
+        let mut list = match Self::try_removed() {
+            Ok(v) => v,
+            Err(e) => return (0, vec![e]),
+        };
+        let ids: Vec<String> = list.as_array().into_iter().flatten().map(|x| x["id"].as_str().unwrap_or("").to_string()).collect();
+        let (mut done, mut errors) = (0, Vec::new());
+        for id in ids {
+            let (rest, found) = Self::store_take(&list, &id);
+            match found.ok_or_else(|| "The stored entry is damaged".to_string()).and_then(|e| Self::put_back(&e)) {
+                Ok(new) => {
+                    list = rest;
+                    done += new as usize;
+                }
+                Err(e) => errors.push(format!("{}: {}", id, e)),
+            }
+        }
+        if let Err(e) = Self::save_removed(&list) {
+            errors.push(e);
+        }
+        (done, errors)
     }
 }
 
@@ -249,6 +296,22 @@ mod tests {
         assert!(!Startup::approved_on(Some(&[7])));
         assert_eq!(12, Startup::approved_bytes(false).len());
         assert!(Startup::approved_on(Some(&Startup::approved_bytes(true))) && !Startup::approved_on(Some(&Startup::approved_bytes(false))));
+    }
+
+    /// 2.1.1-test7: the list of deleted entries is the only copy: an unreadable one is not taken for an empty one.
+    #[test]
+    fn an_unreadable_list_of_deleted_entries_is_kept() {
+        let _g = crate::base::hooks::static_hooks();
+        let dir = std::env::temp_dir().join(format!("ds-startup-{}", super::super::util::guid_n()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        crate::base::state_dir::STORE_DIR_HOOK.set(Some(std::sync::Arc::new(move || d2.clone())));
+        std::fs::write(dir.join(Startup::STORE), "[{\"id\": ").unwrap();
+        assert!(Startup::restore("HKCU|Steam").unwrap_err().contains(Startup::STORE));
+        assert_eq!((0, 1), { let (n, e) = Startup::restore_all(); (n, e.len()) });
+        assert_eq!("[{\"id\": ", std::fs::read_to_string(dir.join(Startup::STORE)).unwrap());
+        crate::base::state_dir::STORE_DIR_HOOK.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

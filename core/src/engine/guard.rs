@@ -66,7 +66,8 @@ fn ac_clients() -> &'static CiMap<&'static str> {
     })
 }
 
-/// Games that a running anti-cheat client protects.
+/// Games that a running anti-cheat client protects. CS2 is not one of Vanguard's (its tray program starts with Windows
+/// on a PC with VALORANT; owner's decision of 13.12.2026); VALORANT itself and Vanguard's processes stay refused.
 fn client_protected() -> &'static CiSet {
     static V: OnceLock<CiSet> = OnceLock::new();
     V.get_or_init(|| ci::set_of(["cs2.exe", "csgo.exe"]))
@@ -91,7 +92,7 @@ fn critical() -> &'static CiSet {
 /// 1.16.2: CS2 may be tuned while the FACEIT client runs. FACEIT support confirmed in writing on 2026-11-25 (ticket of
 /// 2026-11-21: priority class, thread priorities and preferred processors, affinity, IFEO CpuPriorityClass for
 /// cs2.exe) that their anti-cheat team is fine with it. Only FACEIT and only cs2.exe; set from the "CS2 under FACEIT"
-/// switch in Settings. ESEA, Vanguard and every other anti-cheat stay untouched; anti-cheat processes and threads of
+/// switch in Settings. ESEA and every other anti-cheat stay untouched; anti-cheat processes and threads of
 /// anti-cheat modules inside the game are never touched either way. (`Guard.FaceitCs2Allowed`, volatile in C#.)
 static FACEIT_CS2_ALLOWED: AtomicBool = AtomicBool::new(false);
 
@@ -156,6 +157,11 @@ impl Guard {
             }
             q.push(pid);
         }
+    }
+
+    /// Keeps only the marks whose process still runs as such a game: Windows gives the number to another program later.
+    pub fn retain_quiet(is_guarded: impl Fn(u32) -> bool) {
+        QUIET.lock().unwrap_or_else(|e| e.into_inner()).retain(|pid| is_guarded(*pid));
     }
 
     pub fn quiet(pid: u32) -> bool {
@@ -239,7 +245,7 @@ impl Guard {
             if let Some(running) = running_exes {
                 for r in running {
                     if let Some(client) = ac_clients().ci_get(r.as_ref()) {
-                        if *client == "FACEIT" && faceit_cs2_allowed && ci::eq(exe, "cs2.exe") {
+                        if ci::eq(exe, "cs2.exe") && (*client == "Vanguard" || *client == "FACEIT" && faceit_cs2_allowed) {
                             continue;
                         }
                         return Some(lf!("{0} runs under {1}", exe, *client));
@@ -278,7 +284,14 @@ mod tests {
         assert!(Guard::gate_with("cs2.exe", p, false, Some(&["faceit.exe"][..]), false).is_some());
         assert!(Guard::gate_with("cs2.exe", p, false, Some(&["faceit.exe", "FACEITService.exe"][..]), true).is_none());
         assert!(Guard::gate_with("cs2.exe", p, false, Some(&["faceit.exe", "eseaclient.exe"][..]), true).is_some());
-        assert!(Guard::gate_with("cs2.exe", p, false, Some(&["faceit.exe", "vgc.exe"][..]), true).is_some());
+        // owner 13.12.2026: VALORANT's tray program and service do not stop CS2 (nor does FACEIT's switch depend on them)
+        for faceit in [false, true] {
+            assert!(Guard::gate_with("cs2.exe", p, false, Some(&["vgtray.exe", "vgc.exe"][..]), faceit).is_none());
+            assert_eq!(faceit, Guard::gate_with("cs2.exe", p, false, Some(&["vgtray.exe", "faceit.exe"][..]), faceit).is_none());
+            assert!(Guard::gate_with("cs2.exe", p, false, Some(&["vgtray.exe", "eseaclient.exe"][..]), faceit).is_some());
+        }
+        assert!(Guard::gate_with("csgo.exe", p, false, Some(&["vgtray.exe"][..]), true).is_some());
+        assert!(Guard::gate_with("vgtray.exe", p, false, NO_RUNNING, true).is_some());
         assert!(Guard::gate_with("csgo.exe", p, false, Some(&["faceit.exe"][..]), true).is_some());
         assert!(Guard::gate_with("faceit.exe", p, false, NO_RUNNING, true).is_some());
         assert!(Guard::gate_with("VALORANT-Win64-Shipping.exe", p, false, NO_RUNNING, true).is_some());

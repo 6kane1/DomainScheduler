@@ -301,7 +301,7 @@ impl INative for WinNative {
     }
 
     fn processes(&self) -> IndexMap<u32, (String, u32)> {
-        win::processes()
+        win::process_list()
     }
 
     fn system_snapshot(&self) -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>) {
@@ -325,16 +325,27 @@ mod tests {
         let helper = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(1500)));
         let (procs, tids) = win::system_snapshot();
         let old_procs = win::processes();
-        let old_tids = win::threads_by_pid();
+        let alone = win::process_list();
+        assert_eq!(old_procs.get(&pid), alone.get(&pid));
+        assert!(alone.len() >= 2);
         assert!(procs.len() >= 2, "{} processes", procs.len());
         // this process: the same name and parent, the same threads
         assert_eq!(old_procs.get(&pid), procs.get(&pid));
         let mut a = tids.get(&pid).cloned().unwrap_or_default();
-        let mut b = old_tids.get(&pid).cloned().unwrap_or_default();
         a.sort_unstable();
-        b.sort_unstable();
         assert!(a.len() >= 2, "own threads: {a:?}");
-        assert_eq!(b, a);
+        // and the same threads: a thread of another test may have started or ended in between, the two that live on are in both
+        let mut agree = false;
+        for _ in 0..50 {
+            let (mut x, mut y) = (win::system_snapshot().1.get(&pid).cloned().unwrap_or_default(), win::threads_by_pid().get(&pid).cloned().unwrap_or_default());
+            x.sort_unstable();
+            y.sort_unstable();
+            agree = x == y && x.len() >= 2;
+            if agree {
+                break;
+            }
+        }
+        assert!(agree, "the two ways never listed the same own threads");
         // every other process toolhelp sees a moment later carries the same name here
         let same = old_procs.iter().filter(|(k, v)| procs.get(*k) == Some(*v)).count();
         assert!(same * 10 >= old_procs.len() * 9, "{same} of {} processes agree", old_procs.len());

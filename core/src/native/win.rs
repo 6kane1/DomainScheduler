@@ -356,8 +356,20 @@ pub fn threads_by_pid() -> IndexMap<u32, Vec<u32>> {
 /// snapshots this replaces each make the same system query and copy it into a shared section first. Falls back to
 /// them when the call fails or the data does not look right.
 pub fn system_snapshot() -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>) {
+    query_system(true).unwrap_or_else(|| {
+        let tids = threads_by_pid();
+        (processes(), tids)
+    })
+}
+
+/// The processes alone, from the same single query: the thread records are skipped and no snapshot object is made.
+pub fn process_list() -> IndexMap<u32, (String, u32)> {
+    query_system(false).map(|x| x.0).unwrap_or_else(processes)
+}
+
+fn query_system(threads: bool) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    let parsed = BUF.with(|b| {
+    BUF.with(|b| {
         let mut buf = b.borrow_mut();
         if buf.len() < 512 * 1024 {
             buf.resize(512 * 1024, 0);
@@ -367,7 +379,7 @@ pub fn system_snapshot() -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32
             // SAFETY: the buffer is ours and `len` bytes long; the call writes at most that many.
             let st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut need) };
             if st == 0 {
-                return parse_system_snapshot(&buf[..(need as usize).min(buf.len())]);
+                return parse_system_snapshot(&buf[..(need as usize).min(buf.len())], threads);
             }
             if st as u32 != 0xC000_0004 {
                 return None; // not STATUS_INFO_LENGTH_MISMATCH
@@ -376,21 +388,14 @@ pub fn system_snapshot() -> (IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32
             buf.resize(len, 0);
         }
         None
-    });
-    match parsed {
-        Some(x) => x,
-        None => {
-            let tids = threads_by_pid();
-            (processes(), tids)
-        }
-    }
+    })
 }
 
 /// SYSTEM_PROCESS_INFORMATION records (x64): NextEntryOffset +0, NumberOfThreads +4, ImageName (UNICODE_STRING) +0x38,
 /// UniqueProcessId +0x50, InheritedFromUniqueProcessId +0x58, then NumberOfThreads SYSTEM_THREAD_INFORMATION of 0x50
 /// bytes from +0x100, each with its thread id at +0x30. None when a record does not fit the buffer.
 #[cfg(target_pointer_width = "64")]
-fn parse_system_snapshot(buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
+fn parse_system_snapshot(buf: &[u8], threads: bool) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
     const HEAD: usize = 0x100;
     const THREAD: usize = 0x50;
     let rd32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
@@ -422,7 +427,7 @@ fn parse_system_snapshot(buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, In
             return None;
         }
         procs.insert(pid, (name, parent));
-        if n > 0 {
+        if threads && n > 0 {
             let list = tids.entry(pid).or_default();
             list.reserve(n);
             for i in 0..n {
@@ -441,7 +446,7 @@ fn parse_system_snapshot(buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, In
 }
 
 #[cfg(not(target_pointer_width = "64"))]
-fn parse_system_snapshot(_buf: &[u8]) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
+fn parse_system_snapshot(_buf: &[u8], _threads: bool) -> Option<(IndexMap<u32, (String, u32)>, IndexMap<u32, Vec<u32>>)> {
     None
 }
 

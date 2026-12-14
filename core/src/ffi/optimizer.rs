@@ -97,14 +97,22 @@ impl Optimizer {
         let me = self.me.clone();
         let _ = std::thread::Builder::new().name("optimizer-timer".into()).spawn(move || {
             SelfThreads::register(crate::base::l::L::n("worker timer"));
+            let mut skipped = false;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 if !on.load(Ordering::SeqCst) {
                     return;
                 }
                 let Some(o) = me.upgrade() else { return };
+                let (wait, seen) = o.h.upgrade().map(|h| (h.idle_wait(), h.ui_visible())).unwrap_or((false, true));
+                skipped = wait && !skipped;
+                if skipped {
+                    continue;
+                }
                 let m2 = o.me.clone();
-                o.queue(Box::new(move || if let Some(o) = m2.upgrade() { o.tick() }), true, true);
+                // With the window hidden nothing is redrawn every second: a changed status, a notice and an error wake
+                // it by themselves, and the tray panel has its own timer.
+                o.queue(Box::new(move || if let Some(o) = m2.upgrade() { o.tick() }), true, seen);
             }
         });
         let m2 = self.me.clone();

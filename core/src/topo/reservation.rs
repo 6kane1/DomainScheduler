@@ -231,23 +231,22 @@ impl Reservation {
         None
     }
 
-    fn read_backup() -> (bool, String, DateTime, DateTime) {
-        let r = (|| -> Result<Option<(String, DateTime, DateTime)>, String> {
-            let p = Self::backup_path()?;
-            if !p.is_file() {
-                return Ok(None);
-            }
-            let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-            let text = text.trim_start_matches('\u{feff}');
-            let parts: Vec<&str> = text.trim().split('|').collect();
-            let at = parts.get(1).and_then(|s| DateTime::parse_iso(s, true)).unwrap_or_default();
-            let applied = parts.get(2).and_then(|s| DateTime::parse_iso(s, true)).unwrap_or_default();
-            Ok(Some((parts[0].to_string(), at, applied)))
-        })();
-        match r {
-            Ok(Some((o, a, b))) => (true, o, a, b),
-            _ => (false, String::new(), DateTime::MIN, DateTime::MIN),
-        }
+    /// The saved original value, when it was saved and when the reservation was written last; None: no backup. Err: there
+    /// is one that cannot be read. It must never count as "no backup": the next write would save today's value over it.
+    fn read_backup() -> Result<Option<(String, DateTime, DateTime)>, String> {
+        let p = Self::backup_path()?;
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Self::unreadable(&e.to_string())),
+        };
+        let parts: Vec<&str> = text.trim_start_matches('\u{feff}').trim().split('|').collect();
+        let time = |i: usize| parts.get(i).and_then(|s| DateTime::parse_iso(s, true)).unwrap_or_default();
+        Ok(Some((parts[0].to_string(), time(1), time(2))))
+    }
+
+    fn unreadable(why: &str) -> String {
+        lf!("The backup of the reserved cores cannot be read ({0}): nothing was changed", why)
     }
 
     fn write_backup(original: &str, backup_at: DateTime, applied: DateTime) -> Result<(), String> {
@@ -255,7 +254,8 @@ impl Reservation {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&p, format!("{}|{}|{}", original, backup_at.to_o(), applied.to_o())).map_err(|e| e.to_string())
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, format!("{}|{}|{}", original, backup_at.to_o(), applied.to_o())).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| e.to_string())
     }
 
     pub fn read() -> State {
@@ -271,12 +271,17 @@ impl Reservation {
                 s.error = e;
             }
         }
-        let (ok, orig, _, applied) = Self::read_backup();
-        s.has_backup = ok;
-        s.original = orig;
-        s.time_known = ok && applied != DateTime::MIN;
-        s.applied = applied;
-        s.pending = s.time_known && applied > Self::boot_utc();
+        match Self::read_backup() {
+            Ok(Some((orig, _, applied))) => {
+                s.has_backup = true;
+                s.original = orig;
+                s.time_known = applied != DateTime::MIN;
+                s.applied = applied;
+            }
+            Ok(None) => {}
+            Err(_) => s.has_backup = true, // the undo stays offered and says what is wrong
+        }
+        s.pending = s.time_known && s.applied > Self::boot_utc();
         s
     }
 
@@ -294,16 +299,12 @@ impl Reservation {
             return Some(refusals.join("; "));
         }
         let r = (|| -> Result<Option<String>, String> {
-            let (had, mut orig, mut at, _) = Self::read_backup();
             let reg = Self::reg();
-            if !had {
-                let cur = reg.read()?;
-                orig = match cur {
-                    None => "absent".into(),
-                    Some(b) => hex_upper(&b),
-                };
-                at = DateTime::utc_now();
-            }
+            let (orig, at) = match Self::read_backup()? {
+                Some((orig, _, _)) if !Self::valid_original(&orig) => return Err(Self::unreadable(Self::BACKUP_NAME)),
+                Some((orig, at, _)) => (orig, at),
+                None => (reg.read()?.map(|b| hex_upper(&b)).unwrap_or_else(|| "absent".into()), DateTime::utc_now()),
+            };
             let want = mask.to_le_bytes();
             Self::write_backup(&orig, at, DateTime::utc_now())?; // the backup exists before the registry is touched
             reg.write(&want)?;
@@ -321,10 +322,11 @@ impl Reservation {
 
     /// Puts the backed-up value back (or deletes the value) and removes the backup.
     pub fn revert() -> Option<String> {
-        let (ok, mut orig, _, _) = Self::read_backup();
-        if !ok {
-            return Some(L::t("No backup: the program did not reserve cores").to_string());
-        }
+        let mut orig = match Self::read_backup() {
+            Ok(Some((orig, _, _))) => orig,
+            Ok(None) => return Some(L::t("No backup: the program did not reserve cores").to_string()),
+            Err(e) => return Some(e),
+        };
         let r = (|| -> Result<(), String> {
             if !Self::valid_original(&orig) {
                 // Not a value this program could have saved: Windows' default (no reservation) instead of the file's text.
@@ -427,6 +429,16 @@ mod tests {
         assert_eq!(None, *fake.value.lock().unwrap());
         assert!(!file.exists());
         assert!(Reservation::revert().is_some());
+        // A backup that cannot be read (a folder in its place) or does not hold a value is not "no backup": nothing is
+        // written, and the file stays.
+        std::fs::create_dir(&file).unwrap();
+        let writes = fake.writes.load(Ordering::SeqCst);
+        assert!(Reservation::apply_non_game(Some(&x)).is_some() && Reservation::revert().is_some());
+        assert!(Reservation::read().has_backup && file.is_dir());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert!(Reservation::apply_non_game(Some(&x)).is_some());
+        assert_eq!((writes, ""), (fake.writes.load(Ordering::SeqCst), std::fs::read_to_string(&file).unwrap().as_str()));
         // A planted original is never written back.
         std::fs::write(&file, "evil|2026-01-01T00:00:00Z|2026-01-01T00:00:00Z").unwrap();
         *fake.value.lock().unwrap() = Some(vec![1, 2]);

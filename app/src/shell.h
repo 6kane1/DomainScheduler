@@ -17,8 +17,10 @@
 
 class Shell {
 public:
-	void OpenTool(int id);   // also from main.cpp
-	void OpenDockPage();     // Domain Dock asks for its page (main.cpp)
+	void OpenTool(int id);
+#ifdef DOS_UI_SHOT
+	static std::vector<int> ToolIds();
+#endif
 	explicit Shell(HWND hwnd);
 	~Shell();
 
@@ -30,6 +32,13 @@ public:
 	void OnCoreChanged();
 	/// Polls running Busy jobs (from the UI loop).
 	void PollJobs();
+	/// An error of the core (time, text): shown in the window until it is closed there.
+	void AddError(const std::string& time, const std::string& text)
+	{
+		if (errors_.empty() || errors_.back().second != text) errors_.emplace_back(time, text);
+	}
+	/// A game of the list runs (handled or not): the window then asks and draws less.
+	bool GameRuns() const;
 
 	// ---- the API the pages use (Shell.cs public members)
 	/// Advanced mode shows every page; the simple mode only the home screen and the settings.
@@ -51,7 +60,7 @@ public:
 
 	// ---- the window
 	void SaveGeometry();
-	/// Places the window (Shell's RestoreGeometry + the start size); before the first show.
+	/// Places the window (the saved place or the middle of the monitor), always inside a work area; before the first show.
 	void RestoreGeometry();
 	/// Visible / minimized changed (IsVisibleChanged, StateChanged).
 	void OnWindowState();
@@ -83,14 +92,13 @@ private:
 	void DrawPage(ImRect r);
 	// The tools view (shell_tools.cpp): the index, the list of tools, the detail panel, the search.
 	void DrawTools(ImRect r);
+	void DrawErrors(ImRect body);
 	void DrawTopTools(ImRect r, float left, float right);
 	void DrawToolDetail(ImRect r);
 	void DrawRules();
 	void DrawSettingsBlock(ImRect r);
 	void DrawGpuWindow(ImRect r);
 	void DrawNvWindow(ImRect r);
-	void DrawDockWindow(ImRect r);
-	void DrawDockBody(float width);
 	void DrawPalette(ImRect body);
 	void* tools_ = nullptr;   // ToolsState, made on first use, lives as long as the program
 	void ShowSimpleSettings(bool on);
@@ -117,8 +125,9 @@ private:
 	bool closedShown_ = false;
 	std::string pageError_;   // the message shown when a page failed to build
 
-	json::Value state_;
-	json::Value facts_;
+	std::vector<std::pair<std::string, std::string>> errors_;
+	json::Kept state_;
+	json::Kept facts_;
 	std::string factsKey_;
 
 	// header pill

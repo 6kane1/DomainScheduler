@@ -1,20 +1,14 @@
 //! Port of `IrqAuto.cs`.
 //!
-//! The automatic interrupt layout ("Optimize devices") on a real PC: the device list and filters, the roles of USB
-//! controllers from their HID devices, `IrqLayout` (the Toolbox's own rules, topo area) for the cores, then the
-//! writes per kind (MSI where the device supports it, priority, the affinity policy of the devices that get a core,
-//! the network card's RSS, USB and network power saving off on desktops, the wired network card's interrupt
-//! moderation off on desktops (1.17.4-test2: the NDIS keyword `*InterruptModeration` = "0", only when the driver
-//! exposes it), the USB selective suspend of the power plan on mains power, ReservedCpuSets removed).
-//! 1.17.4-test2, the layout of its own: only the graphics card, the mouse's USB controller and the wired network
-//! card get a core (one physical core each, away from the game's cores and from core 0). No affinity policy is
-//! written for any other device, and a device that an older layout pinned gets its backed-up original affinity
-//! values back (`put_back_affinity`: the values come from the backup through the same allow-list as a full restore).
-//! Safety rules (1.12.0): storage controllers and the boot device are never touched; MSI is switched on only when the
-//! device already offers it; on a PC with a battery or Modern Standby no power-saving value and no interrupt moderation
-//! is changed; no battery (DC)
-//! power value is ever written; `BootGuard` reverts everything when Windows does not start fine afterwards.
-//! Every value is backed up before it is first changed; `revert_extras` puts all of it back.
+//! What is left of the automatic interrupt layout ("Optimize devices") of older versions: its undo. 2.1.1-test7: the
+//! planning and the writing half are gone (owner's rule of 2026-12-11: interrupt pins only by the user, by hand); no
+//! code here writes a value that does not come from the backup.
+//!
+//! - `revert_extras` puts back what the layout changed (interrupt policy and MSI, the network card's RSS and interrupt
+//!   moderation, USB and network power saving, the power plan's USB selective suspend, ReservedCpuSets). Every entry of
+//!   the backup goes through `allowed_entry` first; what cannot be put back stays in the file and is reported.
+//! - `redo_old_layout` and `cleanup_legacy` do that at the start for layouts of versions before 1.12.0.
+//! - The pure rules (which device is what) and the read-only `discover` stay for the tools that show devices.
 //! It takes effect after a restart of Windows; no device is restarted.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -23,14 +17,17 @@ use super::rx::Rx;
 use super::stj;
 use crate::base::ci;
 use crate::base::hooks::Hook;
+use crate::base::l::L;
 use crate::base::state_dir::store_dir;
+use crate::lf;
+use crate::system::irq_store::{irq_store, IIrqStore, IrqValue};
 use crate::topo::irq_layout::{IrqLayout, IrqRole, IrqSlot};
 use crate::topo::model::Topo;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum AutoKind {
@@ -129,6 +126,10 @@ const CLASS_ROOT: &str = r"SYSTEM\CurrentControlSet\Control\Class\";
 const IM_SUB: &str = r"\Device Parameters\Interrupt Management";
 const KERNEL_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Kernel";
 const RSS_NAMES: [&str; 6] = ["*NumRssQueues", "*RssBaseProcNumber", "*RssBaseProcGroup", "*MaxRssProcessors", "*RSSMaxProcGroup", "*RssMaxProcNumber"];
+/// The NDIS RSS profile keyword. 2.1.1-test1 wrote it (4) with the RSS pin on hybrid CPUs; 2.1.1-test2 no longer
+/// writes it (the owner dropped the RSS profile on hybrid Intel), but a value test1 backed up is still accepted from the
+/// backup and put back (`put_back_profile`, Undo), so nothing test1 wrote stays behind.
+const RSS_PROFILE: &str = "*RssProfile";
 /// 1.17.4-test2: the standard NDIS keyword of a network driver's interrupt moderation (REG_SZ "0" off, "1" on) and the
 /// network adapter class its driver keys live under.
 const MODERATION: &str = "*InterruptModeration";
@@ -139,8 +140,6 @@ const I32_MAX: i64 = i32::MAX as i64;
 
 /// `IrqAuto.CppcHook` (tests): MaximumPerformancePercent per processor without Windows.
 pub static CPPC_HOOK: Hook<dyn Fn() -> HashMap<i32, i32> + Send + Sync> = Hook::new();
-/// `BootGuard.MarkPending()` (system area). Unset: the marker cannot be saved, so `apply` writes nothing.
-pub static MARK_PENDING_HOOK: Hook<dyn Fn() -> Result<(), String> + Send + Sync> = Hook::new();
 
 /// `IrqAuto` (static class).
 pub struct IrqAuto;
@@ -496,8 +495,8 @@ impl IrqAuto {
     // ---- what a backup may hold: exactly what this program (or an older version of it) writes -------------------
 
     /// The interrupt values of a device's Affinity Policy / MSI key: the names this program writes and puts back, each
-    /// in its registry type: a DWORD, or for the affinity mask a binary value of at most 64 bytes (pure; also used for
-    /// the manual device backup). The number itself is not limited: a backup holds whatever value the device had
+    /// in its registry type: a DWORD, or for the affinity mask a binary value of at most 64 bytes, a DWORD or a QWORD
+    /// (pure; also used for the manual device backup). The number itself is not limited: a backup holds whatever value the device had
     /// before, and it has to come back as it was. "" = the value did not exist.
     pub fn valid_irq_value(name: &str, enc: &str) -> bool {
         if enc.is_empty() {
@@ -505,7 +504,8 @@ impl IrqAuto {
         }
         match name {
             "DevicePriority" | "DevicePolicy" | "MSISupported" | "MessageNumberLimit" => dword(enc, I32_MIN, I32_MAX),
-            "AssignmentSetOverride" => bin(enc, 64),
+            // Windows reads the mask as binary, DWORD or QWORD
+            "AssignmentSetOverride" => bin(enc, 64) || dword(enc, I32_MIN, I32_MAX) || enc.strip_prefix("q:").is_some_and(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()) && x.parse::<u64>().is_ok()),
             _ => false,
         }
     }
@@ -541,7 +541,7 @@ impl IrqAuto {
             if name == MODERATION {
                 return ci::starts_with(&skip_chars(path, CLASS_ROOT.chars().count()), NET_CLASS) && matches!(enc, "" | "s:0" | "s:1");
             }
-            if RSS_NAMES.contains(&name) || name == "*NumaNodeId" {
+            if RSS_NAMES.contains(&name) || name == RSS_PROFILE || name == "*NumaNodeId" {
                 return enc.is_empty() || dword(enc, I32_MIN, I32_MAX) || digits(enc, 10);
             }
             return false;
@@ -633,6 +633,26 @@ impl IrqAuto {
         Ok(if cur.is_empty() { None } else { Some(cur.to_json()) })
     }
 
+    /// The backed-up *RssProfile of a network card's driver key (only 2.1.1-test1 wrote one), to be put back by the RSS
+    /// pin and the IRQ mode (pure). None: the backup holds none (the program never
+    /// wrote it), nothing to do.
+    pub fn rss_profile_entry(bk: &Backup, net_driver_key: &str) -> Option<(String, String)> {
+        if !ci::starts_with(net_driver_key, NET_CLASS) {
+            return None;
+        }
+        let id = format!("HKLM|{}{}|{}", CLASS_ROOT, net_driver_key, RSS_PROFILE);
+        bk.reg.get(&id).filter(|enc| Self::allowed_entry(&id, enc)).map(|enc| (id.clone(), enc.clone()))
+    }
+
+    /// 2.1.1-test1: DevicePriority is never written any more (acpi.sys overwrites it before the vectors are chosen: no
+    /// effect). Returns the backup entry of a device's DevicePriority that an older version of the program wrote and
+    /// that may be deleted now (pure): only when the backup says the value did not exist before. A value the device
+    /// had before the program (the backup holds it) stays as it is until Undo puts it back.
+    pub fn own_priority_entry(bk: &Backup, device_id: &str) -> Option<String> {
+        let id = format!("HKLM|{}{}{}\\Affinity Policy|DevicePriority", ENUM_ROOT, device_id, IM_SUB);
+        bk.reg.get(&id).is_some_and(|enc| enc.is_empty()).then_some(id)
+    }
+
     /// 1.16.0 Test 1.9: is the layout already written? Each pair is (the affinity policy now, the processors the plan
     /// gives; 0 = no core of its own, Windows decides). True only when every device already matches, so the Devices
     /// page does not offer to write the same layout again.
@@ -655,7 +675,7 @@ impl IrqAuto {
         let ap = format!("{}{}{}\\Affinity Policy", ENUM_ROOT, device_id, IM_SUB);
         let mut ids: Vec<String> = ["DevicePolicy", "AssignmentSetOverride"].iter().map(|n| format!("HKLM|{}|{}", ap, n)).collect();
         if let Some(drv) = net_driver_key.filter(|d| ci::starts_with(d, NET_CLASS)) {
-            for n in RSS_NAMES.iter().copied().chain(std::iter::once("*NumaNodeId")) {
+            for n in RSS_NAMES.iter().copied().chain([RSS_PROFILE, "*NumaNodeId"]) {
                 ids.push(format!("HKLM|{}{}|{}", CLASS_ROOT, drv, n));
             }
         }
@@ -666,7 +686,7 @@ impl IrqAuto {
     /// the backup: None when the backup holds no affinity value of the device (the layout never changed it), Some(0)
     /// when it had no pin. The Devices page compares it with the value now for the devices the layout leaves alone.
     pub fn original_affinity(device_id: &str) -> Option<u64> {
-        Self::original_affinity_in(&Self::load(), device_id)
+        Self::original_affinity_in(&Self::load().ok()?.0, device_id)
     }
 
     pub fn original_affinity_in(bk: &Backup, device_id: &str) -> Option<u64> {
@@ -676,12 +696,7 @@ impl IrqAuto {
         }
         // The mask alone decides, as in the page's reader of the value now (`Devices::read_irq`).
         let mask = entries.iter().find(|(id, _)| id.ends_with("|AssignmentSetOverride")).map(|(_, e)| e.as_str()).unwrap_or("");
-        let hex = mask.strip_prefix("b:").unwrap_or("");
-        let mut m = 0u64;
-        for i in 0..(hex.len() / 2).min(8) {
-            m |= (u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0) as u64) << (8 * i);
-        }
-        Some(m)
+        Some(IrqValue::dec(mask).ok().flatten().and_then(|v| v.mask()).unwrap_or(0))
     }
 
     fn backup_path() -> Result<PathBuf, String> {
@@ -703,27 +718,18 @@ impl IrqAuto {
         if i > 0 { Some(rest[..i].to_string()) } else { None }
     }
 
-    /// `Load()`: the backup file with only the allowed entries; an empty one when there is none or it is unreadable.
-    fn load() -> Backup {
-        let r = (|| -> Result<Backup, String> {
-            let path = Self::backup_path()?;
-            if !path.is_file() {
-                return Ok(Backup::default());
-            }
-            let mut dropped = Vec::new();
-            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let b = Self::clean(Backup::parse(text)?, Some(&mut dropped));
-            if !dropped.is_empty() {
-                let first: Vec<String> = dropped.iter().take(5).cloned().collect();
-                crate::base::app_log::AppLog::add_sev(
-                    crate::lf!("Device backup: entries that are not values the program writes were ignored: {0}", first.join(", ")),
-                    crate::base::app_log::Sev::Warn,
-                );
-            }
-            Ok(b)
-        })();
-        r.unwrap_or_default()
+    /// `Load()`: the backup file with only the allowed entries, and the refused ones. Err: the file is there and cannot
+    /// be read: it is never treated as an empty backup (and so never deleted or overwritten).
+    fn load() -> Result<(Backup, Vec<String>), String> {
+        let path = Self::backup_path()?;
+        if !path.is_file() {
+            return Ok((Backup::default(), Vec::new()));
+        }
+        let why = |e: String| crate::lf!("the backup {0} cannot be read ({1})", Self::BACKUP_NAME, e);
+        let text = std::fs::read_to_string(&path).map_err(|e| why(e.to_string()))?;
+        let mut dropped = Vec::new();
+        let b = Self::clean(Backup::parse(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(why)?, Some(&mut dropped));
+        Ok((b, dropped))
     }
 
     fn save(bk: &Backup) -> Result<(), String> {
@@ -734,6 +740,205 @@ impl IrqAuto {
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
         std::fs::write(&tmp, bk.to_json()).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+}
+
+// ---- the undo of the old automatic layout (nothing here ever writes a new one) ---------------------------------------
+
+/// What the undo needs of the PC besides the registry (`system::irq_store`); tests replace it through `UNDO_HOOK`.
+pub trait UndoPc: Send + Sync {
+    /// The power-saving switch of one device (WMI MSPower_DeviceEnable). Ok(false): Windows has no such device now.
+    fn device_enable(&self, instance: &str, on: bool) -> Result<bool, String>;
+    fn usb_suspend(&self, ac: u32, dc: u32) -> Result<(), String>;
+    /// The device instance is a storage controller.
+    fn is_storage(&self, instance: &str) -> bool;
+}
+
+pub static UNDO_HOOK: Hook<dyn UndoPc> = Hook::new();
+
+struct ThisPc;
+
+#[cfg(windows)]
+impl UndoPc for ThisPc {
+    fn device_enable(&self, instance: &str, on: bool) -> Result<bool, String> {
+        let mut there = false;
+        // One device per call: `wmi::device_enable` stops at the first one that refuses.
+        super::wmi::device_enable(|key, _| {
+            let hit = key == instance;
+            there |= hit;
+            hit.then_some(on)
+        })?;
+        Ok(there)
+    }
+    fn usb_suspend(&self, ac: u32, dc: u32) -> Result<(), String> {
+        win::usb_suspend(ac, dc)
+    }
+    fn is_storage(&self, instance: &str) -> bool {
+        win::storage_instance(instance)
+    }
+}
+
+#[cfg(not(windows))]
+impl UndoPc for ThisPc {
+    fn device_enable(&self, _i: &str, _on: bool) -> Result<bool, String> {
+        Err("not supported on this platform".into())
+    }
+    fn usb_suspend(&self, _ac: u32, _dc: u32) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+    fn is_storage(&self, _i: &str) -> bool {
+        false
+    }
+}
+
+fn undo_pc() -> Arc<dyn UndoPc> {
+    UNDO_HOOK.get().unwrap_or_else(|| Arc::new(ThisPc))
+}
+
+/// One entry of the backup written back (only what `allowed_entry` lets through).
+fn restore_entry(st: &dyn IIrqStore, id: &str, enc: &str) -> Result<(), String> {
+    if !IrqAuto::allowed_entry(id, enc) {
+        return Err(lf!("Device backup: {0} is not a value the program writes; it was not restored", id));
+    }
+    let f: Vec<&str> = id.split('|').collect();
+    if f[2] == "*" {
+        return st.create_key(f[0], f[1]); // a key the layout deleted: its values follow as entries of their own
+    }
+    st.put(f[0], f[1], f[2], enc)
+}
+
+/// The device (or its driver key) of an entry is no longer in this PC: there is nothing to put back, and writing would
+/// only create a dead key.
+fn entry_gone(st: &dyn IIrqStore, id: &str) -> Result<bool, String> {
+    if let Some(d) = IrqAuto::device_of_entry(id) {
+        return Ok(!st.has_key("HKLM", &format!("{}{}", ENUM_ROOT, d))?);
+    }
+    let path = id.split('|').nth(1).unwrap_or("");
+    Ok(ci::starts_with(path, CLASS_ROOT) && !st.has_key("HKLM", path)?)
+}
+
+impl IrqAuto {
+    /// Puts back everything the automatic layout changed (part of "Restore all devices"). Every entry is tried; what
+    /// could not be put back stays in the backup file and is named in the Err. The file goes only when nothing is left.
+    pub fn revert_extras() -> Result<(), String> {
+        if !Self::has_backup() {
+            return Ok(());
+        }
+        let (mut bk, dropped) = Self::load()?;
+        let path = Self::backup_path()?;
+        let (st, pc) = (irq_store(), undo_pc());
+        let mut errors: Vec<String> = Vec::new();
+        if !dropped.is_empty() {
+            let bad = format!("{}.bad", Self::BACKUP_NAME);
+            std::fs::copy(&path, path.with_file_name(&bad)).map_err(|e| e.to_string())?;
+            errors.push(lf!("entries of the backup that are not values the program writes were not put back: {0} (kept in {1})", dropped.iter().take(5).cloned().collect::<Vec<_>>().join(", "), bad));
+        }
+        let mut ids: Vec<String> = bk.reg.keys().cloned().collect();
+        ids.sort_by_key(|id| !id.ends_with("|*")); // the deleted keys first
+        for id in ids {
+            let enc = bk.reg.get(&id).cloned().unwrap_or_default();
+            match entry_gone(&*st, &id).and_then(|gone| if gone { Ok(()) } else { restore_entry(&*st, &id, &enc) }) {
+                Ok(()) => {
+                    bk.reg.shift_remove(&id);
+                }
+                Err(e) => errors.push(format!("{}: {}", id.rsplit('|').next().unwrap_or(""), e)),
+            }
+        }
+        for (inst, on) in bk.wmi.clone() {
+            match pc.device_enable(&inst, on) {
+                Ok(_) => {
+                    bk.wmi.shift_remove(&inst);
+                }
+                Err(e) => errors.push(lf!("{0}: the power-saving switch was not changed ({1})", inst, e)),
+            }
+        }
+        if let Some(u) = bk.usb_suspend.clone().filter(|u| u.len() == 2) {
+            match pc.usb_suspend(u[0], u[1]) {
+                Ok(()) => bk.usb_suspend = None,
+                Err(e) => errors.push(lf!("USB selective suspend: {0}", e)),
+            }
+        }
+        Self::keep_rest(&bk)?;
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let more = errors.len().saturating_sub(5);
+        errors.truncate(5);
+        Err(if more > 0 { lf!("{0}; and {1} more", errors.join("; "), more) } else { errors.join("; ") })
+    }
+
+    /// The backup with what is still to be put back; an empty one is deleted.
+    fn keep_rest(bk: &Backup) -> Result<(), String> {
+        if !bk.is_empty() {
+            return Self::save(bk);
+        }
+        std::fs::remove_file(Self::backup_path()?).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) })
+    }
+
+    /// First start after an update from a version before 1.12.0: the automatic layout it wrote (it could touch storage
+    /// controllers, force MSI and change laptop power saving) is reverted from its backup. 2.1.1-test7: only reverted:
+    /// no layout is ever written by the program itself (owner's rule: interrupts only by hand).
+    pub fn redo_old_layout() -> Result<LogLines, String> {
+        if !Self::has_backup() {
+            return Ok(Vec::new());
+        }
+        Self::revert_extras()?;
+        Ok(vec![
+            (L::t("The automatic device layout of an older version was reverted: it could touch storage, force MSI and change power saving on laptops").to_string(), true),
+            (L::t("Restart Windows: the device values are back as they were before the layout").to_string(), true),
+        ])
+    }
+
+    /// At every start: what older versions wrote and 1.12.0 no longer does is put back from the backup:
+    /// RawMouseThrottleDuration (it only affects windows in the background) and every value of a storage controller.
+    /// guess_raw_mouse: with no backup at all, a RawMouseThrottleDuration of exactly 20 (the value older versions wrote)
+    /// is removed (the caller does that only once). Returns lines for the log.
+    pub fn cleanup_legacy(guess_raw_mouse: bool) -> Result<Vec<String>, String> {
+        let mut log = Vec::new();
+        let (st, pc) = (irq_store(), undo_pc());
+        if !Self::has_backup() {
+            let (path, name) = (r"Control Panel\Mouse", "RawMouseThrottleDuration");
+            if guess_raw_mouse && st.get("HKCU", path, name) == Ok(Some(IrqValue::Dword(20))) && st.delete("HKCU", path, name).is_ok() {
+                log.push(L::t("RawMouseThrottleDuration 20 written by an older version was removed (it only affected windows in the background)").to_string());
+            }
+            return Ok(log);
+        }
+        let (mut bk, _) = Self::load()?;
+        let mut changed = false;
+        if let Some(enc) = bk.reg.get(RAW_MOUSE_ID).cloned() {
+            match restore_entry(&*st, RAW_MOUSE_ID, &enc) {
+                Ok(()) => {
+                    bk.reg.shift_remove(RAW_MOUSE_ID);
+                    changed = true;
+                    log.push(L::t("RawMouseThrottleDuration is back to your previous value (it only affected windows in the background)").to_string());
+                }
+                Err(e) => log.push(lf!("RawMouseThrottleDuration: {0}", e)),
+            }
+        }
+        let mut by_device: IndexMap<String, Vec<String>> = IndexMap::new();
+        for k in bk.reg.keys() {
+            if let Some(d) = Self::device_of_entry(k) {
+                by_device.entry(d).or_default().push(k.clone());
+            }
+        }
+        for (dev, mut keys) in by_device.into_iter().filter(|(d, _)| pc.is_storage(d)) {
+            keys.sort_by_key(|id| !id.ends_with("|*"));
+            let r = keys.iter().try_for_each(|id| restore_entry(&*st, id, &bk.reg.get(id).cloned().unwrap_or_default()));
+            match r {
+                Ok(()) => {
+                    keys.iter().for_each(|id| {
+                        bk.reg.shift_remove(id);
+                    });
+                    changed = true;
+                    log.push(lf!("Storage controller {0}: its interrupt values are back as they were (storage is no longer touched); restart Windows", dev.as_str()));
+                }
+                Err(e) => log.push(lf!("Storage controller {0}: {1}", dev.as_str(), e)),
+            }
+        }
+        if changed {
+            Self::keep_rest(&bk)?;
+        }
+        Ok(log)
     }
 }
 
@@ -755,19 +960,12 @@ pub type LogLines = Vec<(String, bool)>;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::base::app_log::{AppLog, Sev};
-    use crate::base::flags::Flags;
-    use crate::base::l::L;
-    use crate::lf;
     use crate::native::reg::{error_text, Hive, Key, RegValue};
     use crate::native::sys_exe::SysExe;
     use crate::native::win::wide;
-    use crate::topo::builder::TopoBuilder;
-    use crate::topo::masks::Masks;
     use std::io::Read;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-    use windows_sys::Win32::Devices::Properties::DEVPROPKEY;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::CreateFileW;
     use windows_sys::Win32::System::Power::*;
@@ -790,53 +988,7 @@ mod win {
     const SPDRP_FRIENDLYNAME_: u32 = 12;
     const HID_GUID: u128 = 0x4d1e55b2_f16f_11cf_88cb_001111000030;
 
-    // ---- the registry the way Microsoft.Win32.Registry behaves -------------------------------------------------
-
-    /// What a registry call threw in C#: UnauthorizedAccessException (Apply reports "Access denied") or another one.
-    pub enum RegErr {
-        Unauthorized(String),
-        Other(String),
-    }
-
-    impl RegErr {
-        pub fn message(&self) -> String {
-            match self {
-                RegErr::Unauthorized(m) | RegErr::Other(m) => m.clone(),
-            }
-        }
-    }
-
-    fn hive_of(h: &str) -> Result<(Hive, &'static str), RegErr> {
-        match h {
-            "HKLM" => Ok((Hive::LocalMachine, "HKEY_LOCAL_MACHINE")),
-            "HKCU" => Ok((Hive::CurrentUser, "HKEY_CURRENT_USER")),
-            _ => Err(RegErr::Other(format!("hive {}", h))),
-        }
-    }
-
-    fn fail(hive_name: &str, path: &str, e: String) -> RegErr {
-        if e == error_text(5) {
-            RegErr::Unauthorized(format!("Access to the registry key '{}\\{}' is denied.", hive_name, path))
-        } else {
-            RegErr::Other(e)
-        }
-    }
-
-    /// `OpenSubKey(path, writable)`: None when absent; a denied key throws (SecurityException in C#).
-    fn open(hive: &str, path: &str, writable: bool) -> Result<Option<Key>, RegErr> {
-        let (h, _) = hive_of(hive)?;
-        match Key::open_err(h, path, writable) {
-            Ok(k) => Ok(Some(k)),
-            Err(2) | Err(3) => Ok(None),
-            Err(5) => Err(RegErr::Other("Requested registry access is not allowed.".into())),
-            Err(c) => Err(RegErr::Other(error_text(c))),
-        }
-    }
-
-    fn create(hive: &str, path: &str) -> Result<Key, RegErr> {
-        let (h, n) = hive_of(hive)?;
-        Key::create(h, path).map_err(|e| fail(n, path, e))
-    }
+    // ---- the registry ------------------------------------------------------------------------------------------
 
     /// Lenient read (`Registry.LocalMachine.OpenSubKey(path)` where the C# code does not care why it is missing).
     fn lm(path: &str) -> Option<Key> {
@@ -858,132 +1010,9 @@ mod win {
         }
     }
 
-    /// `Enc(value)`: "" absent, d:int, b:HEX, s:text; anything else (QWORD, MULTI_SZ) "".
-    fn enc(v: Option<RegValue>) -> String {
-        match v {
-            None => String::new(),
-            Some(RegValue::Dword(d)) => format!("d:{}", d as i32),
-            Some(RegValue::Binary(b)) => format!("b:{}", b.iter().map(|x| format!("{:02X}", x)).collect::<String>()),
-            Some(RegValue::Sz(s)) | Some(RegValue::ExpandSz(s)) => format!("s:{}", s),
-            Some(_) => String::new(),
-        }
-    }
-
-    fn remember(bk: &mut Backup, hive: &str, path: &str, name: &str) -> Result<(), RegErr> {
-        let id = format!("{}|{}|{}", hive, path, name);
-        if bk.reg.contains_key(&id) {
-            return Ok(());
-        }
-        let k = open(hive, path, false)?;
-        bk.reg.insert(id, enc(k.and_then(|k| k.get(name))));
-        Ok(())
-    }
-
-    fn set_d(bk: &mut Backup, hive: &str, path: &str, name: &str, v: i32) -> Result<(), RegErr> {
-        remember(bk, hive, path, name)?;
-        let k = create(hive, path)?;
-        let n = hive_of(hive)?.1;
-        k.set(name, &RegValue::Dword(v as u32)).map_err(|e| fail(n, path, e))
-    }
-
-    fn set_b(bk: &mut Backup, hive: &str, path: &str, name: &str, v: &[u8]) -> Result<(), RegErr> {
-        remember(bk, hive, path, name)?;
-        let k = create(hive, path)?;
-        let n = hive_of(hive)?.1;
-        k.set(name, &RegValue::Binary(v.to_vec())).map_err(|e| fail(n, path, e))
-    }
-
-    fn del(bk: &mut Backup, hive: &str, path: &str, name: &str) -> Result<(), RegErr> {
-        let Some(k) = open(hive, path, true)? else { return Ok(()) };
-        if !k.value_names().iter().any(|x| ci::eq(x, name)) {
-            return Ok(());
-        }
-        remember(bk, hive, path, name)?;
-        let n = hive_of(hive)?.1;
-        k.delete_value(name, false).map_err(|e| fail(n, path, e))
-    }
-
-    /// Deletes a subkey; its values are remembered so the restore can recreate it.
-    fn del_key(bk: &mut Backup, path: &str) -> Result<(), RegErr> {
-        {
-            let Some(k) = open("HKLM", path, false)? else { return Ok(()) };
-            bk.reg.entry(format!("HKLM|{}|*", path)).or_insert_with(|| "s:key".into());
-            for n in k.value_names() {
-                remember(bk, "HKLM", path, &n)?;
-            }
-        }
-        let root = Key::open_err(Hive::LocalMachine, "", true).map_err(|c| fail("HKEY_LOCAL_MACHINE", path, error_text(c)))?;
-        root.delete_subkey_tree(path).map_err(|e| fail("HKEY_LOCAL_MACHINE", path, e))
-    }
-
     // ---- reading the PC -----------------------------------------------------------------------------------
 
-    /// DEVPKEY_PciDevice_InterruptSupport (bit 1 line, 2 MSI, 4 MSI-X), or None when it cannot be read.
-    fn interrupt_support(dev_inst: u32) -> Option<i32> {
-        let key = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 14 };
-        let mut buf = [0u8; 8];
-        let mut size = buf.len() as u32;
-        let mut ty: u32 = 0;
-        // SAFETY: buf has `size` bytes.
-        let rc = unsafe { CM_Get_DevNode_PropertyW(dev_inst, &key, &mut ty, buf.as_mut_ptr(), &mut size, 0) };
-        if rc != 0 || size < 4 || ty != 7 {
-            return None; // DEVPROP_TYPE_UINT32
-        }
-        Some(i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
-    }
-
-    /// Any allocated interrupt of the device is message-signalled (`Devices.Resources(devInst).Any(r => r.Message)`:
-    /// IRQ_DES_64 records of ALLOC_LOG_CONF, the top bit of Alloc_Num). A private copy of the system area's reader.
-    fn uses_msi_now(dev_inst: u32) -> bool {
-        let mut conf: usize = 0;
-        // SAFETY: plain out parameters; every handle is freed below.
-        unsafe {
-            if CM_Get_First_Log_Conf(&mut conf, dev_inst, 2 /* ALLOC_LOG_CONF */) != 0 {
-                return false;
-            }
-            let mut any = false;
-            let mut cur = conf;
-            loop {
-                let mut rd: usize = 0;
-                let mut rid: u32 = 0;
-                if CM_Get_Next_Res_Des(&mut rd, cur, 4 /* ResType_IRQ */, &mut rid, 0) != 0 {
-                    break;
-                }
-                let mut size: u32 = 0;
-                if CM_Get_Res_Des_Data_Size(&mut size, rd, 0) == 0 && size >= 16 {
-                    let mut data = vec![0u8; size as usize];
-                    if CM_Get_Res_Des_Data(rd, data.as_mut_ptr() as *mut core::ffi::c_void, size, 0) == 0 {
-                        let mut off = 0;
-                        while off + 16 <= data.len() {
-                            let alloc = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]);
-                            if alloc & 0x80000000 != 0 {
-                                any = true;
-                            }
-                            off += 24;
-                        }
-                    }
-                }
-                if cur != conf {
-                    CM_Free_Res_Des_Handle(cur);
-                }
-                cur = rd;
-            }
-            if cur != conf {
-                CM_Free_Res_Des_Handle(cur);
-            }
-            CM_Free_Log_Conf_Handle(conf);
-            any
-        }
-    }
-
-    /// The device offers MSI (see `msi_allowed`).
-    fn msi_capable(d: &AutoDevice) -> bool {
-        let uses = d.dev_inst != 0 && uses_msi_now(d.dev_inst);
-        let limit = lm(&format!("{}{}{}\\MessageSignaledInterruptProperties", ENUM_ROOT, d.id, IM_SUB)).is_some_and(|k| k.get("MessageNumberLimit").is_some());
-        IrqAuto::msi_allowed(if d.dev_inst != 0 { interrupt_support(d.dev_inst) } else { None }, uses, limit)
-    }
-
-    /// A battery (laptop, tablet, UPS reported as a battery) or Modern Standby: power saving is left alone.
+    /// A battery (laptop, tablet, UPS reported as a battery) or Modern Standby.
     pub fn battery_or_modern_standby() -> bool {
         // SAFETY: plain out parameters; caps is a 256-byte buffer (larger than SYSTEM_POWER_CAPABILITIES).
         unsafe {
@@ -1170,9 +1199,6 @@ mod win {
         if get_int(&k, "DevicePolicy").is_some_and(|p| p != 0) {
             return true;
         }
-        if get_int(&k, "DevicePriority").is_some_and(|p| p != 2) {
-            return true;
-        }
         k.get_binary("AssignmentSetOverride").is_some_and(|b| b.iter().any(|x| *x != 0))
     }
 
@@ -1309,552 +1335,34 @@ mod win {
         }
     }
 
-    /// Discovers the devices and plans their cores (nothing is written).
-    pub fn plan_now() -> Vec<AutoDevice> {
-        let mut devs = discover();
-        let topo = TopoBuilder::live();
-        // The game's processor mask is not an input: it steps around the device cores itself, so the layout plans
-        // against the game on every processor (mask 0), where the leading threads take the first cores.
-        IrqAuto::assign(&mut devs, topo.as_deref(), 0);
-        for n in devs.iter_mut().filter(|d| d.kind == AutoKind::Net && !d.wifi && !d.net_cx) {
-            n.nic_mode = nic_mode(n);
-        }
-        devs
-    }
-
-    /// NDIS network card: RSS, IRQ or BOTH (one queue planned).
-    fn nic_mode(n: &AutoDevice) -> String {
-        let (mut cap, mut configured, mut enabled) = (false, false, false);
-        let (mut queues, mut max_proc) = (0i32, 0i32);
-        if let Some(k) = lm(&format!("{}{}", CLASS_ROOT, n.driver_key)) {
-            configured = k.get("*RssBaseProcNumber").is_some() || k.get("*NumRssQueues").is_some();
-            let ndi = k.open_sub(r"Ndi\Params\*RssBaseProcNumber", false);
-            cap = configured || ndi.is_some();
-        }
-        if lm(&format!("{}{}", ENUM_ROOT, n.id)).is_some_and(|e| e.get("*RssBaseProcNumber").is_some()) {
-            cap = true;
-        }
-        let script = "Get-NetAdapter -IncludeHidden -EA 0 | ForEach-Object { $r = Get-NetAdapterRss -Name $_.Name -EA 0; if ($r) { $_.PnPDeviceID + '|' + [int]$r.Enabled + '|' + $r.NumberOfReceiveQueues + '|' + $r.MaxProcessors } }";
-        // Windows' own NetAdapter module only (SysExe.PowerShell: no profile, system module path).
-        let psi = SysExe::power_shell(script, &[]);
-        if let Ok(mut child) = psi.command().spawn() {
-            let out = child.stdout.take();
-            let err = child.stderr.take();
-            let reader = std::thread::spawn(move || {
-                let mut b = Vec::new();
-                if let Some(mut o) = out {
-                    let _ = o.read_to_end(&mut b);
-                }
-                String::from_utf8_lossy(&b).to_string()
-            });
-            let _drain = std::thread::spawn(move || {
-                if let Some(mut e) = err {
-                    let mut b = Vec::new();
-                    let _ = e.read_to_end(&mut b);
-                }
-            });
-            if wait_for(&mut child, 10000) {
-                let text = reader.join().unwrap_or_default();
-                for line in text.split('\n') {
-                    let f: Vec<&str> = line.trim().split('|').collect();
-                    if f.len() == 4 && ci::eq(f[0], &n.id) {
-                        cap = true;
-                        enabled = f[1] == "1";
-                        queues = f[2].trim().parse().unwrap_or(0);
-                        max_proc = f[3].trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-        }
-        IrqAuto::choose_nic_mode(cap, enabled, configured, queues, max_proc)
-    }
-
-    // ---- writing, with the backup -------------------------------------------------------------------------
-
-    /// The interrupt values of one device. priority None = deleted; policy None = untouched; 0 = written 0 and the mask
-    /// deleted. MSI is switched on only when the device offers it; the driver's MessageNumberLimit is never touched.
-    fn irq(bk: &mut Backup, d: &AutoDevice, priority: Option<i32>, policy: Option<i32>, mask: u64, log: &mut LogLines, delete_policy: bool) -> Result<(), RegErr> {
-        if IrqAuto::is_storage(&d.class, &d.name, &d.service) {
-            return Ok(());
-        }
-        let im = format!("{}{}{}", ENUM_ROOT, d.id, IM_SUB);
-        let ap = format!("{}\\Affinity Policy", im);
-        msi(bk, d, log)?;
-        match priority {
-            Some(p) => set_d(bk, "HKLM", &ap, "DevicePriority", p)?,
-            None => del(bk, "HKLM", &ap, "DevicePriority")?,
-        }
-        del_key(bk, &format!("{}\\Priority", im))?;
-        if delete_policy {
-            del(bk, "HKLM", &ap, "DevicePolicy")?;
-            del(bk, "HKLM", &ap, "AssignmentSetOverride")?;
-        } else if policy == Some(4) && mask != 0 {
-            set_d(bk, "HKLM", &ap, "DevicePolicy", 4)?;
-            set_b(bk, "HKLM", &ap, "AssignmentSetOverride", &mask.to_le_bytes())?;
-        } else if policy.is_some() {
-            set_d(bk, "HKLM", &ap, "DevicePolicy", 0)?;
-            del(bk, "HKLM", &ap, "AssignmentSetOverride")?;
-        }
-        Ok(())
-    }
-
-    /// 1.17.4-test2: a device the layout leaves alone gets back the affinity values it had before an older layout
-    /// changed them (DevicePolicy, AssignmentSetOverride; with `rss` also the RSS values of a network card's driver
-    /// key), so no pin of an older layout stays behind. The values come from the backup and go through
-    /// `restore_entry`, the allow-listed writer of the full restore. An entry is taken out of the backup only after
-    /// its value is back (the pattern of `cleanup_legacy`): what the registry holds then is the original, and a
-    /// later "Restore all devices" has nothing left to do for it. A device the backup does not know is not touched.
-    /// A value that cannot be put back keeps its entry and the error goes to the caller's line.
-    fn put_back_affinity(bk: &mut Backup, d: &AutoDevice, rss: bool) -> Result<(), RegErr> {
-        if IrqAuto::is_storage(&d.class, &d.name, &d.service) {
-            return Ok(());
-        }
-        for (id, enc) in IrqAuto::affinity_entries(bk, &d.id, if rss { Some(d.driver_key.as_str()) } else { None }) {
-            restore_entry(&id, &enc)?;
-            bk.reg.shift_remove(&id);
-        }
-        Ok(())
-    }
-
-    fn msi(bk: &mut Backup, d: &AutoDevice, log: &mut LogLines) -> Result<(), RegErr> {
-        if msi_capable(d) {
-            set_d(bk, "HKLM", &format!("{}{}{}\\MessageSignaledInterruptProperties", ENUM_ROOT, d.id, IM_SUB), "MSISupported", 1)
-        } else {
-            log.push((lf!("{0}: MSI left as it is (the device does not offer it)", d.name.as_str()), true));
-            Ok(())
-        }
-    }
-
-    fn rss(bk: &mut Backup, d: &AutoDevice, lp: i32) -> Result<(), RegErr> {
-        let c = format!("{}{}", CLASS_ROOT, d.driver_key);
-        let values = [1, lp, 0, 1, 0, lp];
-        for (i, n) in RSS_NAMES.iter().enumerate() {
-            set_d(bk, "HKLM", &c, n, values[i])?;
-        }
-        del(bk, "HKLM", &c, "*NumaNodeId")
-    }
-
-    fn rss_clear(bk: &mut Backup, d: &AutoDevice) -> Result<(), RegErr> {
-        let c = format!("{}{}", CLASS_ROOT, d.driver_key);
-        for n in RSS_NAMES.iter().copied().chain(std::iter::once("*NumaNodeId")) {
-            del(bk, "HKLM", &c, n)?;
-        }
-        Ok(())
-    }
-
-    /// 1.17.4-test2: the wired network card's interrupt moderation off (`*InterruptModeration` = "0" in its driver key),
-    /// only when the driver exposes the keyword and the value is "1" or absent; the old value is backed up first. The
-    /// caller applies the desktop rule. The adapter is not restarted: it works after a restart of Windows. Returns
-    /// true when the value was written.
-    fn moderation_off(bk: &mut Backup, d: &AutoDevice) -> Result<bool, RegErr> {
-        if !ci::starts_with(&d.driver_key, NET_CLASS) {
-            return Ok(false);
-        }
-        let c = format!("{}{}", CLASS_ROOT, d.driver_key);
-        let Some(k) = lm(&c) else { return Ok(false) };
-        let exposed = k.open_sub(&format!(r"Ndi\Params\{}", MODERATION), false).is_some();
-        if !IrqAuto::moderation_off_wanted(exposed, true, &enc(k.get(MODERATION))) {
-            return Ok(false);
-        }
-        drop(k);
-        remember(bk, "HKLM", &c, MODERATION)?;
-        let w = create("HKLM", &c)?;
-        w.set(MODERATION, &RegValue::Sz("0".into())).map_err(|e| fail("HKEY_LOCAL_MACHINE", &c, e))?;
-        Ok(true)
-    }
-
-    /// Power saving off for one device: class-key PnPCapabilities bit 0x08 and WMI MSPower_DeviceEnable.
-    fn power_off(bk: &mut Backup, id: &str, driver_key: &str, log: &mut LogLines) -> Result<(), RegErr> {
-        if !driver_key.is_empty() {
-            let c = format!("{}{}", CLASS_ROOT, driver_key);
-            let cur = Key::open(Hive::LocalMachine, &c, false).and_then(|k| get_int(&k, "PnPCapabilities")).unwrap_or(0);
-            set_d(bk, "HKLM", &c, "PnPCapabilities", cur | 0x08)?;
-        }
-        let wmi = &mut bk.wmi;
-        let r = super::super::wmi::device_enable(|key, enable| {
-            if !ci::starts_with(&key.replace('#', "\\"), id) {
-                return None;
-            }
-            wmi.entry(key.to_string()).or_insert(enable == Some(true));
-            Some(false)
-        });
-        if let Err(e) = r {
-            log.push((lf!("{0}: the power-saving switch was not changed ({1})", id, e.as_str()), false));
-        }
-        Ok(())
-    }
-
-    fn root_hubs(controller: u32) -> Vec<(String, String)> {
-        let mut res = Vec::new();
-        let mut child: u32 = 0;
-        // SAFETY: plain out parameters.
-        if unsafe { CM_Get_Child(&mut child, controller, 0) } != 0 {
-            return res;
-        }
-        for _ in 0..64 {
-            let id = id_of(child);
-            if ci::contains(&id, "ROOT_HUB") {
-                let drv = lm(&format!("{}{}", ENUM_ROOT, id)).and_then(|k| k.get_string("Driver")).unwrap_or_default();
-                res.push((id, drv));
-            }
-            let mut next: u32 = 0;
-            // SAFETY: plain out parameter.
-            if unsafe { CM_Get_Sibling(&mut next, child, 0) } != 0 {
-                break;
-            }
-            child = next;
-        }
-        res
-    }
-
     // Power plan: USB selective suspend of the active plan.
     const USB_SUB: u128 = 0x2a737441_1930_4402_8d77_b2bebba308a3;
     const USB_SUSPEND: u128 = 0x48e6b7a6_50f5_4782_a5d4_53bb8f07e226;
 
-    /// The USB selective suspend of the active plan, mains power (AC) only. The battery (DC) value is never changed;
-    /// restore_dc only puts back a DC value that an older version (before 1.12.0) changed.
-    fn usb_suspend_plan(bk: &mut Backup, ac: u32, restore_dc: Option<u32>, remember: bool) {
+    /// Puts the USB selective suspend of the active plan back (mains and battery). The old backups do not name their
+    /// plan, so it is the one in force now.
+    pub fn usb_suspend(ac: u32, dc: u32) -> Result<(), String> {
+        let ok = |rc: u32| if rc == 0 { Ok(()) } else { Err(error_text(rc)) };
         // SAFETY: plain power API calls; the scheme pointer is freed with LocalFree.
         unsafe {
             let mut p: *mut GUID = std::ptr::null_mut();
-            if PowerGetActiveScheme(std::ptr::null_mut(), &mut p) != 0 {
-                return;
-            }
+            ok(PowerGetActiveScheme(std::ptr::null_mut(), &mut p))?;
             let scheme = *p;
             LocalFree(p as *mut core::ffi::c_void);
             let (sub, set) = (GUID::from_u128(USB_SUB), GUID::from_u128(USB_SUSPEND));
-            if remember && bk.usb_suspend.is_none() {
-                let (mut a, mut d) = (0u32, 0u32);
-                PowerReadACValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, &mut a);
-                PowerReadDCValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, &mut d);
-                bk.usb_suspend = Some(vec![a, d]);
-            }
-            PowerWriteACValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, ac);
-            if let Some(dc) = restore_dc {
-                let mut now = 0u32;
-                if PowerReadDCValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, &mut now) == 0 && now != dc {
-                    PowerWriteDCValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, dc);
-                }
-            }
-            PowerSetActiveScheme(std::ptr::null_mut(), &scheme);
+            ok(PowerWriteACValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, ac))?;
+            ok(PowerWriteDCValueIndex(std::ptr::null_mut(), &scheme, &sub, &set, dc))?;
+            ok(PowerSetActiveScheme(std::ptr::null_mut(), &scheme))
         }
     }
 
-    fn mark_pending() -> Result<(), String> {
-        match MARK_PENDING_HOOK.get() {
-            Some(h) => h(),
-            None => Err("the boot guard is not connected".into()),
-        }
-    }
-
-    /// Writes the plan: ReservedCpuSets removed, every device (Wi-Fi and storage skipped), the power plan's USB
-    /// selective suspend (mains power, desktops only). Only a device with a core gets an affinity policy; every
-    /// other one gets back the affinity values it had before an older layout changed them (`put_back_affinity`). The boot guard's marker is saved first;
-    /// without it nothing is written. Returns lines for the log; Err where C# lets an exception out.
-    pub fn apply(devs: &[AutoDevice]) -> Result<LogLines, String> {
-        let mut lines: LogLines = Vec::new();
-        if Flags::refuse(Flags::DEVICES_WRITE, L::t("Device policy write")) {
-            lines.push((L::t("The feature flag devices-write is closed").to_string(), false));
-            return Ok(lines);
-        }
-        if let Err(e) = mark_pending() {
-            lines.push((lf!("Nothing was written: the safety marker could not be saved ({0})", e.as_str()), false));
-            return Ok(lines);
-        }
-        let mut bk = IrqAuto::load();
-        let mut log: LogLines = Vec::new();
-        let power = !battery_or_modern_standby();
-        if !power {
-            lines.push((L::t("Battery or Modern Standby found: USB and network power saving stay as Windows set them").to_string(), true));
-        }
-        let body = (|| -> Result<(), RegErr> {
-            del(&mut bk, "HKLM", KERNEL_KEY, "ReservedCpuSets")?;
-            for d in devs {
-                let r = (|| -> Result<bool, RegErr> {
-                    let s = d.slot.as_ref();
-                    let placed = s.is_some_and(|s| s.mask != 0);
-                    let mask = s.map(|s| s.mask).unwrap_or(0);
-                    // The words of the plan for the three movable kinds ("moved to processor N: ..." / "left alone: ...").
-                    let why = s.map(|s| s.why.clone()).filter(|w| !w.is_empty());
-                    let what: String = match d.kind {
-                        AutoKind::Usb if placed => {
-                            irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
-                        }
-                        AutoKind::Usb if s.is_some() => {
-                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
-                            put_back_affinity(&mut bk, d, false)?;
-                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
-                        }
-                        AutoKind::Usb => {
-                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
-                            put_back_affinity(&mut bk, d, false)?;
-                            L::t("Windows decides").to_string()
-                        }
-                        AutoKind::Gpu if d.igpu => {
-                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
-                            put_back_affinity(&mut bk, d, false)?;
-                            L::t("integrated graphics: Windows decides").to_string()
-                        }
-                        AutoKind::Gpu if placed => {
-                            irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
-                        }
-                        AutoKind::Gpu => {
-                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
-                            put_back_affinity(&mut bk, d, false)?;
-                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
-                        }
-                        AutoKind::Audio if d.display_audio => {
-                            msi(&mut bk, d, &mut log)?;
-                            L::t("display audio: MSI only").to_string()
-                        }
-                        AutoKind::Audio => {
-                            irq(&mut bk, d, None, None, 0, &mut log, false)?;
-                            put_back_affinity(&mut bk, d, false)?;
-                            L::t("Windows decides").to_string()
-                        }
-                        AutoKind::Net if d.wifi => {
-                            lines.push((lf!("{0}: Wi-Fi, not touched", d.name.as_str()), true));
-                            return Ok(false);
-                        }
-                        AutoKind::Net if d.net_cx && placed => {
-                            irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            why.unwrap_or_else(|| lf!("processor {0}", Masks::ranges(mask)))
-                        }
-                        AutoKind::Net if !placed => {
-                            irq(&mut bk, d, Some(3), None, 0, &mut log, false)?;
-                            // also the receive queue (RSS) an older layout sent to the card's old core
-                            put_back_affinity(&mut bk, d, true)?;
-                            why.unwrap_or_else(|| L::t("high priority, no core of its own").to_string())
-                        }
-                        AutoKind::Net => {
-                            let lp = mask.trailing_zeros() as i32;
-                            if d.nic_mode == "RSS" {
-                                irq(&mut bk, d, Some(3), None, 0, &mut log, true)?;
-                            } else {
-                                irq(&mut bk, d, Some(3), Some(4), mask, &mut log, false)?;
-                            }
-                            if d.nic_mode == "IRQ" {
-                                rss_clear(&mut bk, d)?;
-                            } else {
-                                rss(&mut bk, d, lp)?;
-                            }
-                            match why {
-                                Some(w) => lf!("{0} (mode {1})", w.as_str(), d.nic_mode.as_str()),
-                                None => lf!("processor {0}, mode {1}", lp, d.nic_mode.as_str()),
-                            }
-                        }
-                        AutoKind::Stor => {
-                            lines.push((lf!("{0}: storage, never touched", d.name.as_str()), true));
-                            return Ok(false);
-                        }
-                    };
-                    if d.kind == AutoKind::Usb && power {
-                        let mut hubs = vec![(d.id.clone(), d.driver_key.clone())];
-                        hubs.extend(root_hubs(d.dev_inst));
-                        for (id, drv) in hubs {
-                            let dp = format!("{}{}\\Device Parameters", ENUM_ROOT, id);
-                            set_d(&mut bk, "HKLM", &dp, "SelectiveSuspendEnabled", 0)?;
-                            set_d(&mut bk, "HKLM", &dp, "EnhancedPowerManagementEnabled", 0)?;
-                            power_off(&mut bk, &id, &drv, &mut log)?;
-                        }
-                    }
-                    if d.kind == AutoKind::Net && power {
-                        power_off(&mut bk, &d.id, &d.driver_key, &mut log)?;
-                        // 1.17.4-test2 (Wi-Fi never gets here: it returned above)
-                        if moderation_off(&mut bk, d)? {
-                            log.push((lf!("{0}: network card, interrupt moderation off", d.name.as_str()), true));
-                        }
-                    }
-                    lines.push((lf!("{0}: {1}", d.name.as_str(), what.as_str()), true));
-                    Ok(true)
-                })();
-                if let Err(e) = r {
-                    lines.push((lf!("{0}: {1}", d.name.as_str(), e.message().as_str()), false));
-                }
-            }
-            if power && devs.iter().any(|d| d.kind == AutoKind::Usb) {
-                usb_suspend_plan(&mut bk, 0, None, true);
-            }
-            // One line for each of the three movable kinds this PC does not have.
-            let slots: Vec<IrqSlot> = devs.iter().filter_map(|d| d.slot.clone()).collect();
-            lines.extend(IrqLayout::not_found(&slots).into_iter().map(|l| (l, true)));
-            Ok(())
-        })();
-        let escaped = match body {
-            Ok(()) => None,
-            Err(RegErr::Unauthorized(_)) => {
-                lines.push((L::t("Access denied: run as administrator").to_string(), false));
-                None
-            }
-            Err(RegErr::Other(m)) => Some(m),
-        };
-        IrqAuto::save(&bk)?; // finally
-        if let Some(m) = escaped {
-            return Err(m);
-        }
-        lines.extend(log);
-        Ok(lines)
-    }
-
-    fn restore_entry(id: &str, enc: &str) -> Result<(), RegErr> {
-        if !IrqAuto::allowed_entry(id, enc) {
-            AppLog::add_sev(lf!("Device backup: {0} is not a value the program writes; it was not restored", id), Sev::Warn);
-            return Ok(());
-        }
-        let f: Vec<&str> = id.split('|').collect();
-        if enc.is_empty() {
-            if let Some(k) = open(f[0], f[1], true)? {
-                let n = hive_of(f[0])?.1;
-                k.delete_value(f[2], false).map_err(|e| fail(n, f[1], e))?;
-            }
-            return Ok(());
-        }
-        let w = create(f[0], f[1])?;
-        let n = hive_of(f[0])?.1;
-        let v = if let Some(x) = enc.strip_prefix("d:") {
-            RegValue::Dword(x.parse::<i32>().map_err(|e| RegErr::Other(e.to_string()))? as u32)
-        } else if let Some(x) = enc.strip_prefix("b:") {
-            let b: Result<Vec<u8>, _> = (0..x.len() / 2).map(|i| u8::from_str_radix(&x[2 * i..2 * i + 2], 16)).collect();
-            RegValue::Binary(b.map_err(|e| RegErr::Other(e.to_string()))?)
-        } else if let Some(x) = enc.strip_prefix("s:") {
-            RegValue::Sz(x.to_string())
-        } else {
-            return Ok(());
-        };
-        w.set(f[2], &v).map_err(|e| fail(n, f[1], e))
-    }
-
-    fn create_key_hklm(path: &str) -> Result<(), String> {
-        Key::create(Hive::LocalMachine, path).map(|_| ())
-    }
-
-    /// Puts back everything the automatic layout changed (part of "Restore all devices"). Err where C# lets an
-    /// exception out (a deleted key that cannot be made again, the file that cannot be deleted).
-    pub fn revert_extras() -> Result<(), String> {
-        if !IrqAuto::has_backup() {
-            return Ok(());
-        }
-        let mut bk = IrqAuto::load(); // only allowed entries (Clean)
-        for id in bk.reg.keys().filter(|k| k.ends_with("|*") && k.starts_with("HKLM|")) {
-            create_key_hklm(id.split('|').nth(1).unwrap_or(""))?;
-        }
-        for (id, enc) in bk.reg.iter().filter(|(k, _)| !k.ends_with("|*")) {
-            let _ = restore_entry(id, enc);
-        }
-        if !bk.wmi.is_empty() {
-            let want = bk.wmi.clone();
-            let _ = super::super::wmi::device_enable(|key, _| want.get(key).copied());
-        }
-        if let Some(u) = bk.usb_suspend.clone() {
-            if u.len() == 2 {
-                usb_suspend_plan(&mut bk, u[0], Some(u[1]), false);
-            }
-        }
-        let p = IrqAuto::backup_path()?;
-        match std::fs::remove_file(&p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// First start of 1.12.0: an automatic layout written by an older version (it could touch storage controllers,
-    /// force MSI, change laptop power saving and RawMouseThrottleDuration) is reverted from its backup, then the safe
-    /// layout of this version is planned and written again, with the boot guard. Takes effect after a restart.
-    pub fn redo_old_layout() -> Result<LogLines, String> {
-        let mut log: LogLines = Vec::new();
-        if !IrqAuto::has_backup() {
-            return Ok(log);
-        }
-        revert_extras()?;
-        log.push((L::t("The automatic device layout of an older version was reverted: it could touch storage, force MSI and change power saving on laptops").to_string(), true));
-        if !Flags::open(Flags::DEVICES_WRITE) {
-            log.push((L::t("Restart Windows: the device values are back as they were before the layout").to_string(), true));
-            return Ok(log);
-        }
-        log.push((L::t("The new safe device layout is written again:").to_string(), true));
-        log.extend(apply(&plan_now())?);
-        log.push((L::t("Restart Windows: the new safe device layout starts working after the restart").to_string(), true));
-        Ok(log)
-    }
-
-    fn storage_instance(id: &str) -> bool {
+    pub fn storage_instance(id: &str) -> bool {
         let Some(k) = lm(&format!("{}{}", ENUM_ROOT, id)) else { return false };
         let mut desc = k.get_string("FriendlyName").or_else(|| k.get_string("DeviceDesc")).unwrap_or_default();
         if let Some(semi) = desc.rfind(';') {
             desc = desc[semi + 1..].to_string();
         }
         IrqAuto::is_storage(&k.get_string("Class").unwrap_or_default(), &desc, &k.get_string("Service").unwrap_or_default())
-    }
-
-    /// At every start: what older versions wrote and 1.12.0 no longer does is put back from the backup:
-    /// RawMouseThrottleDuration (it only affects windows in the background) and every value of a storage controller.
-    /// guess_raw_mouse: with no backup at all, a RawMouseThrottleDuration of exactly 20 (the value older versions wrote)
-    /// is removed (the caller does that only once). Returns lines for the log.
-    pub fn cleanup_legacy(guess_raw_mouse: bool) -> Result<Vec<String>, String> {
-        let mut log = Vec::new();
-        if IrqAuto::has_backup() {
-            let mut bk = IrqAuto::load();
-            let mut changed = false;
-            if let Some(enc) = bk.reg.get(RAW_MOUSE_ID).cloned() {
-                match restore_entry(RAW_MOUSE_ID, &enc) {
-                    Ok(()) => {
-                        bk.reg.shift_remove(RAW_MOUSE_ID);
-                        changed = true;
-                        log.push(L::t("RawMouseThrottleDuration is back to your previous value (it only affected windows in the background)").to_string());
-                    }
-                    Err(e) => log.push(lf!("RawMouseThrottleDuration: {0}", e.message().as_str())),
-                }
-            }
-            let mut by_device: IndexMap<String, Vec<String>> = IndexMap::new();
-            for k in bk.reg.keys() {
-                if let Some(d) = IrqAuto::device_of_entry(k) {
-                    by_device.entry(d).or_default().push(k.clone());
-                }
-            }
-            for (dev, keys) in by_device {
-                if !storage_instance(&dev) {
-                    continue;
-                }
-                let r = (|| -> Result<(), RegErr> {
-                    for id in keys.iter().filter(|k| k.ends_with("|*") && k.starts_with("HKLM|")) {
-                        create_key_hklm(id.split('|').nth(1).unwrap_or("")).map_err(RegErr::Other)?;
-                    }
-                    for id in keys.iter().filter(|k| !k.ends_with("|*")) {
-                        let enc = bk.reg.get(id).cloned().unwrap_or_default();
-                        restore_entry(id, &enc)?;
-                    }
-                    for id in &keys {
-                        bk.reg.shift_remove(id);
-                    }
-                    Ok(())
-                })();
-                match r {
-                    Ok(()) => {
-                        changed = true;
-                        log.push(lf!("Storage controller {0}: its interrupt values are back as they were (storage is no longer touched); restart Windows", dev.as_str()));
-                    }
-                    Err(e) => log.push(lf!("Storage controller {0}: {1}", dev.as_str(), e.message().as_str())),
-                }
-            }
-            if changed {
-                if bk.is_empty() {
-                    std::fs::remove_file(IrqAuto::backup_path()?).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) })?;
-                } else {
-                    IrqAuto::save(&bk)?;
-                }
-            }
-        } else if guess_raw_mouse {
-            if let Some(k) = Key::open(Hive::CurrentUser, r"Control Panel\Mouse", true) {
-                if get_int(&k, "RawMouseThrottleDuration") == Some(20) {
-                    let _ = k.delete_value("RawMouseThrottleDuration", false);
-                    log.push(L::t("RawMouseThrottleDuration 20 written by an older version was removed (it only affected windows in the background)").to_string());
-                }
-            }
-        }
-        Ok(log)
     }
 
     #[allow(dead_code)]
@@ -1868,21 +1376,6 @@ impl IrqAuto {
     pub fn discover() -> Vec<AutoDevice> {
         win::discover()
     }
-    pub fn plan_now() -> Vec<AutoDevice> {
-        win::plan_now()
-    }
-    pub fn apply(devs: &[AutoDevice]) -> Result<LogLines, String> {
-        win::apply(devs)
-    }
-    pub fn revert_extras() -> Result<(), String> {
-        win::revert_extras()
-    }
-    pub fn redo_old_layout() -> Result<LogLines, String> {
-        win::redo_old_layout()
-    }
-    pub fn cleanup_legacy(guess_raw_mouse: bool) -> Result<Vec<String>, String> {
-        win::cleanup_legacy(guess_raw_mouse)
-    }
     pub fn battery_or_modern_standby() -> bool {
         win::battery_or_modern_standby()
     }
@@ -1894,21 +1387,6 @@ impl IrqAuto {
     pub fn discover() -> Vec<AutoDevice> {
         Vec::new()
     }
-    pub fn plan_now() -> Vec<AutoDevice> {
-        Vec::new()
-    }
-    pub fn apply(_devs: &[AutoDevice]) -> Result<LogLines, String> {
-        Err("not supported on this platform".into())
-    }
-    pub fn revert_extras() -> Result<(), String> {
-        Ok(())
-    }
-    pub fn redo_old_layout() -> Result<LogLines, String> {
-        Ok(Vec::new())
-    }
-    pub fn cleanup_legacy(_guess_raw_mouse: bool) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
     pub fn battery_or_modern_standby() -> bool {
         true
     }
@@ -1918,6 +1396,152 @@ impl IrqAuto {
 mod tests {
     use super::*;
     use crate::base::testrand::{iterations, Rand};
+
+    /// The PC under the undo, in memory.
+    #[derive(Default)]
+    struct FakePc {
+        calls: std::sync::Mutex<Vec<String>>,
+        refuse: std::sync::Mutex<Vec<String>>,
+    }
+    impl UndoPc for FakePc {
+        fn device_enable(&self, i: &str, on: bool) -> Result<bool, String> {
+            if crate::base::hooks::lock(&self.refuse).iter().any(|r| r == i) {
+                return Err("0x80041003".into());
+            }
+            crate::base::hooks::lock(&self.calls).push(format!("{} {}", i, on));
+            Ok(true)
+        }
+        fn usb_suspend(&self, ac: u32, dc: u32) -> Result<(), String> {
+            if crate::base::hooks::lock(&self.refuse).iter().any(|r| r == "usb") {
+                return Err("denied".into());
+            }
+            crate::base::hooks::lock(&self.calls).push(format!("usb {} {}", ac, dc));
+            Ok(())
+        }
+        fn is_storage(&self, i: &str) -> bool {
+            i.contains("NVME")
+        }
+    }
+
+    struct Pc {
+        st: Arc<crate::system::irq_store::MemIrqStore>,
+        pc: Arc<FakePc>,
+        dir: PathBuf,
+        _g: std::sync::MutexGuard<'static, ()>,
+    }
+    const DEV: &str = r"PCI\VEN_10DE&DEV_2D04&SUBSYS_00000000&REV_A1\4&2f9a8b1&0&0008";
+    const DISK: &str = r"PCI\NVME&DEV_1\4&1&0&0008";
+
+    impl Pc {
+        fn new() -> Pc {
+            let g = crate::base::hooks::static_hooks();
+            let dir = std::env::temp_dir().join(format!("ds-irqauto-{}", crate::system::util::guid_n()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let d2 = dir.clone();
+            crate::base::state_dir::STORE_DIR_HOOK.set(Some(Arc::new(move || d2.clone())));
+            let st = Arc::new(crate::system::irq_store::MemIrqStore::default());
+            for p in [format!("{}{}", ENUM_ROOT, DEV), format!("{}{}", ENUM_ROOT, DISK), format!("{}{}0001", CLASS_ROOT, NET_CLASS)] {
+                st.create_key("HKLM", &p).unwrap();
+            }
+            crate::system::irq_store::IRQ_STORE_HOOK.set(Some(st.clone()));
+            let pc = Arc::new(FakePc::default());
+            UNDO_HOOK.set(Some(pc.clone()));
+            Pc { st, pc, dir, _g: g }
+        }
+        fn policy(dev: &str) -> String {
+            format!("{}{}{}\\Affinity Policy", ENUM_ROOT, dev, IM_SUB)
+        }
+        /// The layout as an older version left it, and its backup.
+        fn old_layout(&self) {
+            let mut b = Backup::default();
+            for dev in [DEV, DISK] {
+                let ap = Self::policy(dev);
+                self.st.set("HKLM", &ap, "DevicePolicy", &IrqValue::Dword(4)).unwrap();
+                self.st.set("HKLM", &ap, "AssignmentSetOverride", &IrqValue::Binary(vec![0, 64])).unwrap();
+                b.reg.insert(format!("HKLM|{}|DevicePolicy", ap), String::new());
+                b.reg.insert(format!("HKLM|{}|AssignmentSetOverride", ap), if dev == DEV { "d:16".into() } else { String::new() });
+            }
+            b.reg.insert(format!("HKLM|{}{}{}\\Priority|*", ENUM_ROOT, DEV, IM_SUB), "s:key".into());
+            b.reg.insert(format!("HKLM|{}{}0001|{}", CLASS_ROOT, NET_CLASS, MODERATION), "s:1".into());
+            b.reg.insert(format!("HKLM|{}{}0009|PnPCapabilities", CLASS_ROOT, NET_CLASS), "d:24".into()); // an adapter that is gone
+            b.wmi.insert(format!("{}_0", DEV.to_uppercase()), true);
+            b.wmi.insert("USB\\ROOT_HUB30\\5&1&0&0_0".into(), true);
+            b.usb_suspend = Some(vec![1, 1]);
+            IrqAuto::save(&b).unwrap();
+        }
+    }
+    impl Drop for Pc {
+        fn drop(&mut self) {
+            crate::base::state_dir::STORE_DIR_HOOK.set(None);
+            crate::system::irq_store::IRQ_STORE_HOOK.set(None);
+            UNDO_HOOK.set(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 2.1.1-test7: the undo of the old layout puts everything back; what fails stays in the backup and is named, the
+    /// rest is not tried twice, and the file goes only when nothing is left.
+    #[test]
+    fn the_undo_of_the_old_layout_keeps_what_failed() {
+        let p = Pc::new();
+        p.old_layout();
+        *crate::base::hooks::lock(&p.pc.refuse) = vec![format!("{}_0", DEV.to_uppercase()), "usb".into()];
+        *crate::base::hooks::lock(&p.st.denied) = vec![Pc::policy(DISK)];
+        let e = IrqAuto::revert_extras().unwrap_err();
+        assert!(e.contains("denied") && e.contains("0x80041003"), "{}", e);
+        assert_eq!(Some(IrqValue::Dword(16)), p.st.value(&Pc::policy(DEV), "AssignmentSetOverride")); // in its own type
+        assert_eq!(None, p.st.value(&Pc::policy(DEV), "DevicePolicy"));
+        assert!(p.st.has_key("HKLM", &format!("{}{}{}\\Priority", ENUM_ROOT, DEV, IM_SUB)).unwrap());
+        assert!(!p.st.has_key("HKLM", &format!("{}{}0009", CLASS_ROOT, NET_CLASS)).unwrap()); // no dead key
+        let (left, _) = IrqAuto::load().unwrap();
+        assert_eq!((2, 1, true), (left.reg.len(), left.wmi.len(), left.usb_suspend.is_some()));
+        assert_eq!(vec!["USB\\ROOT_HUB30\\5&1&0&0_0 true"], *crate::base::hooks::lock(&p.pc.calls));
+        crate::base::hooks::lock(&p.pc.refuse).clear();
+        crate::base::hooks::lock(&p.st.denied).clear();
+        assert_eq!(Ok(()), IrqAuto::revert_extras());
+        assert!(!IrqAuto::has_backup() && p.st.value(&Pc::policy(DISK), "DevicePolicy").is_none());
+        assert_eq!(3, crate::base::hooks::lock(&p.pc.calls).len());
+    }
+
+    /// 2.1.1-test7: a backup that cannot be read is kept and reported, not deleted as if it were empty.
+    #[test]
+    fn an_unreadable_layout_backup_is_kept() {
+        let p = Pc::new();
+        std::fs::write(IrqAuto::backup_path().unwrap(), "{ broken").unwrap();
+        assert!(IrqAuto::revert_extras().unwrap_err().contains(IrqAuto::BACKUP_NAME));
+        assert!(IrqAuto::redo_old_layout().is_err() && IrqAuto::cleanup_legacy(true).is_err());
+        assert!(IrqAuto::has_backup());
+        let _ = p;
+    }
+
+    /// Owner's rule (interrupts only by hand): the update from a version before 1.12 reverts the old layout and writes
+    /// no new one.
+    #[test]
+    fn the_old_layout_is_only_reverted() {
+        let p = Pc::new();
+        assert!(IrqAuto::redo_old_layout().unwrap().is_empty()); // nothing to do
+        p.old_layout();
+        assert_eq!(2, IrqAuto::redo_old_layout().unwrap().len());
+        for d in [DEV, DISK] {
+            assert_eq!(None, p.st.value(&Pc::policy(d), "DevicePolicy"), "{}", d);
+        }
+        assert!(!IrqAuto::has_backup());
+    }
+
+    /// Storage values go back at every start, the rest of the backup stays for the undo.
+    #[test]
+    fn only_the_storage_values_go_back_at_the_start() {
+        let p = Pc::new();
+        p.old_layout();
+        assert_eq!(1, IrqAuto::cleanup_legacy(false).unwrap().len());
+        assert_eq!((None, Some(IrqValue::Dword(4))), (p.st.value(&Pc::policy(DISK), "DevicePolicy"), p.st.value(&Pc::policy(DEV), "DevicePolicy")));
+        assert!(IrqAuto::cleanup_legacy(false).unwrap().is_empty() && IrqAuto::has_backup());
+        // the value older versions wrote without a backup
+        std::fs::remove_file(IrqAuto::backup_path().unwrap()).unwrap();
+        p.st.set("HKCU", r"Control Panel\Mouse", "RawMouseThrottleDuration", &IrqValue::Dword(20)).unwrap();
+        assert_eq!(1, IrqAuto::cleanup_legacy(true).unwrap().len());
+        assert_eq!(Ok(None), p.st.get("HKCU", r"Control Panel\Mouse", "RawMouseThrottleDuration"));
+    }
 
     /// IrqLayoutTests.Device_recognition_follows_the_rules
     #[test]
@@ -2270,5 +1894,54 @@ mod tests {
         assert_eq!(Some(1u64 << 12), IrqAuto::original_affinity_in(&b, dev));
         b.reg.insert(format!("HKLM|{}|AssignmentSetOverride", ap), "".into());
         assert_eq!(Some(0), IrqAuto::original_affinity_in(&b, dev));
+    }
+
+    /// 2.1.1-test2: *RssProfile is no longer written, but the value 2.1.1-test1 wrote (4) and any original stay values
+    /// the backup may hold and put back.
+    #[test]
+    fn rss_profile_of_test1_stays_restorable() {
+        for enc in ["", "d:4", "s:4", "d:1"] {
+            assert!(IrqAuto::allowed_entry(&format!("HKLM|{}|*RssProfile", NIC), enc), "{}", enc);
+        }
+        assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|*RssProfile", NIC), "s:Balanced"));
+        assert!(!IrqAuto::allowed_entry(&format!("HKLM|{}|*RssProfile", ap()), "d:4"));
+    }
+
+    /// 2.1.1-test1: the backed-up *RssProfile is put back where the pin does not write it, and with the other RSS
+    /// values of a card the layout leaves alone; nothing when the backup holds none (the program never wrote it).
+    #[test]
+    fn rss_profile_is_put_back_from_the_backup() {
+        let drv = &NIC[CLASS_ROOT.len()..];
+        let id = format!("HKLM|{}|*RssProfile", NIC);
+        let mut b = Backup::default();
+        assert_eq!(None, IrqAuto::rss_profile_entry(&b, drv));
+        b.reg.insert(id.clone(), "".into());
+        assert_eq!(Some((id.clone(), String::new())), IrqAuto::rss_profile_entry(&b, drv));
+        b.reg.insert(id.clone(), "s:6".into());
+        assert_eq!(Some((id.clone(), "s:6".to_string())), IrqAuto::rss_profile_entry(&b, drv));
+        assert!(IrqAuto::affinity_entries(&b, &GPU[ENUM_ROOT.len()..], Some(drv)).iter().any(|(i, _)| *i == id));
+        // outside the network class: never
+        assert_eq!(None, IrqAuto::rss_profile_entry(&b, r"{36fc9e60-c465-11cf-8056-444553540000}\0001"));
+        b.reg.insert(id.clone(), "s:evil".into());
+        assert_eq!(None, IrqAuto::rss_profile_entry(&b, drv));
+    }
+
+    /// 2.1.1-test1: DevicePriority is never written; only a value the program wrote where the device had none (the
+    /// backup says absent) may be deleted. A backed-up old value stays allowed, so Undo still puts it back.
+    #[test]
+    fn device_priority_is_only_dropped_when_the_program_wrote_it() {
+        let dev = &GPU[ENUM_ROOT.len()..];
+        let id = format!("HKLM|{}|DevicePriority", ap());
+        let mut b = Backup::default();
+        assert_eq!(None, IrqAuto::own_priority_entry(&b, dev));
+        b.reg.insert(id.clone(), "d:1".into());
+        assert_eq!(None, IrqAuto::own_priority_entry(&b, dev));
+        b.reg.insert(id.clone(), "".into());
+        assert_eq!(Some(id.clone()), IrqAuto::own_priority_entry(&b, dev));
+        assert_eq!(None, IrqAuto::own_priority_entry(&b, r"PCI\VEN_1022&DEV_43F7\5&3"));
+        for enc in ["", "d:3", "d:1"] {
+            assert!(IrqAuto::allowed_entry(&id, enc));
+            assert!(IrqAuto::valid_irq_value("DevicePriority", enc));
+        }
     }
 }

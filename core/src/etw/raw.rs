@@ -221,10 +221,10 @@ mod imp {
         control(name, &mut p, 3);
     }
 
-    /// EventsLost + RealTimeBuffersLost of a session (0 when the query fails).
-    pub fn lost(name: &str) -> u32 {
+    /// EventsLost + RealTimeBuffersLost of a session; None when the query fails ("not known" is not "none lost").
+    pub fn lost(name: &str) -> Option<u32> {
         let mut p = props();
-        if control(name, &mut p, 0) == 0 { r32(&p, 88).wrapping_add(r32(&p, 100)) } else { 0 }
+        (control(name, &mut p, 0) == 0).then(|| r32(&p, 88).wrapping_add(r32(&p, 100)))
     }
 
     /// `TraceSetInformation(handle, TraceSystemTraceEnableFlagsInfo, flags, 4)`.
@@ -301,8 +301,8 @@ mod imp {
     }
     pub fn stop_by_name(_name: &str) {}
     pub fn flush(_name: &str) {}
-    pub fn lost(_name: &str) -> u32 {
-        0
+    pub fn lost(_name: &str) -> Option<u32> {
+        None
     }
     pub fn set_flags(_session: u64, _flags: u32) -> u32 {
         50

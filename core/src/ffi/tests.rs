@@ -186,6 +186,215 @@ fn self_line_before_the_first_minute() {
     assert_eq!(h.self_line(), "Own load: measured after the first minute");
 }
 
+/// 13.12.2026 (owner): the switch is remembered and turned on again at the next start; a new PC starts with it off;
+/// "Put everything back" clears it; leaving does not.
+#[test]
+fn the_game_threads_switch_is_remembered() {
+    let _g = static_hooks();
+    let _b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+    let start = || {
+        let h = hub_with(Arc::new(FakeNative::new()));
+        h.turn_on_if_left_on();
+        h
+    };
+    let h = start();
+    assert!(!h.auto.on(), "a new PC");
+    h.auto.click();
+    h.auto.revert_everything("Exit");
+    let h = start();
+    assert!(h.auto.on());
+    h.auto.click(); // turned off by the user
+    assert!(!start().auto.on());
+    let h = start();
+    h.auto.click();
+    h.set_paused(true); // pages::undo_everything
+    h.auto.revert_everything("Button");
+    assert!(!Settings::try_stored(Hub::ON_KEY));
+    let h = start();
+    assert!(!h.auto.on());
+    h.set_paused(false);
+    assert!(!h.auto.on() && !Settings::try_stored(Hub::ON_KEY));
+}
+
+/// A pass of the Programs tool reads the list of processes once, whatever the number of programs, and a pass still
+/// queued behind the exit writes nothing.
+#[test]
+fn the_programs_pass_reads_one_list_and_stops_at_the_exit() {
+    use crate::native::fake::P;
+    let _g = static_hooks();
+    let _b = crate::engine::sys_layer::tests::hooks_on();
+    let f = Arc::new(FakeNative::cs2(500));
+    for pid in 600..620 {
+        f.lock().procs.insert(pid, P::named("chrome.exe", pid as i64));
+    }
+    let h = hub_with(f.clone());
+    let e = Arc::downgrade(&h.engine);
+    h.engine.set_gate_hook(Some(Arc::new(move |_pid, _exe: &str| {
+        e.upgrade().unwrap().processes_now(); // as the gate of ffi::app does
+        None
+    })));
+    h.programs.set_rules(vec![("chrome.exe".into(), 0xF000)]);
+    h.programs_tick();
+    assert_eq!(1, f.lock().process_lists);
+    assert!((600..620).all(|p| f.lock().procs[&p].aff == 0xF000));
+    h.set_closing();
+    h.auto.revert_everything("Exit");
+    h.programs_tick();
+    h.programs_tick();
+    assert!((600..620).all(|p| f.lock().procs[&p].aff == u64::MAX));
+    assert!(!h.engine.pending());
+}
+
+/// The switches of the anti-cheats are read before the values of a crashed run are put back (else the gate refuses
+/// the very game they belong to), and what is left keeps the file.
+#[test]
+fn the_start_reads_the_consents_before_the_crashed_session() {
+    let s = src("app.rs");
+    let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("{what}"));
+    assert!(at("Hub::load_consents();") < at("let reset = factory_reset_run(&engine)"));
+    assert!(at("Hub::load_consents();") < at("auto.recover_crashed_session(Some(&s))"));
+    assert!(at("if !engine.pending() {\n            SessionFile::delete();") > at("auto.recover_crashed_session(Some(&s))"));
+    assert!(at("a.hub.set_closing();") < at("auto.revert_everything(L::t(\"Exit\"))"));
+}
+
+/// Every trace session a source starts is stopped at the start, at the exit and by --uninstall.
+#[test]
+fn every_trace_session_is_in_the_list_that_is_stopped() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/etw");
+    let mut names = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let t = std::fs::read_to_string(e.path()).unwrap_or_default();
+        for part in t.split("\"DomainScheduler-").skip(1) {
+            names.insert(format!("DomainScheduler-{}", part.split('"').next().unwrap()));
+        }
+    }
+    assert!(names.len() >= 7, "{names:?}");
+    for n in &names {
+        assert!(app::TRACE_SESSIONS.contains(&n.as_str()), "{n} is never stopped");
+    }
+    let s = src("app.rs");
+    assert!(s.find("\n    stop_trace_sessions();").unwrap() < s.find("let reset = factory_reset_run(&engine)").unwrap());
+}
+
+/// The last chance after a panic never waits longer than its limit.
+#[test]
+fn the_last_chance_is_limited_in_time() {
+    let t = std::time::Instant::now();
+    assert!(app::within(5000, || {}));
+    assert!(!app::within(100, || std::thread::sleep(std::time::Duration::from_secs(3))));
+    assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    let s = src("app.rs");
+    let hook = &s[s.find("fn install_panic_hook()").unwrap()..];
+    let hook = &hook[..hook.find("\n}\n").unwrap()];
+    assert!(hook.contains("give_up_locks()") && hook.contains("within(LAST_CHANCE_MS") && hook.contains("stop_trace_sessions"));
+}
+
+/// The probe of a PC on which the given processes run.
+struct Running(Arc<FakeNative>);
+
+impl GameProbe for Running {
+    fn self_pid(&self) -> u32 {
+        1
+    }
+    fn foreground_pid(&self) -> u32 {
+        0
+    }
+    fn window_pids(&self) -> IndexSet<u32> {
+        IndexSet::new()
+    }
+    fn has_graphics_module(&self, _pid: u32) -> bool {
+        false
+    }
+    fn cpu_time(&self, pid: u32, c: &mut i64, _u: &mut i64) -> bool {
+        self.0.lock().procs.get(&pid).map(|p| *c = p.created).is_some()
+    }
+    fn session_of(&self, _pid: u32) -> u32 {
+        1
+    }
+}
+
+/// On and no game runs, the state of most of the day: the names of the processes every 2 s, no threads, one look at
+/// the game list per search, no wake of the window. The start of a game is noticed within 2 s, also by the Programs.
+/// (2.1.1-test7 before this: 60 lists of processes, 60 of threads and 18,000 registry reads a minute with 300
+/// processes; 90 and 90 with a rule in Programs.)
+#[test]
+fn waiting_for_a_game_costs_little_and_sees_it_within_two_seconds() {
+    use crate::base::time::DateTime;
+    use crate::native::fake::P;
+    let _g = static_hooks();
+    let _b = crate::engine::sys_layer::tests::hooks_on();
+    for rules in [false, true] {
+        let f = Arc::new(FakeNative::cs2(500));
+        let game = f.lock().procs.shift_remove(&500).unwrap();
+        for pid in 600..900 {
+            f.lock().procs.insert(pid, P::named("chrome.exe", pid as i64));
+        }
+        let clock = Arc::new(Mutex::new(DateTime::utc_now()));
+        let c2 = clock.clone();
+        let engine = Arc::new(Engine::new(f.clone()));
+        let auto = Arc::new(AutoController::new(engine.clone(), Arc::new(Running(f.clone())), None, Some(Arc::new(move || *c2.lock().unwrap()))));
+        auto.set_save_session(None);
+        auto.set_rules_mode(true);
+        auto.set_auto_bg(false); // both as Hub::configure sets them
+        let h = Hub::new(engine.clone(), auto, Arc::new(SysLayer::new(engine)), None);
+        if rules {
+            h.programs.set_rules(vec![("chrome.exe".into(), 0xF000)]);
+        }
+        let (games, told) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicI32::new(0)));
+        let (g2, t2) = (games.clone(), told.clone());
+        h.auto.set_on_game(Some(Arc::new(move || {
+            g2.fetch_add(1, Ordering::SeqCst);
+        })));
+        h.auto.click();
+        assert!(h.idle_wait());
+        h.auto.on_changed(Arc::new(move || {
+            t2.fetch_add(1, Ordering::SeqCst);
+        }));
+        let second = |ms: f64| {
+            *clock.lock().unwrap() += crate::base::time::TimeSpan::from_ms(ms);
+            h.auto.tick();
+            h.programs_tick();
+        };
+        {
+            let mut s = f.lock();
+            (s.process_lists, s.thread_lists) = (0, 0);
+        }
+        Settings::reset_reads();
+        for _ in 0..60 {
+            second(1003.0);
+        }
+        let lists = {
+            let s = f.lock();
+            (s.process_lists, s.thread_lists)
+        };
+        assert_eq!((30, 0), lists, "rules: {rules}");
+        assert_eq!(Some(30), Settings::reads().get("WatchList").copied());
+        assert_eq!(0, told.load(Ordering::SeqCst), "nothing changed: nobody is woken");
+        // the timer lets every second tick out while nobody looks (Optimizer): a search at each
+        for _ in 0..5 {
+            second(2006.0);
+        }
+        assert_eq!(35, f.lock().process_lists);
+        f.lock().procs.insert(500, game);
+        second(1003.0);
+        second(1003.0);
+        assert_eq!(500, h.auto.game_pid(), "taken within 2 s");
+        assert!(!h.idle_wait() && games.load(Ordering::SeqCst) == 1 && told.load(Ordering::SeqCst) > 0);
+        assert_eq!(2, f.lock().threads[&100].prio);
+        second(1003.0);
+        second(1003.0);
+        assert_eq!(rules, f.lock().procs[&600].aff == 0xF000);
+        // it ends and is started again at once
+        let again = f.lock().procs.shift_remove(&500).unwrap();
+        second(1003.0);
+        assert_eq!(0, h.auto.game_pid());
+        f.lock().procs.insert(500, P { created: 78, ..again });
+        second(1003.0);
+        second(1003.0);
+        assert_eq!(500, h.auto.game_pid());
+    }
+}
+
 // ---- Optimizer ---------------------------------------------------------------------------------------------------
 
 #[test]
@@ -254,6 +463,32 @@ fn auto_command_exit_codes() {
     assert_eq!(AutoCommand::send(Some("off")), 1);
     assert!(!*on.lock().unwrap());
     cmd.mirror();
+}
+
+/// The factory reset of the window says why it does not start, and nothing is closed; with no download running there
+/// is nothing to cancel.
+#[test]
+fn the_window_gets_an_answer_from_the_factory_reset_and_the_cancel() {
+    let _g = static_hooks();
+    crate::system::deps::GAME_RUNNING.set(Some(Arc::new(|| true)));
+    let r = pages::do_("factory_reset", &json!({}));
+    crate::system::deps::GAME_RUNNING.set(None);
+    assert_eq!(json!(false), r["ok"]);
+    assert!(!r["error"].as_str().unwrap().is_empty() && !state::quit_requested());
+    assert_eq!(json!({"ok": false}), pages::do_("update_cancel", &json!({})));
+}
+
+/// What the start of ffi::app has to keep: the old layout counts as undone only when it is, a lost interrupt pin is
+/// named, --uninstall reports what stayed, and an event log that cannot be read does not let an overclock through.
+#[test]
+fn the_start_and_the_uninstall_say_what_is_left() {
+    let s = src("app.rs");
+    let i = s.find("match IrqAuto::redo_old_layout() {").unwrap();
+    assert!(!s[..i].contains("set_bool(\"SafeDeviceLayout112\""));
+    let arm = &s[i..i + s[i..].find("Err(e)").unwrap()];
+    assert!(arm.contains("set_bool(\"SafeDeviceLayout112\", true)"));
+    assert!(s.contains("Devices::pin_warning()") && s.contains("return !reset.kept.is_empty() as i32;"));
+    assert!(src("hub.rs").contains("applied.map(BootGuard::crash_check)") && !src("hub.rs").contains("unexpected_shutdown_since"));
 }
 
 // ---- App.xaml.cs -------------------------------------------------------------------------------------------------
@@ -395,4 +630,20 @@ fn abi_strings_round_trip() {
         super::abi::dos_free_str(p);
     }
     let _ = win::INFINITE;
+}
+
+/// The window asks for what it shows every second through a job: the same answer, read off its thread; and the state of
+/// the tools' list does not come with the content of Downloads.
+#[test]
+fn a_get_can_be_asked_for_as_a_job() {
+    let _g = static_hooks();
+    let _b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+    let _st = TempStore::new("get-job");
+    crate::system::snapshots::Snapshots::save("a", "2026-12-13").unwrap();
+    let id = pages::start("get", Arc::new(json!({"name": "ranges", "args": {"mask": "0x7"}})));
+    let wait = |id: u64| (0..200).find_map(|_| state::job_take(id).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None })).flatten().unwrap();
+    assert_eq!(pages::get("ranges", &json!({"mask": "0x7"})), wait(id));
+    let t = wait(pages::start("get", Arc::new(json!({"name": "tool_states", "args": {}}))));
+    assert_eq!(json!(1), t["snapshots"]);
+    assert!(t.get("files").is_none() && t["cores"].get("sets_on").is_some() | t["cores"].is_null());
 }

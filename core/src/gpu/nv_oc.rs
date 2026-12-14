@@ -6,6 +6,7 @@ use crate::base::hooks::{lock, Hook};
 use crate::base::l::L;
 use crate::lf;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// One clock domain of an NVIDIA card: its base frequency, the current offset and the range the driver allows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,9 +30,10 @@ pub static VOLT_GET_HOOK: Hook<dyn Fn() -> Option<Vec<u8>> + Send + Sync> = Hook
 pub static VOLT_SET_HOOK: Hook<dyn Fn(&[u8]) -> i32 + Send + Sync> = Hook::new();
 
 /// The static fields of NvOc (behind `_gate`).
-struct State {
+pub(crate) struct State {
     gpu: isize,
-    tried: bool,
+    /// The last failed start: tried again after `nvml::TRY_AGAIN` (a driver that is not ready at logon).
+    tried: Option<Instant>,
     changed: bool,
     get: Option<drv::TableFn>,
     set: Option<drv::TableFn>,
@@ -43,9 +45,16 @@ struct State {
     name: String,
 }
 
+impl State {
+    fn forget(&mut self) {
+        self.gpu = 0;
+        self.tried = None;
+    }
+}
+
 static GATE: Mutex<State> = Mutex::new(State {
     gpu: 0,
-    tried: false,
+    tried: None,
     changed: false,
     get: None,
     set: None,
@@ -96,6 +105,9 @@ impl NvOc {
     pub const CAP_CORE_KHZ: i32 = 300_000;
     pub const CAP_MEMORY_KHZ: i32 = 1_500_000;
     pub const FLOOR_KHZ: i32 = -300_000;
+    /// 2.1.1-test2: the core cap of the undervolt mode (the offset there only lowers the voltage at the clock limit;
+    /// the limit keeps the card from boosting past it). Still inside the driver's own range.
+    pub const CAP_UNDERVOLT_CORE_KHZ: i32 = 500_000;
 
     /// `NvOc.Error`.
     pub fn error() -> String {
@@ -147,6 +159,11 @@ impl NvOc {
     /// The offset that will really be requested: inside the driver's range and inside our cap.
     pub fn clamp(c: &NvClock, want_khz: i32) -> i32 {
         let cap = if c.domain == Self::DOMAIN_MEMORY { Self::CAP_MEMORY_KHZ } else { Self::CAP_CORE_KHZ };
+        Self::clamp_cap(c, want_khz, cap)
+    }
+
+    /// `clamp` with another upper cap (the undervolt mode's core cap).
+    pub fn clamp_cap(c: &NvClock, want_khz: i32, cap: i32) -> i32 {
         let hi = c.max_delta_khz.min(cap);
         let lo = c.min_delta_khz.max(Self::FLOOR_KHZ);
         clampi(want_khz, lo, hi)
@@ -171,6 +188,17 @@ impl NvOc {
         open_in(&mut lock(&GATE))
     }
 
+    /// The card handle is taken anew at the next call (the card was restarted by this program).
+    pub fn reopen() {
+        lock(&GATE).forget();
+    }
+
+    /// NvAPI codes that say the handle or the driver behind it is gone: API_NOT_INITIALIZED, NVIDIA_DEVICE_NOT_FOUND,
+    /// INVALID_HANDLE, HANDLE_INVALIDATED, EXPECTED_PHYSICAL_GPU_HANDLE.
+    pub fn handle_lost(rc: i32) -> bool {
+        matches!(rc, -4 | -6 | -8 | -10 | -101)
+    }
+
     /// The driver's status codes in words.
     pub fn status_text(rc: i32) -> String {
         match rc {
@@ -188,6 +216,12 @@ impl NvOc {
 
     /// Requests an offset for one domain. Returns the offset in force after reading it back, or None (with Error).
     pub fn set(domain: i32, want_khz: i32) -> Option<i32> {
+        Self::set_capped(domain, want_khz, None)
+    }
+
+    /// `set` with another upper cap (None: the usual caps). The undervolt mode writes the core offset with
+    /// `CAP_UNDERVOLT_CORE_KHZ`.
+    pub fn set_capped(domain: i32, want_khz: i32, cap: Option<i32>) -> Option<i32> {
         let st = &mut *lock(&GATE);
         if Flags::refuse(Flags::GPU_OC, L::t("GPU clock offset")) {
             st.error = L::t("The feature flag gpu-oc is closed").to_string();
@@ -205,7 +239,10 @@ impl NvOc {
             st.error = L::t("The driver does not allow changing this clock").to_string();
             return None;
         }
-        let delta = Self::clamp(&c, want_khz);
+        let delta = match cap {
+            Some(cap) => Self::clamp_cap(&c, want_khz, cap),
+            None => Self::clamp(&c, want_khz),
+        };
         let r: Result<Option<i32>, String> = (|| {
             let mut table = Self::build_set(domain, delta, st.table_version);
             let rc = call_set(st, &mut table)?;
@@ -340,7 +377,9 @@ impl NvOc {
 
     /// The GPU temperature in °C, or -1 when the driver does not say.
     pub fn temperature() -> i32 {
-        let st = &mut *lock(&GATE);
+        // 2.1.1-test4: the window's 1-second poll never waits behind a write on another thread (no reading this time)
+        let Some(mut g) = try_gate() else { return -1 };
+        let st = &mut *g;
         if GET_HOOK.is_set() || !open_in(st) {
             return -1;
         }
@@ -359,6 +398,50 @@ impl NvOc {
             -1
         }
     }
+}
+
+/// 2.1.1-test4: the one lock of the graphics driver calls. NvAPI (NvOc, nv_curve) runs under it, and NVML takes it
+/// too (`nvml`), so no two driver calls ever run at the same time on different threads (the window's poll, a write on
+/// a worker task, the start, a driver-reset callback). Order: this lock, then NVML's own.
+pub(crate) fn gate() -> std::sync::MutexGuard<'static, State> {
+    lock(&GATE)
+}
+
+/// The lock when it is free right now (the window's polls skip a reading rather than wait behind a write).
+pub(crate) fn try_gate() -> Option<std::sync::MutexGuard<'static, State>> {
+    match GATE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// 2.1.1-test4: several NvAPI calls in one critical section (the V/F curve's read-modify-write): f gets a caller
+/// `(id, block) -> status`. Err before f runs: no driver or card.
+pub(crate) fn with_driver<R>(f: impl FnOnce(&mut dyn FnMut(u32, &mut [u8]) -> Result<i32, String>) -> R) -> Result<R, String> {
+    let mut g = gate();
+    let st = &mut *g;
+    if !open_in(st) {
+        return Err(if st.error.is_empty() { L::t("No NVIDIA graphics card was found").to_string() } else { st.error.clone() });
+    }
+    let gpu = st.gpu;
+    let mut lost = false;
+    let mut call = |id: u32, block: &mut [u8]| -> Result<i32, String> {
+        match drv::query(id) {
+            Ok(Some(p)) => {
+                let rc = drv::call_table(drv::as_table(p), gpu, block);
+                lost |= NvOc::handle_lost(rc);
+                Ok(rc)
+            }
+            Ok(None) => Err(L::t("The NVIDIA driver does not offer the needed functions").to_string()),
+            Err(e) => Err(qi_message(e)),
+        }
+    };
+    let r = f(&mut call);
+    if lost {
+        st.forget();
+    }
+    Ok(r)
 }
 
 fn qi_message(e: QiErr) -> String {
@@ -390,10 +473,10 @@ fn open_in(st: &mut State) -> bool {
     if st.gpu != 0 {
         return true;
     }
-    if st.tried {
+    if st.tried.is_some_and(|at| at.elapsed() < super::nvml::TRY_AGAIN) {
         return false;
     }
-    st.tried = true;
+    st.tried = Some(Instant::now());
     let r: Result<bool, QiErr> = (|| {
         let init = drv::query(0x0150_E828)?;
         let enumerate = drv::query(0xE5AC_921F)?;
@@ -468,6 +551,9 @@ fn read_table(st: &mut State) -> Result<Option<Vec<u8>>, String> {
             return Ok(Some(b));
         }
         if rc != -9 {
+            if NvOc::handle_lost(rc) {
+                st.forget();
+            }
             st.error = NvOc::status_text(rc);
             return Ok(None);
         }

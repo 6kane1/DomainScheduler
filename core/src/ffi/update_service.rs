@@ -13,6 +13,7 @@ use crate::base::time::{DateTime, TimeSpan};
 use crate::lf;
 use crate::system::updater::{AppVersion, TesterKey, UpdateCheck, UpdateFile, Updater};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ struct St {
     error: Option<String>,
     playbook_file: Option<String>,
     poked_in_game: bool,
+    /// The download that runs now (`cancel`).
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 pub struct UpdateService {
@@ -62,6 +65,9 @@ impl UpdateService {
         let s = Arc::new(UpdateService { st: Mutex::new(St::default()), in_game, notice, install });
         let _ = INSTANCE.set(s.clone());
         if start_timer {
+            if let Ok(exe) = std::env::current_exe() {
+                Updater::clean_new(&exe); // of an update that was cut off
+            }
             let me = Arc::downgrade(&s);
             let _ = std::thread::Builder::new().name("update-timer".into()).spawn(move || {
                 crate::native::self_threads::SelfThreads::register(crate::base::l::L::n("update timer"));
@@ -157,6 +163,46 @@ impl UpdateService {
         }
     }
 
+    /// The "Cancel" of a running download: the card is free at once, the worker stops at its next chunk (at the latest
+    /// after `Updater::STALL`) and changes nothing. False when no download runs.
+    pub fn cancel(&self) -> bool {
+        let mut st = lock(&self.st);
+        let Some(c) = st.cancel.take() else { return false };
+        c.store(true, Ordering::SeqCst);
+        st.busy = None;
+        st.error = None;
+        drop(st);
+        fire();
+        true
+    }
+
+    /// A download begins: its cancel flag, and the progress callback that goes silent once it is cancelled.
+    fn begin_download(self: &Arc<Self>, st: &mut St) -> (Arc<AtomicBool>, impl Fn(f64)) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        st.cancel = Some(cancel.clone());
+        st.busy = Some(L::t("Downloading…").to_string());
+        st.error = None;
+        let (me, c) = (self.clone(), cancel.clone());
+        (cancel, move |p: f64| {
+            let mut st = lock(&me.st);
+            if !c.load(Ordering::SeqCst) {
+                st.busy = Some(lf!("Downloading {0} %", (p * 100.0) as i32));
+                drop(st);
+                fire();
+            }
+        })
+    }
+
+    /// The bytes are there: from here on nothing can be cancelled. False: it was cancelled in the meantime.
+    fn end_download(&self, cancel: &AtomicBool) -> bool {
+        let mut st = lock(&self.st);
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        st.cancel = None;
+        true
+    }
+
     fn close_game_first() -> String {
         L::t("Close the game first: Toolbox does not update while a game is running.").to_string()
     }
@@ -176,21 +222,16 @@ impl UpdateService {
             fire();
             return;
         }
-        {
-            let mut st = lock(&self.st);
-            st.busy = Some(L::t("Downloading…").to_string());
-            st.error = None;
-        }
+        let (cancel, progress) = self.begin_download(&mut lock(&self.st));
         fire();
         let me = self.clone();
         let _ = std::thread::Builder::new().name("update-download".into()).spawn(move || {
-            let m2 = me.clone();
-            let progress = move |p: f64| {
-                lock(&m2.st).busy = Some(lf!("Downloading {0} %", (p * 100.0) as i32));
-                fire();
-            };
             // Checked in memory; these exact bytes become the program file (nothing is read back from disk).
-            match Updater::download_bytes(&t, Some(&progress)) {
+            let r = Updater::download_with(&t, Some(&progress), Some(&cancel));
+            if !me.end_download(&cancel) {
+                return;
+            }
+            match r {
                 Ok(content) => {
                     if me.in_game() {
                         let mut st = lock(&me.st);
@@ -239,20 +280,15 @@ impl UpdateService {
             p
         };
         let Some(p) = p else { return };
-        {
-            let mut st = lock(&self.st);
-            st.busy = Some(L::t("Downloading…").to_string());
-            st.error = None;
-        }
+        let (cancel, progress) = self.begin_download(&mut lock(&self.st));
         fire();
         let me = self.clone();
         let _ = std::thread::Builder::new().name("playbook-download".into()).spawn(move || {
-            let m2 = me.clone();
-            let progress = move |x: f64| {
-                lock(&m2.st).busy = Some(lf!("Downloading {0} %", (x * 100.0) as i32));
-                fire();
-            };
-            let r = Updater::download_bytes(&p, Some(&progress))
+            let r = Updater::download_with(&p, Some(&progress), Some(&cancel));
+            if !me.end_download(&cancel) {
+                return;
+            }
+            let r = r
                 .and_then(|data| Updater::write_new(&data, &format!("Domain-OS-{}.apbx", p.version), None).map_err(|e| e.message().to_string()));
             match r {
                 Ok(file) => {
@@ -287,11 +323,23 @@ impl UpdateService {
     /// Copies the downloaded playbook to Downloads; the path of the copy, None when Downloads is not available or the
     /// copy failed (then the state-folder file is shown). A file with the same name and the same bytes is reused.
     fn copy_to_downloads(src: &std::path::Path, name: &str) -> Option<String> {
+        let data = std::fs::read(src).ok()?;
+        Self::put_in_downloads(name, &data)
+    }
+
+    /// Writes `data` as a new file `name` in the user's Downloads (a file with the same name and the same bytes is
+    /// reused, another one gets " (2)", " (3)" ...); the path, None when Downloads is missing, is a link or the write
+    /// failed. 2.1.1-test5: also the settings file of Toolbox (pages::transfer).
+    pub fn put_in_downloads(name: &str, data: &[u8]) -> Option<String> {
         let dir = super::win::downloads_dir();
         if dir.is_empty() {
             return None;
         }
-        let dir = std::path::Path::new(&dir);
+        Self::put_in(std::path::Path::new(&dir), name, data)
+    }
+
+    /// `put_in_downloads` for a given folder of the user.
+    pub fn put_in(dir: &std::path::Path, name: &str, data: &[u8]) -> Option<String> {
         if !dir.is_dir() {
             return None;
         }
@@ -309,19 +357,18 @@ impl UpdateService {
                 return None; // FILE_ATTRIBUTE_REPARSE_POINT
             }
         }
-        let data = std::fs::read(src).ok()?;
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         for i in 1..100 {
             let n = if i == 1 { name.to_string() } else { format!("{} ({}).{}", stem, i, ext) };
             let t = dir.join(&n);
             match std::fs::read(&t) {
-                Ok(old) if old == data => return Some(t.to_string_lossy().into_owned()),
+                Ok(old) if old == *data => return Some(t.to_string_lossy().into_owned()),
                 Ok(_) => continue,
                 Err(_) => {}
             }
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&t).ok()?;
             use std::io::Write;
-            if f.write_all(&data).and_then(|_| f.sync_all()).is_err() {
+            if f.write_all(data).and_then(|_| f.sync_all()).is_err() {
                 drop(f);
                 let _ = std::fs::remove_file(&t);
                 return None;
@@ -418,6 +465,8 @@ impl UpdateService {
             "toolbox": toolbox,
             "playbook": playbook,
             "busy": st.busy,
+            // 2.1.1-test7: do "update_cancel" stops the download that runs
+            "can_cancel": st.cancel.is_some(),
             "error": st.error.as_ref().map(|e| L::t(e).to_string()),
             "when": when,
             "prev": prev,
@@ -445,4 +494,68 @@ pub fn tester_json() -> Value {
         "channel_visible": key,
         "channel_button": if on { L::t("Stable releases only") } else { L::t("Receive test builds") },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::hooks::static_hooks;
+    use crate::system::http::{HttpError, Response, Transport, TRANSPORT_HOOK};
+
+    /// A server that gives its bytes only once it is told to.
+    struct Slow(Arc<AtomicBool>, usize);
+    impl std::io::Read for Slow {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            while !self.0.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let n = b.len().min(self.1);
+            b[..n].fill(7);
+            self.1 -= n;
+            Ok(n)
+        }
+    }
+    impl Transport for Slow {
+        fn send(&self, _u: &str, _h: &[(&str, &str)], _f: bool, t: TimeSpan, _a: &str) -> Result<Response, HttpError> {
+            assert_eq!(Updater::STALL, t); // a dead connection ends in 30 seconds, not in 30 minutes
+            Ok(Response { status: 200, reason: String::new(), content_length: None, location: None, body: Box::new(Slow(self.0.clone(), self.1)) })
+        }
+    }
+
+    /// 2.1.1-test7: "Cancel" frees the card at once, nothing is installed, and the next download starts anew.
+    #[test]
+    fn a_running_download_can_be_cancelled() {
+        let _g = static_hooks();
+        let go = Arc::new(AtomicBool::new(false));
+        TRANSPORT_HOOK.set(Some(Arc::new(Slow(go.clone(), 200_000))));
+        let installed = Arc::new(AtomicBool::new(false));
+        let i2 = installed.clone();
+        let s = Arc::new(UpdateService {
+            st: Mutex::new(St::default()),
+            in_game: Arc::new(|| false),
+            notice: Arc::new(|_| {}),
+            install: Arc::new(move |_, _, _| i2.store(true, Ordering::SeqCst)),
+        });
+        assert!(!s.cancel()); // nothing runs
+        let data = vec![7u8; 200_000];
+        let f = UpdateFile::new("9.9.9", "https://x/y", &Updater::sha256(&data), data.len() as i64, "", "");
+        lock(&s.st).last = Some(UpdateCheck { toolbox: Some(f), ..Default::default() });
+        s.install_toolbox();
+        assert_eq!((json!(true), true), (s.card(false)["can_cancel"].clone(), s.card(false)["busy"].is_string()));
+        assert!(s.cancel());
+        assert_eq!((json!(false), Value::Null), (s.card(false)["can_cancel"].clone(), s.card(false)["busy"].clone()));
+        go.store(true, Ordering::SeqCst); // the old worker gets its data now
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!installed.load(Ordering::SeqCst) && s.card(false)["busy"].is_null() && s.card(false)["error"].is_null());
+        s.install_toolbox();
+        for _ in 0..200 {
+            if installed.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        TRANSPORT_HOOK.set(None);
+        assert!(installed.load(Ordering::SeqCst));
+        assert!(!s.cancel()); // installing cannot be cancelled any more
+    }
 }

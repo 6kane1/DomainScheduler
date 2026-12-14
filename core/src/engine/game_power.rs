@@ -1,7 +1,7 @@
 //! Cleanup only (port of `GamePower.cs`). Test builds 1.9.1 and 1.10.0 changed power settings of the active plan
 //! while a game ran (processor idle disable, core parking) and kept the values from before in game-power.json. Those
 //! features are gone; Restore puts back every value the file still holds (left over from a crash or an old build) and
-//! deletes the file. Nothing here changes a power setting on its own.
+//! deletes the file; a file that cannot be read is kept. Nothing here changes a power setting on its own.
 
 use crate::base::app_log::{AppLog, Sev};
 use crate::base::hooks::lock;
@@ -196,8 +196,9 @@ impl GamePower {
         let mut dropped = Vec::new();
         let saved = match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| deserialize(&t)) {
             Ok(s) => clean(s.as_ref(), Some(&mut dropped)),
-            Err(_) => {
-                let _ = std::fs::remove_file(&file);
+            Err(e) => {
+                // kept: it may be readable the next time, and nothing else knows these values
+                AppLog::add_sev(lf!("Power for the game: the saved values cannot be read ({0}); the file {1} is kept", e, Self::FILE_NAME), Sev::Warn);
                 return String::new();
             }
         };
@@ -275,6 +276,24 @@ mod tests {
             GamePower::import_file("{\"Scheme\":\"381b4222-f694-41f0-9685-ff5bb260df2e\",\"Values\":{\"3b04d4fd-1cc7-4f23-ab1c-d1337819c4bb\":0}}", Some(&mut dropped)).unwrap()
         );
         assert_eq!(1, dropped.len());
+    }
+
+    /// An unreadable file is not "nothing to do": it is kept and named; a readable one goes when its values are back.
+    #[test]
+    fn an_unreadable_file_is_kept() {
+        let _g = crate::base::hooks::static_hooks();
+        let d = std::env::temp_dir().join(format!("dos-game-power-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let d2 = d.clone();
+        crate::base::state_dir::STORE_DIR_HOOK.set(Some(std::sync::Arc::new(move || d2.clone())));
+        let file = d.join(GamePower::FILE_NAME);
+        for (text, kept) in [("{\"Scheme\":\"381b", true), ("{\"Scheme\":\"381b4222-f694-41f0-9685-ff5bb260df2e\",\"Values\":{}}", false)] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(kept, GamePower::restore().is_empty());
+            assert_eq!(kept, file.is_file());
+        }
+        crate::base::state_dir::STORE_DIR_HOOK.set(None);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

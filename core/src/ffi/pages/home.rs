@@ -5,7 +5,6 @@ use crate::auto::controller::AutoState;
 use crate::auto::hud::{CoreKind, FrameStats, HudMath};
 use crate::base::app_log::Sev;
 use crate::base::fmt::{num, Culture};
-use crate::base::flags::Flags;
 use crate::base::hooks::lock;
 use crate::base::l::L;
 use crate::base::settings::Settings;
@@ -275,29 +274,6 @@ fn home_chart() -> Value {
     });
     h.note_chart(ms);
     v
-}
-
-fn devices_optimize() -> u64 {
-    let Some(h) = app::hub() else { return 0 };
-    {
-        let mut hm = lock(&HOME);
-        if hm.dev_done || hm.dev_busy || h.auto.game_pid() != 0 {
-            return 0;
-        }
-        hm.dev_busy = true;
-    }
-    // Pressing the button is the consent the Devices page asks for with "Allow device policy changes".
-    let _ = Flags::set(Flags::DEVICES_WRITE, true);
-    task(|| {
-        let lines = super::hw::apply_lines(IrqAuto::apply(&IrqAuto::plan_now()));
-        GameMask::invalidate_irq();
-        Home::reset_dev();
-        for (message, ok) in &lines {
-            did(message, if *ok { Sev::Info } else { Sev::Error });
-        }
-        did(L::t("Restart Windows: the new interrupt cores start working after the restart"), Sev::Info);
-        json!({})
-    })
 }
 
 fn devices_put_back() -> u64 {
@@ -732,7 +708,6 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
 
 pub fn start(name: &str, _a: &Value) -> Option<u64> {
     Some(match name {
-        "devices_optimize" => devices_optimize(),
         "devices_put_back" => devices_put_back(),
         _ => return None,
     })

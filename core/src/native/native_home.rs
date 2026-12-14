@@ -13,7 +13,7 @@
 //!
 //! The native exe is not a .NET bundle: nothing is unpacked, so [`BUNDLED`] is false and `relaunch_if_needed` only
 //! does the second-copy part (a native exe started by an older C# copy with the marker set still answers it).
-//! `clean_old` still removes the unpacked folders a C# build left in the state folder, except the one in use.
+//! `clean_old` removes the unpacked folders a C# build left in the state folder.
 
 use crate::base::app_log::{AppLog, Sev};
 use crate::base::ci;
@@ -97,11 +97,14 @@ impl NativeHome {
         }
     }
 
-    /// Removes unpacked folders of other builds (after an update the old one is no longer needed). The folder in use
-    /// is the one a loaded module of this process comes from; when none is found nothing is removed.
+    /// Removes the libraries a C# build unpacked into the state folder: the native exe unpacks nothing and loads nothing
+    /// from there (a C# build that comes back unpacks them again by itself).
     pub fn clean_old() {
-        #[cfg(windows)]
-        imp::clean_old();
+        if !BUNDLED {
+            if let Ok(dir) = Self::dir() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }
 
@@ -109,15 +112,13 @@ impl NativeHome {
 mod imp {
     use super::NativeHome;
     use crate::base::app_log::{AppLog, Sev};
-    use crate::base::ci;
     use crate::lf;
     use crate::native::sys_exe::{ProcessStartInfo, SysExe};
-    use crate::native::win::{self, wide};
+    use crate::native::win::wide;
     use crate::base::ci::CiMapExt;
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModulesEx, K32GetModuleFileNameExW};
-    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenEventW, SetEvent, WaitForSingleObject};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject};
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -191,49 +192,27 @@ mod imp {
         unsafe { CloseHandle(ready) };
         r
     }
-
-    pub fn clean_old() {
-        let Ok(dir) = NativeHome::dir() else { return };
-        let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_default();
-        let root = dir.join(&exe);
-        if exe.is_empty() || !root.is_dir() {
-            return;
-        }
-        let root_s = root.to_string_lossy().to_string();
-        let mut in_use: Option<String> = None;
-        let mut mods: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
-        let mut needed: u32 = 0;
-        let cb = (mods.len() * std::mem::size_of::<HMODULE>()) as u32;
-        let proc_ = unsafe { GetCurrentProcess() };
-        if unsafe { K32EnumProcessModulesEx(proc_, mods.as_mut_ptr(), cb, &mut needed, win::LIST_MODULES_ALL) } != 0 {
-            let n = mods.len().min(needed as usize / std::mem::size_of::<HMODULE>());
-            for m in mods.iter().take(n) {
-                let mut buf = vec![0u16; 1024];
-                let len = unsafe { K32GetModuleFileNameExW(proc_, *m, buf.as_mut_ptr(), buf.len() as u32) };
-                let f = String::from_utf16_lossy(&buf[..len as usize]);
-                let prefix = format!("{}\\", root_s);
-                if !ci::starts_with(&f, &prefix) {
-                    continue;
-                }
-                let rest: String = f.chars().skip(prefix.chars().count()).collect();
-                in_use = Some(rest.split('\\').next().unwrap_or("").to_string());
-                break;
-            }
-        }
-        let Some(in_use) = in_use else { return };
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            for d in rd.flatten() {
-                if d.path().is_dir() && !ci::eq(&d.file_name().to_string_lossy(), &in_use) {
-                    let _ = std::fs::remove_dir_all(d.path());
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2.1.1-test7: the libraries of the C# builds go (before, nothing was ever removed on the native build).
+    #[test]
+    fn the_libraries_of_the_csharp_builds_are_removed() {
+        let _g = crate::base::hooks::static_hooks();
+        let dir = std::env::temp_dir().join(format!("ds-native-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("native").join("DomainScheduler").join("abc")).unwrap();
+        std::fs::write(dir.join("presets.json"), "{}").unwrap();
+        let d2 = dir.clone();
+        crate::base::state_dir::STORE_DIR_HOOK.set(Some(std::sync::Arc::new(move || d2.clone())));
+        NativeHome::clean_old();
+        NativeHome::clean_old();
+        crate::base::state_dir::STORE_DIR_HOOK.set(None);
+        assert!(!dir.join("native").exists() && dir.join("presets.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// SecurityTests.RelaunchOnlyWhenTheHostUnpacksElsewhere
     #[test]

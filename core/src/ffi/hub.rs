@@ -23,6 +23,7 @@ use crate::system::{BootGuard, Store};
 use crate::topo::game_mask::{Edits, BUSY_HOOK, NOISY_HOOK};
 use crate::topo::{GameMask, Topo, TopoBuilder};
 use indexmap::IndexMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
@@ -68,6 +69,8 @@ pub struct Hub {
     /// Own cores for single programs while a game runs (the Programs tool); the list is empty by default.
     pub programs: Arc<crate::engine::programs::Programs>,
     programs_n: std::sync::atomic::AtomicU32,
+    /// The program is closing: what was put back for the exit is not written again by a pass still in the queue.
+    closing: AtomicBool,
     strict_on: AtomicBool,
     /// The mode of the system threads optimizer: true = always while it is on, false = only while a game runs.
     strict_always: AtomicBool,
@@ -106,6 +109,10 @@ fn now_utc() -> DateTime {
 }
 
 impl Hub {
+    /// Setting: the user left Game threads on; it is turned on again at the next start (owner, 13.12.2026). A new PC
+    /// starts with it off; "Put everything back" and the factory reset clear it.
+    pub const ON_KEY: &'static str = "GameThreadsOn";
+
     pub fn new(engine: Arc<Engine>, auto: Arc<AutoController>, sys: Arc<SysLayer>, frames: Option<Arc<EtwFrames>>) -> Arc<Hub> {
         let strict = Arc::new(crate::engine::strict_sys::StrictSys::new(engine.clone()));
         let programs = Arc::new(crate::engine::programs::Programs::new(engine.clone()));
@@ -115,6 +122,9 @@ impl Hub {
             let (st, pr) = (strict.clone(), programs.clone());
             auto.set_others_hold(Some(Arc::new(move || st.active() || pr.held() > 0)));
         }
+        auto.set_on_choice(Some(Arc::new(|on| {
+            let _ = Settings::set_bool(Self::ON_KEY, on);
+        })));
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             engine,
@@ -145,6 +155,7 @@ impl Hub {
             watch: RwLock::new(Arc::new(CiSet::new())),
             live_irq_on: AtomicBool::new(true),
             rules_mode: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             strict_on: AtomicBool::new(false),
             strict_always: AtomicBool::new(false),
             live_irq_mask: AtomicBool::new(true),
@@ -163,8 +174,21 @@ impl Hub {
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
+    /// On = "Put everything back" was pressed: the next start changes nothing either.
     pub fn set_paused(&self, on: bool) {
         self.paused.store(on, Ordering::SeqCst);
+        if on {
+            let _ = Settings::reset(Self::ON_KEY);
+        }
+    }
+    pub fn set_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+    /// At the start, before the first pass: the switch as the user left it.
+    pub fn turn_on_if_left_on(&self) {
+        if Settings::get_bool_or(Self::ON_KEY, false) {
+            self.auto.turn_on();
+        }
     }
     pub fn bg_on(&self) -> bool {
         self.bg_on.load(Ordering::SeqCst)
@@ -262,17 +286,42 @@ impl Hub {
         if n % 2 != 0 {
             return;
         }
-        if self.programs.rules().is_empty() && self.programs.held() == 0 {
+        if self.closing.load(Ordering::SeqCst) || self.programs.rules().is_empty() && self.programs.held() == 0 {
             return;
         }
-        let game = if self.paused() {
-            0
-        } else if self.auto.game_pid() != 0 {
-            self.auto.game_pid()
-        } else {
-            self.running_game().0
-        };
-        self.programs.drive(game, std::process::id());
+        // Game threads waits for a game: its search has read the processes a moment ago.
+        if self.programs.held() == 0 && self.auto.waiting() && self.auto.seen_game() == 0 {
+            return;
+        }
+        // one list of the processes for the whole pass (the engine and its gate ask for it per process)
+        self.engine.begin_names_pass();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let game = if self.paused() {
+                0
+            } else if self.auto.game_pid() != 0 {
+                self.auto.game_pid()
+            } else {
+                self.running_game().0
+            };
+            self.programs.drive(game, std::process::id());
+        }));
+        self.engine.end_pass();
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Nothing but the start of a game is waited for, and nobody looks: a tick every 2 s is enough.
+    pub fn idle_wait(&self) -> bool {
+        !self.ui_visible() && self.auto.waiting() && self.programs.held() == 0
+    }
+
+    /// The anti-cheat switches as they are stored. Also needed before the values of a crashed run are put back: without
+    /// them the gate refuses the very game they belong to.
+    pub fn load_consents() {
+        Guard::set_eac_allowed(Settings::get_bool_or("EacGames", false) && Settings::get_bool_or("EacConfirmed", false));
+        Guard::set_vanguard_allowed(Settings::get_bool_or("VanguardGames", false) && Settings::get_bool_or("VanguardConfirmed", false));
+        Guard::set_faceit_cs2_allowed(true); // FACEIT allowed it in writing; no switch any more
     }
 
     /// 1.17.6-test3: the rules mode is on (see `apply_settings`).
@@ -515,7 +564,16 @@ impl Hub {
         // Skipped only when Windows went down unexpectedly after the last apply (blue screen, freeze with a power-off):
         // a normal restart or shutdown keeps the profile.
         let applied = DateTime::parse_iso(&Settings::get("GpuOcAppliedUtc"), false);
-        let pending = applied.map(BootGuard::unexpected_shutdown_since).unwrap_or(false);
+        let pending = match applied.map(BootGuard::crash_check) {
+            None | Some(Ok(false)) => false,
+            Some(Ok(true)) => true,
+            Some(Err(_)) if g.at_start.is_empty() => false,
+            Some(Err(e)) => {
+                // not known is not "no crash": the profile keeps its mark and is applied at the next start
+                AppLog::add_sev(lf!("GPU profile \"{0}\" was not applied at this start: the event log could not be asked whether Windows crashed after the last apply ({1})", &g.at_start, e), Sev::Warn);
+                return;
+            }
+        };
         let applied_utc = applied.unwrap_or(DateTime::MIN);
         ask_old_start_mark(&mut g);
         let (what, profile) = GpuOcLogic::decide_start(Flags::open("gpu-oc"), Some(&g), pending);
@@ -630,6 +688,11 @@ impl Hub {
         if Settings::try_stored("IdealHint") {
             let _ = Settings::reset("IdealHint");
         }
+        // Ideal processor (test8: threads whose ideal the Game mask closed) was removed on 2026-12-14 after the owner's
+        // runs: 6 off / 6 on in two launches of CS2, the 1% low the same. Its switch is cleared.
+        if Settings::try_stored("GameIdeal") {
+            let _ = Settings::reset("GameIdeal");
+        }
         self.strict_always.store(Settings::get("SysThreadsMode") == "always", Ordering::SeqCst);
         self.strict.set_off(&Self::strict_off());
         self.engine.set_timer_guard(!rules && Settings::get_bool_or("TimerGuard", true));
@@ -638,9 +701,7 @@ impl Hub {
         NOISY_HOOK.set(None);
         self.live_irq_on.store(Settings::get_bool_or("LiveIrq", false), Ordering::SeqCst);
         self.probe_on.store(!rules && Settings::get_bool_or("WaitProbe", true), Ordering::SeqCst);
-        Guard::set_eac_allowed(Settings::get_bool_or("EacGames", false) && Settings::get_bool_or("EacConfirmed", false));
-        Guard::set_vanguard_allowed(Settings::get_bool_or("VanguardGames", false) && Settings::get_bool_or("VanguardConfirmed", false));
-        Guard::set_faceit_cs2_allowed(true); // FACEIT allowed it in writing; no switch any more
+        Self::load_consents();
         self.live_irq_mask.store(false, Ordering::SeqCst); // the watch only reports; the game's cores are never changed
         let dyn_ = self.auto.dynamic();
         // 1.17.4-test1: every Auto component on its own switch; Top-5's ideal processors and priorities are on by

@@ -15,10 +15,11 @@ use crate::base::settings::Settings;
 use crate::base::state_dir::StateDir;
 use crate::base::time::TimeSpan;
 use crate::engine::{AutoLogic, DefenderGameExclusion, Engine, GamePower, Guard, SessionFile, SysLayer, Tables, ThreadIni};
-use crate::etw::{EtwFrames, EtwIrq, IFrameSource, IrqAuto, ReadyProbe};
+use crate::etw::{EtwFrames, IFrameSource, IrqAuto};
 use crate::lf;
 use crate::native::INative;
 use crate::system::{deps, Autostart, BootGuard, Devices, LegacyImport, Maintenance, Store, Tweaks};
+use crate::system::maintenance::Reset;
 use crate::system::updater::{AppVersion, Updater};
 use crate::topo::TopoBuilder;
 use std::path::PathBuf;
@@ -56,6 +57,27 @@ pub fn hub() -> Option<Arc<Hub>> {
     APP.get().map(|a| a.hub.clone())
 }
 
+/// Every trace session a version of Toolbox has started, by name. A copy that was killed leaves its sessions running
+/// until Windows restarts. BlackBox* belong to the recorder removed in 1.17.4-test3; Check* to an older check.
+pub(super) const TRACE_SESSIONS: [&str; 9] = [
+    "DomainScheduler-Irq",
+    "DomainScheduler-Sched",
+    "DomainScheduler-Probe",
+    "DomainScheduler-ThreadMap",
+    "DomainScheduler-Frames",
+    "DomainScheduler-Check",
+    "DomainScheduler-CheckFrames",
+    "DomainScheduler-BlackBox",
+    "DomainScheduler-BlackBoxFrames",
+];
+
+/// Only while this process holds the single-instance mutex: another running Toolbox would lose its sessions.
+fn stop_trace_sessions() {
+    for name in TRACE_SESSIONS {
+        crate::etw::raw::stop_by_name(name);
+    }
+}
+
 fn has(args: &[String], a: &str) -> bool {
     args.iter().any(|x| x == a)
 }
@@ -68,7 +90,6 @@ fn exe_path() -> PathBuf {
 pub fn install_hooks() {
     Tables::install_hooks();
     ThreadIni::install_hooks();
-    crate::etw::irq_auto::MARK_PENDING_HOOK.set(Some(Arc::new(BootGuard::mark_pending)));
     deps::IRQ_AUTO_IMPORT_BACKUP.set(Some(Arc::new(|t: &str, e: Option<&str>, d: &mut Vec<String>| IrqAuto::import_backup(t, e, Some(d)))));
     deps::GAME_POWER_IMPORT_FILE.set(Some(Arc::new(|t: &str, d: &mut Vec<String>| GamePower::import_file(t, Some(d)))));
     deps::DEFENDER_IS_SAFE_PATH.set(Some(Arc::new(DefenderGameExclusion::is_safe_path)));
@@ -295,7 +316,11 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
     crate::native::sys::harden_dll_search();
     install_hooks();
     L::load(&Settings::language());
-    prepare_state();
+    // Without Domain OS nothing is written, not even the state folder (the lock screen says "Nothing changed"). The
+    // switches of Undo need the folder.
+    if domain_os_missing().is_none() || ["--factory-reset", "--uninstall", "--revert-devices"].iter().any(|a| has(&args, a)) {
+        prepare_state();
+    }
     if let Some(code) = early_switches(&args) {
         return code;
     }
@@ -350,19 +375,18 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
             })
         })));
     }
+    // before the values of a crashed run are put back (here and below): else the gate refuses the game they belong to
+    Hub::load_consents();
+    stop_trace_sessions();
     if has(&args, "--factory-reset") || has(&args, "--uninstall") {
-        for item in factory_reset_lines(&engine) {
+        let reset = factory_reset_run(&engine);
+        for item in reset.lines {
             AppLog::add(item);
         }
         AppLog::flush();
-        return 0;
+        return !reset.kept.is_empty() as i32; // 1: files with values that are not back yet stay in the data folder
     }
     crate::topo::game_mask::IRQ_SOURCE.set(Some(Arc::new(Devices::pinned_irqs)));
-    EtwIrq::stop_orphan();
-    crate::etw::stop_orphan_recorder(); // sessions of the recorder removed in 1.17.4-test3, left by a killed older copy
-    ReadyProbe::stop_orphan();
-    crate::etw::thread_map::ThreadMapTrace::stop_orphan();
-    EtwIrq::stop_orphan_sched();
     let _ = std::thread::Builder::new().name("safety-at-start".into()).spawn(safety_at_start);
     let _ = std::thread::Builder::new().name("restore-at-start".into()).spawn(|| {
         let s = DefenderGameExclusion::remove_all();
@@ -420,7 +444,9 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
         if !s.clean_shutdown {
             auto.recover_crashed_session(Some(&s));
         }
-        SessionFile::delete();
+        if !engine.pending() {
+            SessionFile::delete(); // else it was written again with what is left
+        }
     }
     Autostart::ensure_on_first_run(&exe_path().to_string_lossy());
     if let Err(e) = hub.load_presets() {
@@ -434,6 +460,13 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
         auto.set_self_load_line(Some(Arc::new(move || h.upgrade().map(|h| h.self_line()).unwrap_or_default())));
     }
     hub.gpu_oc_startup();
+    // 2.1.1-test2: the undervolt mode after the GPU profile of the start (its core offset wins): an unconfirmed value
+    // from an earlier boot goes back to stock, a confirmed one is applied again (off the start thread: NVML, the log).
+    let _ = std::thread::Builder::new().name("gpu-undervolt-start".into()).spawn(|| {
+        for (line, sev) in crate::gpu::undervolt::Undervolt::at_start() {
+            AppLog::add_sev(line, sev);
+        }
+    });
     let opt = Optimizer::new(Arc::downgrade(&hub));
     let show_event = win::create_event(false, false, Some(SHOW_EVENT_NAME));
     let app = Arc::new(App {
@@ -453,16 +486,9 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
     let a3 = auto.clone();
     let cmd = AutoCommand::new(
         Arc::new(move || a1.on()),
-        Arc::new(move || {
-            if !a2.on() {
-                a2.click();
-            }
-        }),
-        Arc::new(move || {
-            if a3.on() {
-                a3.click();
-            }
-        }),
+        // one step each: the start may turn the switch on at the same moment
+        Arc::new(move || a2.turn_on()),
+        Arc::new(move || a3.turn_off()),
     );
     *lock(&app.auto_cmd) = Some(cmd.clone());
     {
@@ -479,6 +505,19 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
                 u.poke();
             }
         }));
+    }
+    // The driver may have been restarted since the undervolt was written: looked at once per game, on its own thread.
+    auto.set_on_game(Some(Arc::new(|| {
+        let _ = std::thread::Builder::new().name("gpu-undervolt-check".into()).spawn(|| {
+            for (line, sev) in crate::gpu::undervolt::Undervolt::check_card() {
+                AppLog::add_sev(line, sev);
+            }
+        });
+    })));
+    install_panic_hook(); // from here on there is something to put back
+    {
+        let h = hub.clone();
+        opt.queue(Box::new(move || h.turn_on_if_left_on()), false, true);
     }
     opt.start();
     {
@@ -505,26 +544,56 @@ pub fn start(args: Vec<String>, show: &mut bool) -> i32 {
         *a.facts.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
         state::bump();
     });
-    install_panic_hook();
     -1
 }
 
-/// The last chance of a fatal error (C#: AppDomain.UnhandledException): logged, everything put back, the log written.
+/// The thread of the last chance, and how long the ending process waits for it.
+const LAST_CHANCE: &str = "last-chance";
+const LAST_CHANCE_MS: u64 = 5000;
+
+/// Runs `f` on a thread of its own and waits; false when it did not finish in time (it is left alone).
+pub(super) fn within(ms: u64, f: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = channel::<()>();
+    let t = std::thread::Builder::new().name(LAST_CHANCE.into()).spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    t.is_ok() && rx.recv_timeout(Duration::from_millis(ms)).is_ok()
+}
+
+/// The last chance of a fatal error (C#: AppDomain.UnhandledException): logged, everything put back, the log written,
+/// the trace sessions stopped. The hook runs on the thread that failed, which may hold any lock of the program, so the
+/// work is done by another thread and the wait is limited: a program that hangs here would keep the game's values and
+/// the single-instance mutex. What was not put back in time is in the session file for the next start.
 fn install_panic_hook() {
     if !cfg!(panic = "abort") {
         return; // a panic that unwinds is caught where C# caught the exception
     }
+    static RUNNING: AtomicBool = AtomicBool::new(false);
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some(LAST_CHANCE) {
+            return prev(info); // the last chance itself failed
+        }
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(LAST_CHANCE_MS)); // a second thread failed: the first one ends the process
+            return prev(info);
+        }
         let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
-        AppLog::add_sev(lf!("Unhandled error: {0}", msg), Sev::Error);
-        emergency_revert();
+        if let Some(h) = hub() {
+            h.auto.give_up_locks();
+        }
+        within(LAST_CHANCE_MS, move || {
+            AppLog::add_sev(lf!("Unhandled error: {0}", msg), Sev::Error);
+            emergency_revert();
+        });
+        within(1000, stop_trace_sessions);
         prev(info);
     }));
 }
 
 /// Maintenance.FactoryReset(engine): a crashed session is put back through the engine first.
-pub fn factory_reset_lines(engine: &Arc<Engine>) -> Vec<String> {
+fn factory_reset_run(engine: &Arc<Engine>) -> Reset {
     let e = engine.clone();
     let restore = move || -> Option<i32> {
         let s = SessionFile::read()?;
@@ -533,7 +602,11 @@ pub fn factory_reset_lines(engine: &Arc<Engine>) -> Vec<String> {
         }
         Some(e.restore_session(Some(&s)))
     };
-    Maintenance::factory_reset(Some(&restore))
+    let mut reset = Maintenance::run(Some(&restore));
+    if engine.pending() {
+        reset.lines.push(lf!("Some values of running programs could not be put back ({0}): they are gone when these programs close", engine.pending_text()));
+    }
+    reset
 }
 
 /// At every start, off the UI thread: the device boot guard (reverts the interrupt changes when Windows did not
@@ -544,11 +617,12 @@ fn safety_at_start() {
         AppLog::add_sev(line, Sev::Warn);
     }
     crate::topo::GameMask::invalidate_irq();
-    // First start of 1.12.0: an old automatic layout is reverted and the safe one written again (boot guard on).
+    // First start after a version before 1.12.0: its automatic layout is reverted and no new one is written (owner:
+    // interrupts are placed by hand only). When that fails it is tried again at the next start; the backup stays.
     if !Settings::get_bool("SafeDeviceLayout112") {
-        let _ = Settings::set_bool("SafeDeviceLayout112", true);
         match IrqAuto::redo_old_layout() {
             Ok(lines) => {
+                let _ = Settings::set_bool("SafeDeviceLayout112", true);
                 for (text, ok) in lines {
                     AppLog::add_sev(text, if ok { Sev::Warn } else { Sev::Error });
                 }
@@ -566,6 +640,9 @@ fn safety_at_start() {
     }
     for line in Tweaks::revert_retired() {
         AppLog::add_sev(line, Sev::Warn);
+    }
+    if let Some(w) = Devices::pin_warning() {
+        AppLog::add_sev(w, Sev::Warn);
     }
     if BootGuard::load().map(|s| s.pending) != Some(true) {
         return;
@@ -585,18 +662,34 @@ pub fn exit_app() -> bool {
     clean_up()
 }
 
-/// Everything the program changed is put back and its parts stopped (exit and update). False when already done.
+/// Windows is closing this session: a program that needs more than 5 s is shown as blocking the shutdown.
+fn session_ending() -> bool {
+    #[cfg(windows)]
+    {
+        const SM_SHUTTINGDOWN: i32 = 0x2000;
+        // SAFETY: no arguments but the index.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Everything the program changed is put back and its parts stopped (exit and update). False when already done. It
+/// cannot be taken back: at the end of a Windows session it must be called only when the session really ends
+/// (WM_ENDSESSION with TRUE), not at the question WM_QUERYENDSESSION, which the user can still cancel.
 pub fn clean_up() -> bool {
     let Some(a) = app() else { return true };
     if a.shutdown.swap(true, Ordering::SeqCst) {
         return false;
     }
+    let ending = session_ending();
+    a.hub.set_closing();
     let auto = a.hub.auto.clone();
     let finished = a.opt.run_now(
         Box::new(move || {
             auto.revert_everything(L::t("Exit"));
         }),
-        15000,
+        if ending { 3000 } else { 15000 },
     );
     if !finished {
         // The session file is then not marked clean: the next start puts back whatever is left.
@@ -611,6 +704,10 @@ pub fn clean_up() -> bool {
             win::close(ok);
         }
     }
+    if ending && !finished {
+        AppLog::flush();
+        return true; // no time is left to wait for the worker
+    }
     a.opt.dispose();
     if let Some(f) = &a.hub.frames {
         f.dispose();
@@ -618,6 +715,7 @@ pub fn clean_up() -> bool {
     a.hub.irq.dispose();
     a.hub.waits.dispose();
     crate::etw::thread_map::ThreadMapTrace::global().stop();
+    stop_trace_sessions();
     let d = DefenderGameExclusion::remove_all();
     if !d.is_empty() {
         AppLog::add(d);
@@ -797,22 +895,28 @@ pub fn emergency_revert() {
     AppLog::flush();
 }
 
-/// Settings page "Factory reset": revert through the worker, Maintenance.FactoryReset, ExitApp.
-pub fn factory_reset() {
-    let Some(a) = app() else { return };
+/// Settings page "Factory reset": revert through the worker, Maintenance.FactoryReset, ExitApp. Some = why it did not
+/// start: nothing was changed and the program goes on.
+pub fn factory_reset() -> Option<String> {
+    if let Some(why) = Maintenance::refused() {
+        return Some(why);
+    }
+    let a = app()?;
     let auto = a.hub.auto.clone();
+    a.hub.set_closing();
     a.opt.run_now(
         Box::new(move || {
             auto.revert_everything(L::t("Factory reset"));
         }),
         15000,
     );
-    for item in factory_reset_lines(&a.hub.engine) {
+    for item in factory_reset_run(&a.hub.engine).lines {
         AppLog::add(item);
     }
     if exit_app() {
         state::request_quit();
     }
+    None
 }
 
 #[cfg(test)]

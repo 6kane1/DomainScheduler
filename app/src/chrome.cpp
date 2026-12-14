@@ -1,5 +1,7 @@
 #include "chrome.h"
 
+#include "lab_smoke.h"
+
 #include <dwmapi.h>
 
 #include <cmath>
@@ -71,6 +73,7 @@ void CapButton(HWND hwnd, Cap kind, ImVec2 pos, const std::string& tip)
 {
 	const char* id = kind == Cap::Minimize ? "##cap_min" : kind == Cap::Maximize ? "##cap_max" : "##cap_close";
 	ImGuiID gid = ImGui::GetID(id);
+	LAB_NAMED(gid, id);
 	ImRect r(pos, pos + ImVec2(std::round(ui::S(44)), std::round(ui::S(CaptionHeight - 1))));
 	ImGui::ItemAdd(r, gid);
 	AddHit(r);

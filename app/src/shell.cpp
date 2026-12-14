@@ -7,6 +7,7 @@
 
 #include "app.h"
 #include "chrome.h"
+#include "fit.h"
 
 namespace {
 
@@ -335,12 +336,15 @@ void Shell::Did(const std::string& message, core::Sev sev)
 
 void Shell::OnCoreChanged()
 {
+	bool first = lang_.empty() || facts_["hardware"].IsNull();   // the graphics card is read once, a moment after the start
 	if (L::Reload() || lang_ != L::Lang())
 	{
 		bool first = lang_.empty();
 		lang_ = L::Lang();
 		if (!first) OnLanguage();
+		first = true;
 	}
+	if (!first) return;   // nothing else of the facts changes while the program runs
 	facts_ = core::TakeJson(dos_facts());
 	std::string key = facts_["version"].Str() + "|" + facts_["cpu"].Str() + "|" + facts_["gpu"].Str() + "|" +
 	                  std::to_string(facts_["logical"].Int()) + "|" + (facts_["hardware"].IsNull() ? "0" : "1");
@@ -362,7 +366,11 @@ void Shell::OnWindowState()
 	dos_ui_visible(OnScreen() ? 1 : 0);
 	if (!OnScreen() && home_) home_->SetVisible(false);
 	if (!OnScreen()) HidePage(current_);
-	if (OnScreen()) Refresh();
+	if (OnScreen())
+	{
+		OnCoreChanged();   // not asked while the window was hidden
+		Refresh();
+	}
 }
 
 void Shell::Refresh()
@@ -478,31 +486,29 @@ void Shell::RestoreGeometry()
 	double l = ls.empty() ? 0 : strtod(ls.c_str(), &e1);
 	double t = ts.empty() ? 0 : strtod(ts.c_str(), &e2);
 	bool okL = !ls.empty() && e1 && *e1 == 0, okT = !ts.empty() && e2 && *e2 == 0;
-	double vl = GetSystemMetrics(SM_XVIRTUALSCREEN) / sys, vt = GetSystemMetrics(SM_YVIRTUALSCREEN) / sys;
-	double vw = GetSystemMetrics(SM_CXVIRTUALSCREEN) / sys, vh = GetSystemMetrics(SM_CYVIRTUALSCREEN) / sys;
-	int px, py;
-	if (okL && okT && l >= vl && t >= vt && l < vl + vw - 100.0 && t < vt + vh - 100.0)
+	RECT rc;
+	GetWindowRect(hwnd_, &rc);
+	int w = rc.right - rc.left, h = rc.bottom - rc.top;
+	HMONITOR mon = nullptr;
+	if (okL && okT && std::fabs(l) < 100000 && std::fabs(t) < 100000)
 	{
-		px = (int)std::lround(l * sys);
-		py = (int)std::lround(t * sys);
-		SetWindowPos(hwnd_, nullptr, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+		// a monitor must cover the title bar there: the box around all monitors also holds places none of them shows
+		rc.left = (int)std::lround(l * sys);
+		rc.top = (int)std::lround(t * sys);
+		RECT bar{rc.left, rc.top, rc.left + w, rc.top + (int)std::lround(chrome::CaptionHeight * sys)};
+		mon = MonitorFromRect(&bar, MONITOR_DEFAULTTONULL);
 	}
-	else
+	bool saved = mon != nullptr;
+	if (!saved)
 	{
-		// WindowStartupLocation.CenterScreen: the middle of the work area of the monitor with the mouse.
+		// the middle of the monitor with the mouse
 		POINT cur;
 		GetCursorPos(&cur);
-		HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
-		MONITORINFO mi{};
-		mi.cbSize = sizeof mi;
-		GetMonitorInfoW(mon, &mi);
-		RECT rc;
-		GetWindowRect(hwnd_, &rc);
-		int w = rc.right - rc.left, h = rc.bottom - rc.top;
-		px = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
-		py = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
-		SetWindowPos(hwnd_, nullptr, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+		mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
 	}
+	fit::Box work = app::WorkArea(mon);
+	fit::Box at = saved ? fit::Into({rc.left, rc.top, rc.left + w, rc.top + h}, work) : fit::Centred(w, h, work);
+	SetWindowPos(hwnd_, nullptr, at.l, at.t, at.W(), at.H(), SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void Shell::SaveGeometry()
@@ -519,6 +525,7 @@ void Shell::SaveGeometry()
 
 void Shell::Draw()
 {
+	json::Retired().clear();   // a new frame: nothing refers to the data replaced in the last one
 	ImGuiViewport* vp = ImGui::GetMainViewport();
 	ImGui::SetNextWindowPos(vp->Pos);
 	ImGui::SetNextWindowSize(vp->Size);
@@ -570,7 +577,23 @@ void Shell::DrawHeader(ImRect r)
 	DrawTopTools(r, x, right - ui::S(12));
 }
 
-void Shell::DrawAdvanced(ImRect r) { DrawTools(r); }
+void Shell::DrawAdvanced(ImRect r)
+{
+	// An exception in the middle of a tool leaves ImGui's groups and fonts open; they are closed before the next frame, the
+	// text goes to the journal, the window lives on.
+	ImGuiErrorRecoveryState st;
+	ImGui::ErrorRecoveryStoreState(&st);
+	try
+	{
+		DrawTools(r);
+	}
+	catch (const std::exception& ex)
+	{
+		static std::string last;   // the same error in every frame is one line
+		if (last != ex.what()) core::Log(L::F("Error: {0}", {last = ex.what()}), core::Sev::Error);
+		ImGui::ErrorRecoveryTryToRecoverState(&st);
+	}
+}
 
 void Shell::DrawStatus(ImRect r, float& usedH)
 {

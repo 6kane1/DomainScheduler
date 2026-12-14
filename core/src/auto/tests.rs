@@ -482,7 +482,7 @@ fn anti_cheat_game_is_never_opened() {
     x.start_game(500);
     x.seconds(15);
     assert_eq!(AutoState::Armed, x.c.state());
-    assert_eq!("Anti-cheat: the game is not changed, the background is muted", x.c.status());
+    assert_eq!("Anti-cheat: the game is not changed", x.c.status());
     let s = x.f.lock();
     assert!(!s.opened_pids.contains(&500));
     assert!(!s.opened_pids.contains(&900));
@@ -1548,10 +1548,304 @@ fn valorant_has_its_own_consent() {
         for other in ["League of Legends.exe", "vgc.exe", "vgtray.exe", "EscapeFromTarkov.exe"] {
             assert!(Guard::gate_game(other, Some(&run[..]), true).is_some(), "{other}");
         }
-        assert!(Guard::gate_game("cs2.exe", Some(&run[..]), true).is_some(), "Vanguard still guards cs2 here");
+        assert!(Guard::gate_game("cs2.exe", Some(&run[..]), true).is_none(), "Vanguard does not guard cs2 (owner, 13.12.2026)");
         assert!(Guard::is_denied(Guard::VALORANT));
         assert!(Guard::gate(Guard::VALORANT, crate::engine::guard::Op::Process, false, crate::engine::guard::NO_RUNNING).is_some());
     }
+}
+
+// ---- 13.12.2026: the fixes of the audit (B-engine) for the mode in use: rules by name ------------------------------
+
+fn rules_fx() -> Fx {
+    let x = top5_fx();
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    x
+}
+
+/// The game cannot be opened for a while (FACEIT does that after a match starts): the optimizer stays on, says why,
+/// asks less often after a few tries and goes on by itself.
+#[test]
+fn a_refused_handle_does_not_switch_the_optimizer_off() {
+    let x = rules_fx();
+    x.game_to_active();
+    x.f.lock().procs.get_mut(&500).unwrap().refuse = true;
+    x.seconds(4);
+    assert_eq!(AutoState::Active, x.c.state());
+    let (kind, text) = x.c.why().unwrap();
+    assert!(kind == WhyKind::Denied && text.contains("cs2.exe") && x.c.threads_view().is_empty(), "{text}");
+    x.seconds(120);
+    let log = AppLog::tail(500).iter().filter(|e| e.msg == text).count();
+    assert_eq!(1, log, "said once");
+    x.f.lock().procs.get_mut(&500).unwrap().refuse = false;
+    x.f.lock().threads.get_mut(&100).unwrap().prio = 0;
+    x.seconds(61);
+    assert_eq!((AutoState::Active, None), (x.c.state(), x.c.why()));
+    assert_eq!(2, x.f.lock().threads[&100].prio);
+    // it ends while it is refused: the next one is waited for
+    x.f.lock().procs.get_mut(&500).unwrap().refuse = true;
+    x.seconds(4);
+    x.remove_game();
+    x.seconds(2);
+    assert_eq!((AutoState::Armed, None), (x.c.state(), x.c.why()));
+}
+
+/// The window shows what is in force, not what was asked for.
+#[test]
+fn a_priority_windows_refused_is_not_shown_as_changed() {
+    let x = rules_fx();
+    x.f.lock().threads.get_mut(&100).unwrap().ended = true; // the fake refuses a priority write to it
+    x.f.lock().procs.get_mut(&500).unwrap().read_only = true;
+    x.game_to_active();
+    x.seconds(4);
+    let v = x.c.threads_view();
+    assert!(!v.is_empty() && v.iter().all(|s| s.tid != 100), "the main thread kept its priority");
+    assert_eq!(HashSet::from([100]), x.c.refused_threads());
+    let (kind, text) = x.c.why().unwrap();
+    assert!(kind == WhyKind::Refused && text.contains(&format!("1 of {}", v.len() + 1)) && text.contains("EcoQoS"), "{text}");
+    x.c.click();
+    assert!(x.c.refused_threads().is_empty() && x.c.why().is_none());
+}
+
+/// Time critical can be chosen in the editor and is never set: the window does not claim it. A switched-off rule takes
+/// no thread from the one below it.
+#[test]
+fn time_critical_and_a_switched_off_rule_are_shown_as_they_are() {
+    let d = std::env::temp_dir().join(format!("dos-rules-crit-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let x = rules_fx();
+    let d2 = d.clone();
+    crate::base::state_dir::STORE_DIR_HOOK.set(Some(Arc::new(move || d2.clone())));
+    let mut p = crate::auto::games::Games::factory("cs2.exe").unwrap();
+    p.threads[1].prio = "critical".into();
+    let mut off = p.threads[0].clone();
+    off.enabled = false;
+    off.prio = "idle".into();
+    p.threads.insert(0, off);
+    crate::auto::games::Games::save(&p).unwrap();
+    x.game_to_active();
+    x.seconds(4);
+    let (v, refused, why) = (x.c.threads_view(), x.c.refused_threads(), x.c.why());
+    x.c.click();
+    crate::base::state_dir::STORE_DIR_HOOK.set(None);
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(Some(2), v.iter().find(|s| s.tid == 100).unwrap().prio);
+    assert_eq!(HashSet::from([101]), refused);
+    assert!(why.unwrap().1.contains("Time critical"));
+}
+
+/// Between two applications nothing but "does it still run" is asked, no frame trace runs, and the crash file is
+/// written twice when the game is taken (the process, then all its threads), not once per thread.
+#[test]
+fn the_rules_mode_reads_and_writes_no_more_than_it_needs() {
+    let env = env();
+    let f = FakeNative::cs2(500);
+    for tid in 200..230 {
+        f.lock().threads.insert(tid, T { pid: 500, born: tid as i64, desc: format!("GlobPool/P{tid}"), ..Default::default() });
+    }
+    let x = Fx::with(env, f, Opt { frames: None, gate: true, autostart_empty: true, watch: None });
+    x.c.set_rules_mode(true);
+    x.c.set_top5(true);
+    x.start_game(500);
+    x.c.click();
+    lock(&x.saved).clear();
+    x.seconds(3);
+    assert_eq!(AutoState::Active, x.c.state());
+    assert_eq!(2, lock(&x.saved).len());
+    assert_eq!(0, x.fr.watched.load(Ordering::SeqCst), "no frame trace");
+    let before = x.f.lock().process_lists;
+    x.seconds(60);
+    let lists = x.f.lock().process_lists - before;
+    assert!((28..=32).contains(&lists), "{lists} lists in a minute");
+    assert_eq!(0, x.fr.watched.load(Ordering::SeqCst));
+    // a game that ends between two passes is noticed at the next second
+    x.remove_game();
+    x.seconds(1);
+    assert_eq!(AutoState::Armed, x.c.state());
+}
+
+/// A game without a profile of its own: the class, disk and memory priority it chose stay, also what it changes later.
+#[test]
+fn an_empty_profile_leaves_the_class_of_the_game_alone() {
+    let x = rules_fx();
+    crate::auto::games::Games::add("game.exe").unwrap();
+    {
+        let mut s = x.f.lock();
+        let g = s.procs.get_mut(&500).unwrap();
+        g.name = "game.exe".into();
+        (g.cls, g.io) = (128, 3);
+    }
+    x.game_to_active();
+    x.seconds(4);
+    let now = || {
+        let s = x.f.lock();
+        (s.procs[&500].cls, s.procs[&500].io, s.procs[&500].mem)
+    };
+    assert_eq!((128, 3, 5), now());
+    x.f.lock().procs.get_mut(&500).unwrap().cls = 32768;
+    x.seconds(4);
+    x.c.click();
+    assert_eq!((32768, 3, 5), now());
+}
+
+/// The start-up order of ffi::app: while the rules refuse the game, what a crashed run left in it is kept for later,
+/// in the file too.
+#[test]
+fn the_crash_file_keeps_what_a_refused_game_did_not_take() {
+    let x = rules_fx();
+    x.game_to_active();
+    let s = x.last_saved();
+    assert!(!s.threads.is_empty());
+    // "a crash": a new engine and controller over the same Windows
+    let allowed = Arc::new(AtomicBool::new(false));
+    let a2 = allowed.clone();
+    let e = Arc::new(Engine::new(x.f.clone()));
+    e.set_gate_hook(Some(Arc::new(move |_pid, exe: &str| (!a2.load(Ordering::SeqCst)).then(|| format!("{exe} runs under FACEIT")))));
+    let c = AutoController::new(e.clone(), x.p.clone(), None, None);
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let s2 = saved.clone();
+    c.set_save_session(Some(Arc::new(move |s: &SessionData| {
+        lock(&s2).push(s.clone());
+        Ok(())
+    })));
+    assert_eq!(0, c.recover_crashed_session(Some(&s)));
+    let left = lock(&saved).last().cloned().expect("written again");
+    assert!(e.pending() && !left.clean_shutdown && left.threads.len() == s.threads.len());
+    allowed.store(true, Ordering::SeqCst);
+    assert!(c.recover_crashed_session(Some(&left)) > 0);
+    assert!(!e.pending());
+    assert!(x.f.lock().threads.values().all(|t| t.prio == 0));
+}
+
+/// Under Easy Anti-Cheat every open is recorded there: with both core tools off the game is not opened at all.
+#[test]
+fn an_eac_game_with_nothing_to_write_is_not_opened() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            Guard::set_eac_allowed(false);
+        }
+    }
+    const PID: u32 = 77_600;
+    let env = env();
+    let _off = Off;
+    let f = FakeNative::cs2(PID);
+    f.lock().procs.get_mut(&PID).unwrap().name = "RustClient.exe".into();
+    let x = Fx::with(env, f, Opt { frames: None, gate: false, autostart_empty: true, watch: None });
+    crate::auto::games::Games::add("RustClient.exe").unwrap();
+    x.c.set_rules_mode(true);
+    Guard::set_eac_allowed(true);
+    let created = x.f.lock().procs[&PID].created;
+    x.p.s().cpu.insert(PID, (created, 0));
+    x.c.click();
+    x.seconds(130);
+    assert_eq!((AutoState::Active, 0), (x.c.state(), x.f.lock().process_opens));
+    x.c.set_game_cores(0b1100, 0);
+    x.seconds(60);
+    assert_eq!(2, x.f.lock().procs[&PID].sets.len());
+    // the mark goes with the process: the number may belong to another program later
+    assert!(Guard::quiet(PID));
+    x.f.lock().procs.get_mut(&PID).unwrap().name = "notepad.exe".into();
+    x.p.s().cpu.remove(&PID);
+    x.seconds(3);
+    assert!(!Guard::quiet(PID));
+}
+
+/// An anti-cheat that guards the game is started in the middle: nothing more is written, and the window says why.
+#[test]
+fn a_guard_that_starts_during_the_game_is_named() {
+    let x = rules_fx();
+    let on = Arc::new(AtomicBool::new(false));
+    let on2 = on.clone();
+    x.e.set_gate_hook(Some(Arc::new(move |_pid, exe: &str| on2.load(Ordering::SeqCst).then(|| format!("{exe} runs under ESEA")))));
+    x.game_to_active();
+    on.store(true, Ordering::SeqCst);
+    let writes = x.f.lock().writes;
+    x.seconds(4);
+    assert_eq!(Some((WhyKind::AntiCheat, "cs2.exe runs under ESEA".to_string())), x.c.why());
+    assert_eq!(writes, x.f.lock().writes);
+    on.store(false, Ordering::SeqCst);
+    x.seconds(4);
+    assert!(x.c.why().is_none() && !x.c.threads_view().is_empty());
+}
+
+#[test]
+fn a_game_the_rules_refuse_is_named_while_waiting() {
+    let x = rules_fx();
+    x.e.set_gate_hook(None);
+    x.f.lock().procs.insert(900, P::named("eseaclient.exe", 9));
+    x.start_game(500);
+    x.c.click();
+    x.seconds(3);
+    assert_eq!(AutoState::Armed, x.c.state());
+    let (kind, text) = x.c.why().unwrap();
+    assert!(kind == WhyKind::AntiCheat && text.contains("cs2.exe") && text.contains("ESEA"), "{text}");
+    x.c.click();
+    assert!(x.c.why().is_none());
+}
+
+/// Of several processes with the name of the game the one with a window is the game.
+#[test]
+fn of_two_processes_of_one_name_the_one_with_a_window_is_taken() {
+    let x = rules_fx();
+    x.f.lock().procs.insert(510, P::named("cs2.exe", 88));
+    {
+        let mut s = x.p.s();
+        s.cpu.insert(500, (77, 0));
+        s.cpu.insert(510, (88, 0));
+        s.windows.insert(510);
+    }
+    x.c.click();
+    x.seconds(3);
+    assert_eq!(510, x.c.game_pid());
+}
+
+/// The last choice of the switch is told to whoever remembers it; leaving and "put everything back" are not choices.
+#[test]
+fn only_the_switch_itself_is_a_choice() {
+    let x = rules_fx();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let t2 = told.clone();
+    x.c.set_on_choice(Some(Arc::new(move |on| lock(&t2).push(on))));
+    x.c.click();
+    x.c.revert_everything("Exit");
+    assert_eq!(vec![true], *lock(&told));
+    x.c.turn_on();
+    x.c.turn_on();
+    assert_eq!((AutoState::Armed, vec![true, true]), (x.c.state(), lock(&told).clone()));
+    x.c.turn_off();
+    x.c.turn_off();
+    assert_eq!((AutoState::Idle, vec![true, true, false]), (x.c.state(), lock(&told).clone()));
+}
+
+/// The panic hook: the failed thread holds the locks of a pass and never continues; another thread must get through.
+#[test]
+fn a_thread_that_gave_up_its_locks_does_not_stop_the_revert() {
+    let x = rules_fx();
+    x.game_to_active();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let through = Arc::new(AtomicBool::new(false));
+    let t2 = through.clone();
+    let c = x.c.clone();
+    let c2 = x.c.clone();
+    x.c.on_changed(Arc::new(move || {
+        // runs inside the pass, under the controller's lock, like code that fails there
+        if tx.send(()).is_ok() && c2.state() == AutoState::Armed {
+            c2.give_up_locks();
+            let c3 = c2.clone();
+            let done = std::thread::spawn(move || c3.revert_everything("Error"));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done.is_finished() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            t2.store(done.is_finished(), Ordering::SeqCst);
+        }
+    }));
+    x.remove_game();
+    x.seconds(1);
+    assert!(rx.try_recv().is_ok());
+    assert!(through.load(Ordering::SeqCst), "the revert waits for a lock of the failed thread");
+    assert_eq!(AutoState::Idle, c.state());
 }
 
 #[path = "virtual_cpus.rs"]

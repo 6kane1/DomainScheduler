@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <string>
 
+#include "fit.h"
+
 namespace app {
 
 HWND Hwnd();
@@ -27,6 +29,9 @@ bool OnScreen();
 void ShowWindow();
 /// The tray's Exit / the session end: App.ExitApp.
 void ExitApp();
+
+/// The work area of a monitor (without the taskbar), in pixels.
+fit::Box WorkArea(HMONITOR mon);
 
 /// Tray notices (Tray.Notice = error balloon, Tray.Info = information balloon).
 void TrayNotice(const std::string& text);

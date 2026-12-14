@@ -4,6 +4,7 @@
 //! written to a file in Downloads and read back from such a file.
 
 use crate::auto::games::Games;
+use crate::base::file::{read_json, Stored};
 use crate::base::settings::Settings;
 use serde_json::{json, Value};
 
@@ -105,16 +106,28 @@ impl Snapshots {
         Ok(crate::base::state_dir::store_dir()?.join(Self::STORE))
     }
 
+    /// The saved profiles for display: an unreadable file shows none (and is never replaced, see `stored`).
     pub fn list() -> Value {
-        Self::path().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).filter(|v: &Value| v.is_array()).unwrap_or_else(|| json!([]))
+        Self::stored().unwrap_or_else(|_| json!([]))
+    }
+
+    /// The saved profiles to change and write back. Err: the file is there but cannot be read now. A damaged file counts
+    /// as empty; `save_list` keeps it as "snapshots.json.bad".
+    pub fn stored() -> Result<Value, String> {
+        match read_json(&Self::path()?, Value::is_array) {
+            Stored::Ok(v) => Ok(v),
+            Stored::Locked(e) => Err(e),
+            Stored::Missing | Stored::Damaged => Ok(json!([])),
+        }
+    }
+
+    /// Replaces the whole list (2.1.1-test5: the settings file's import and its undo; every entry was checked).
+    pub fn replace_all(v: &Value) -> Result<(), String> {
+        Self::save_list(v)
     }
 
     fn save_list(v: &Value) -> Result<(), String> {
-        let p = Self::path()?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(p, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        super::util::save_user_json(&Self::path()?, &serde_json::to_string_pretty(v).map_err(|e| e.to_string())?)
     }
 
     pub fn get(name: &str) -> Option<Value> {
@@ -124,19 +137,19 @@ impl Snapshots {
     pub fn save(name: &str, when: &str) -> Result<(), String> {
         let snap = Self::capture(name.trim(), when);
         Self::check(&snap)?;
-        Self::save_list(&Self::put(&Self::list(), snap))
+        Self::save_list(&Self::put(&Self::stored()?, snap))
     }
 
     pub fn delete(name: &str) -> Result<(), String> {
-        Self::save_list(&Self::without(&Self::list(), name))
+        Self::save_list(&Self::without(&Self::stored()?, name))
     }
 
-    /// Writes the profile to a file in `dir` (Downloads); the path of the file.
+    /// Writes the profile to a new file in `dir` (Downloads), never through a link and never over another file (Toolbox
+    /// runs as administrator, the folder is the user's); the path of the file.
     pub fn export(name: &str, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let snap = Self::get(name).ok_or_else(|| "The profile is not there any more".to_string())?;
-        let p = dir.join(Self::file_name(name));
-        std::fs::write(&p, serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        Ok(p)
+        let text = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
+        crate::ffi::update_service::UpdateService::put_in(dir, &Self::file_name(name), text.as_bytes()).map(Into::into).ok_or_else(|| "The file could not be written to Downloads".to_string())
     }
 
     /// The files of profiles that lie in `dir` (Downloads), newest first.
@@ -164,7 +177,7 @@ impl Snapshots {
         let snap: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| "The file is damaged".to_string())?;
         Self::check(&snap)?;
         let name = snap["name"].as_str().unwrap_or("").to_string();
-        Self::save_list(&Self::put(&Self::list(), snap))?;
+        Self::save_list(&Self::put(&Self::stored()?, snap))?;
         Ok(name)
     }
 }
@@ -234,6 +247,28 @@ mod tests {
         assert_eq!(vec![Snapshots::file_name("Вечер")], Snapshots::files(&dir));
         assert!(Snapshots::import("other.json", &dir).is_err());
         assert!(Snapshots::import("..\\Toolbox-settings-x.json", &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged snapshots.json is kept beside the new one, an unreadable one is not replaced.
+    #[test]
+    fn a_list_that_cannot_be_read_is_never_wiped() {
+        let _g = crate::base::hooks::static_hooks();
+        let _b = Settings::scoped_backend(std::sync::Arc::new(crate::base::settings::MemorySettingsBackend::new()));
+        let dir = std::env::temp_dir().join(format!("dos-snaps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        crate::base::state_dir::STORE_DIR_HOOK.set(Some(std::sync::Arc::new(move || d2.clone())));
+        let f = dir.join(Snapshots::STORE);
+        std::fs::write(&f, "[{").unwrap();
+        Snapshots::save("a", "2026-12-13").unwrap();
+        assert_eq!("[{", std::fs::read_to_string(dir.join("snapshots.json.bad")).unwrap());
+        assert_eq!(1, Snapshots::list().as_array().unwrap().len());
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir(&f).unwrap(); // stands for a locked file
+        assert!(Snapshots::save("b", "2026-12-13").is_err() && Snapshots::delete("a").is_err() && f.is_dir());
+        crate::base::state_dir::STORE_DIR_HOOK.set(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

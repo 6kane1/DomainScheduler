@@ -23,9 +23,8 @@
 //!   `is_display_endpoint`, `is_spdif`, `hid_role`, `parse_cppc`, `choose_nic_mode`, `assign`, `layout_in_place`,
 //!   `allowed_entry`, `valid_irq_value`, `import_backup`, `device_of_entry`, `affinity_entries`, `original_affinity`,
 //!   `INSTANCE_RX`, `BACKUP_NAME`) and the
-//!   Windows parts (`discover`, `plan_now`, `apply`, `revert_extras`, `redo_old_layout`, `cleanup_legacy`,
-//!   `has_backup`, `battery_or_modern_standby`, `cppc`). Hooks: `CPPC_HOOK` (tests), `MARK_PENDING_HOOK`
-//!   (`BootGuard.MarkPending` of the system area; unset = nothing is written).
+//!   Windows parts (`discover`, `revert_extras`, `redo_old_layout`, `cleanup_legacy`,
+//!   `has_backup`, `battery_or_modern_standby`, `cppc`). Hook: `CPPC_HOOK` (tests).
 //! - [`rx::Rx`]: the small .NET-compatible regex engine IrqAuto's patterns run on; [`stj`]: System.Text.Json-shaped
 //!   output; [`qpc`]: `Stopwatch.GetTimestamp` / `Frequency`; [`drivers`]: kernel driver load addresses.
 //! - [`thread_map::ThreadMapTrace`] (native-only, the Thread map page): `global()`, `start(demo)`, `stop()`,

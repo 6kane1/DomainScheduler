@@ -19,7 +19,10 @@
 //!   task_delete, ensure_on_first_run, report_line, set_primary, set_fallback}`, hook `USER_HOOK`.
 //! - [`boot_guard`]: `BootGuard::{CONFIRM_UPTIME, FILE_NAME, file_path, same_boot, decide, can_confirm,
 //!   restart_pending, home_state, pending_applied_utc, load, clear, mark_pending, on_start, confirm_if_due,
-//!   unexpected_shutdown_since}`, `State`, `Verdict`, `HomeDevices`, hooks `PATH_HOOK`, `CRASH_HOOK`.
+//!   unexpected_shutdown_since, crash_check}`, `State`, `Verdict`, `HomeDevices`, hooks `PATH_HOOK`, `CRASH_HOOK`.
+//! - [`event_log`]: the System event log in this process (`any`, `subscribe`).
+//! - [`irq_store`]: `IrqValue`, `IIrqStore`, `irq_store()`, hook `IRQ_STORE_HOOK`: the registry under every interrupt
+//!   value (pins and their undo).
 //! - [`legacy_import`]: `LegacyImport::run(legacy_dir, account) -> Vec<(String, Sev)>`.
 //! - [`tweaks`]: `IRegStore`, `RegError`, `WinRegStore` (Windows; bcdedit for the "BCD" pseudo hive),
 //!   `MemoryRegStore`, `RegChange`, `Tweak`, `TweakState`, `Tweaks::{catalog, withdrawn, retired, pin_release,
@@ -39,8 +42,10 @@ pub mod boot_guard;
 pub mod cleanup;
 pub mod deps;
 pub mod devices;
+pub mod event_log;
 pub mod game_find;
 pub mod http;
+pub mod irq_store;
 pub mod legacy_import;
 pub mod maintenance;
 pub mod snapshots;

@@ -69,6 +69,15 @@ impl ReGate {
         }
         ReGuard(self)
     }
+
+    /// Lets go of every level the calling thread holds (it never continues: see ffi::app, the panic hook).
+    fn give_up(&self) {
+        let mut g = lock(&self.m);
+        if g.0 == Some(std::thread::current().id()) {
+            *g = (None, 0);
+            self.cv.notify_one();
+        }
+    }
 }
 
 impl Drop for ReGuard<'_> {
@@ -80,6 +89,18 @@ impl Drop for ReGuard<'_> {
             self.0.cv.notify_one();
         }
     }
+}
+
+/// The process fields a baseline can hold, as bits.
+mod field {
+    pub const CLASS: u8 = 1;
+    pub const AFFINITY: u8 = 2;
+    pub const SETS: u8 = 4;
+    pub const IO: u8 = 8;
+    pub const MEM: u8 = 16;
+    pub const ECO: u8 = 32;
+    pub const BOOST: u8 = 64;
+    pub const ALL: u8 = 127;
 }
 
 // ---- tables ---------------------------------------------------------------------------------------------------------
@@ -237,6 +258,8 @@ struct St {
     timer_requested: bool,
     timer_value: u32,
     proc_before: IndexMap<u32, ProcBefore>,
+    /// which fields of `proc_before` were read (also when the read failed: after a write it would give our own value)
+    base_tried: HashMap<u32, u8>,
     proc_name: HashMap<u32, String>,
     bg_pids: IndexSet<u32>,
     thr_before: IndexMap<String, ThrBefore>,
@@ -265,12 +288,16 @@ struct St {
     snaps: HashMap<u32, ThreadSnap>,
     timer_unsupported: bool,
     bg_skip_logged: CiSet,
+    /// Values of a crashed run that could not be put back yet (refused by the anti-cheat rules, not openable). They
+    /// stay in the session file and are tried again: before the process is changed, at every full revert, at a start.
+    carried: (Vec<SessionProc>, Vec<SessionThread>),
 }
 
 impl St {
     fn forget(&mut self, pid: u32) {
         let prefix = format!("{}:", pid);
         self.proc_before.shift_remove(&pid);
+        self.base_tried.remove(&pid);
         self.proc_name.remove(&pid);
         self.bg_pids.shift_remove(&pid);
         self.mod_cache.shift_remove(&pid);
@@ -287,13 +314,21 @@ impl St {
     }
 
     /// `_born` check of every path that opens a process: a new process under the same PID drops what was known.
+    /// 0 = the time could not be read now (an anti-cheat took the right from the handle): not another process.
     fn note_born(&mut self, pid: u32, created: i64) {
+        if created == 0 {
+            return;
+        }
         if let Some(b) = self.born.get(&pid) {
             if *b != created {
                 self.forget(pid);
             }
         }
         self.born.insert(pid, created);
+    }
+
+    fn carried_has(&self, pid: u32) -> bool {
+        self.carried.0.iter().any(|p| p.pid == pid) || self.carried.1.iter().any(|t| t.pid == pid)
     }
 
     fn advice_once(&mut self, key: &str, text: &str) {
@@ -375,6 +410,11 @@ impl Engine {
     }
     pub fn mem_table() -> &'static [(&'static str, u32)] {
         &MEM
+    }
+
+    /// For the panic hook only: another thread may take over while this one waits to end.
+    pub fn give_up_lock(&self) {
+        self.gate.give_up();
     }
 
     fn st(&self) -> MutexGuard<'_, St> {
@@ -480,6 +520,54 @@ impl Engine {
         if prot { !Self::is_denied_module(r) } else { Self::safe_module(r) }
     }
 
+    // ---- inherited affinity (the Programs tool) ------------------------------------------------------------------
+    // Windows gives a new process the affinity of its parent. One started by a program that is on its own cores now is
+    // born on them too, and that is not its own value.
+
+    /// The affinity a changed process had before the first change, and its creation time.
+    pub fn original_affinity(&self, pid: u32) -> Option<(u64, i64)> {
+        let _g = self.gate.enter();
+        self.st().proc_before.get(&pid).filter(|b| b.aff_set).map(|b| (b.aff, b.created))
+    }
+
+    /// A changed process whose saved affinity came from its parent gets the parent's original one as its own.
+    pub fn adopt_affinity(&self, pid: u32, original: u64) {
+        let _g = self.gate.enter();
+        let changed = match self.st().proc_before.get_mut(&pid) {
+            Some(b) if b.aff_set && b.aff != original => {
+                b.aff = original;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.before_mutate(); // the saved session gets the right value too
+        }
+    }
+
+    /// A process nothing was asked for, started by one on its own cores: when it still has exactly one of these masks,
+    /// it gets the parent's original affinity. `born_after`: the parent's creation time.
+    pub fn release_inherited_affinity(&self, pid: u32, exe: &str, masks: &[u64], original: u64, born_after: i64) -> bool {
+        let _g = self.gate.enter();
+        if self.gate_hook(pid, exe).is_some() {
+            return false;
+        }
+        let mut level = 0;
+        let ph = self.n.open_process_graceful(pid, &mut level);
+        if level < 0 {
+            return false;
+        }
+        let mut aff = 0u64;
+        let ok = level >= 1
+            && !self.n.is_protected(ph)
+            && self.n.process_created(ph) >= born_after
+            && self.n.get_affinity(ph, &mut aff)
+            && masks.contains(&aff)
+            && self.set(self.n.set_affinity(ph, original));
+        self.n.close(ph);
+        ok
+    }
+
     // ---- passes -----------------------------------------------------------------------------------------------
 
     /// Starts a pass: one toolhelp snapshot of threads and processes for all Applies of the pass.
@@ -488,6 +576,15 @@ impl Engine {
         let (procs, tids) = self.n.system_snapshot();
         let mut st = self.st();
         st.tid_cache = Some(Arc::new(tids));
+        st.pid_cache = Some(Arc::new(procs));
+    }
+
+    /// A pass that needs the names of the processes only: the threads of all of them are not read.
+    pub fn begin_names_pass(&self) {
+        let _g = self.gate.enter();
+        let procs = self.n.processes();
+        let mut st = self.st();
+        st.tid_cache = None;
         st.pid_cache = Some(Arc::new(procs));
     }
 
@@ -582,6 +679,10 @@ impl Engine {
                         let mut st = self.st();
                         let m = st.thr_meta.get(&k).cloned();
                         match m {
+                            Some(m) if born == 0 => {
+                                born = m.born; // unreadable in this pass, not another thread
+                                Some(m)
+                            }
                             Some(m) if m.born != born => {
                                 st.thr_meta.shift_remove(&k);
                                 st.thr_prev.shift_remove(&k);
@@ -593,23 +694,22 @@ impl Engine {
                         }
                     };
                     if meta.is_none() {
-                        let mut m = ThrMetaE { born, desc: self.n.thread_desc(th), ..Default::default() };
-                        if level >= 2 {
-                            if mods.is_none() {
-                                mods = Some(self.modules_of(pid, ph));
-                            }
-                            let addr = self.n.thread_start(th);
-                            m.sym = self.symbol(addr, mods.as_mut().unwrap(), pid, ph);
-                        }
-                        meta = Some(m);
+                        let sym = if level >= 2 { self.start_symbol(th, &mut mods, pid, ph) } else { String::new() };
+                        meta = Some(ThrMetaE { born, sym, desc: self.n.thread_desc(th), ..Default::default() });
                     }
                     let mut meta = meta.unwrap();
                     // Found by the lab test on Windows: a game names its threads a moment after it creates them. The
                     // name was read once, at the first look, so a thread seen too early never got its rule for the
-                    // whole session. A thread without a name is asked again for its first passes.
-                    if meta.desc.is_empty() && meta.desc_tries < Self::DESC_TRIES {
+                    // whole session. A thread without a name is asked again for its first passes. The same for its start
+                    // module: a library loaded a moment ago is not in the cached module list yet.
+                    if (meta.desc.is_empty() || meta.sym.is_empty()) && meta.desc_tries < Self::DESC_TRIES {
                         meta.desc_tries += 1;
-                        meta.desc = self.n.thread_desc(th);
+                        if meta.desc.is_empty() {
+                            meta.desc = self.n.thread_desc(th);
+                        }
+                        if meta.sym.is_empty() && level >= 2 {
+                            meta.sym = self.start_symbol(th, &mut mods, pid, ph);
+                        }
                     }
                     meta.seen = now;
                     let (sym, desc) = (meta.sym.clone(), meta.desc.clone());
@@ -652,6 +752,12 @@ impl Engine {
             std::panic::resume_unwind(p);
         }
         snap
+    }
+
+    /// "module+0x.." of the thread's start address; `mods` is read once per snapshot.
+    fn start_symbol(&self, th: Handle, mods: &mut Option<Vec<ModRange>>, pid: u32, ph: Handle) -> String {
+        let mods = mods.get_or_insert_with(|| self.modules_of(pid, ph));
+        self.symbol(self.n.thread_start(th), mods, pid, ph)
     }
 
     fn modules_of(&self, pid: u32, ph: Handle) -> Vec<ModRange> {
@@ -765,31 +871,52 @@ impl Engine {
 
     // ---- baselines --------------------------------------------------------------------------------------------
 
-    /// The process' values before the first change. Everything is read first and stored at the end (a read that
-    /// fails hard leaves no half baseline, like the C# exception did).
-    fn baseline(&self, pid: u32, ph: Handle, created: i64, name: &str, background: bool) -> ProcBefore {
-        if let Some(b) = self.st().proc_before.get(&pid) {
-            if b.created == created {
-                return b.clone();
-            }
+    /// The process' values before the first change, for the fields that are about to be written (`want`, see [`field`]);
+    /// true when something was read now (the session has to be saved). A field nobody writes is not saved: the program
+    /// may change it itself meanwhile, and that is not ours to undo. Everything is read first and stored at the end (a
+    /// read that fails hard leaves no half baseline, like the C# exception did).
+    fn baseline(&self, pid: u32, ph: Handle, created: i64, name: &str, background: bool, want: u8) -> bool {
+        let (old, tried) = {
+            let st = self.st();
+            (st.proc_before.get(&pid).filter(|b| b.created == created || created == 0).cloned(), st.base_tried.get(&pid).copied().unwrap_or(0))
+        };
+        let (first, tried) = (old.is_none(), if old.is_some() { tried } else { 0 });
+        let miss = want & !tried;
+        if !first && miss == 0 {
+            return false;
         }
-        let mut b = ProcBefore { have: true, created, ..Default::default() };
-        b.prio_set = self.n.get_priority_class(ph, &mut b.prio);
-        b.aff_set = self.n.get_affinity(ph, &mut b.aff);
-        b.sets_set = self.n.get_cpu_sets(ph, &mut b.sets);
-        b.io_set = self.n.get_io(ph, &mut b.io);
-        b.mem_set = self.n.get_mem(ph, &mut b.mem);
-        b.eco_set = self.n.get_eco(ph, &mut b.eco_ctl, &mut b.eco_state);
-        b.boost_set = self.n.get_boost_disabled(ph, &mut b.boost_disabled);
+        let mut b = old.unwrap_or(ProcBefore { have: true, created, ..Default::default() });
+        if miss & field::CLASS != 0 {
+            b.prio_set = self.n.get_priority_class(ph, &mut b.prio);
+        }
+        if miss & field::AFFINITY != 0 {
+            b.aff_set = self.n.get_affinity(ph, &mut b.aff);
+        }
+        if miss & field::SETS != 0 {
+            b.sets_set = self.n.get_cpu_sets(ph, &mut b.sets);
+        }
+        if miss & field::IO != 0 {
+            b.io_set = self.n.get_io(ph, &mut b.io);
+        }
+        if miss & field::MEM != 0 {
+            b.mem_set = self.n.get_mem(ph, &mut b.mem);
+        }
+        if miss & field::ECO != 0 {
+            b.eco_set = self.n.get_eco(ph, &mut b.eco_ctl, &mut b.eco_state);
+        }
+        if miss & field::BOOST != 0 {
+            b.boost_set = self.n.get_boost_disabled(ph, &mut b.boost_disabled);
+        }
         let mut st = self.st();
-        st.proc_before.insert(pid, b.clone());
+        st.proc_before.insert(pid, b);
+        st.base_tried.insert(pid, tried | miss);
         st.proc_name.insert(pid, name.to_string());
-        if background {
+        if first && background {
             st.bg_pids.insert(pid);
-        } else {
+        } else if first {
             st.bg_pids.shift_remove(&pid);
         }
-        b
+        true
     }
 
     fn ids_for(t: Option<&Topo>, mask: u64) -> Vec<u32> {
@@ -870,6 +997,9 @@ impl Engine {
                 self.st().advice_once("groups", L::t("More than one processor group: masks and ideal processors work in group 0 only"));
             }
         }
+        if self.st().carried_has(pid) {
+            self.retry_carried(Some(pid)); // else what a crashed run left would be read as the original values
+        }
         // 7. The process.
         let mut level = 0;
         let ph = self.n.open_process_graceful(pid, &mut level);
@@ -888,18 +1018,25 @@ impl Engine {
             }
             let created = self.n.process_created(ph);
             self.st().note_born(pid, created);
-            let fresh = !self.st().proc_before.contains_key(&pid);
-            self.baseline(pid, ph, created, exe, false);
-            if fresh {
+            let class = Self::prio(&preset.class).filter(|c| *c != PRIO_REALTIME && *c != PRIO_HIGH);
+            let split = o.sets_mask != 0 || o.aff_mask != 0;
+            let (aff_mask, sets_mask) = if split { (o.aff_mask, o.sets_mask) } else if o.do_mask { (mask, mask) } else { (0, 0) };
+            let bit = |on: bool, f: u8| if on { f } else { 0 };
+            let want = bit(class.is_some(), field::CLASS)
+                | bit(Self::iop(&preset.io).is_some(), field::IO)
+                | bit(Self::mem(&preset.mem).is_some(), field::MEM)
+                | bit(Self::eco_of(&preset.eco).2, field::ECO)
+                | bit(preset.boost == "on" || preset.boost == "off", field::BOOST)
+                | bit(aff_mask != 0, field::AFFINITY)
+                | bit(sets_mask != 0, field::SETS);
+            if self.baseline(pid, ph, created, exe, false, want) {
                 self.before_mutate();
             }
 
-            if let Some(cls) = Self::prio(&preset.class) {
-                if cls != PRIO_REALTIME && cls != PRIO_HIGH {
-                    let mut cur = 0;
-                    let r = self.n.get_priority_class(ph, &mut cur);
-                    self.field(pid, "class", r, cur as u64, cls as u64, || self.n.set_priority_class(ph, cls), &mut rep, L::t("Priority class"));
-                }
+            if let Some(cls) = class {
+                let mut cur = 0;
+                let r = self.n.get_priority_class(ph, &mut cur);
+                self.field(pid, "class", r, cur as u64, cls as u64, || self.n.set_priority_class(ph, cls), &mut rep, L::t("Priority class"));
             }
             if let Some(io) = Self::iop(&preset.io) {
                 let mut cur = 0;
@@ -932,8 +1069,6 @@ impl Engine {
                 let r = self.n.get_boost_disabled(ph, &mut cur);
                 self.field(pid, "boost", r, cur as u64, dis as u64, || self.n.set_boost_disabled(ph, dis), &mut rep, L::t("Priority boost"));
             }
-            let split = o.sets_mask != 0 || o.aff_mask != 0;
-            let (aff_mask, sets_mask) = if split { (o.aff_mask, o.sets_mask) } else if o.do_mask { (mask, mask) } else { (0, 0) };
             if Self::FEATURE_AFFINITY && t.is_some() && aff_mask != 0 && level >= 1 {
                 let mut cur_aff = 0u64;
                 let r = self.n.get_affinity(ph, &mut cur_aff);
@@ -1262,16 +1397,27 @@ impl Engine {
         }
     }
 
-    /// The thread's ideal processor as it is now (read only), None when it cannot be read.
-    pub fn thread_ideal_now(&self, pid: u32, tid: u32) -> Option<u32> {
+    /// The thread's priority and ideal processor as they are now (read only); None where it cannot be read.
+    pub fn thread_now(&self, pid: u32, tid: u32) -> (Option<i32>, Option<u32>) {
         let th = self.n.open_thread_of(pid, tid);
         if th.is_null() {
-            return None;
+            return (None, None);
         }
-        let mut ideal = 0u32;
-        let ok = self.n.get_thread_ideal(th, &mut ideal) && ideal < 64;
+        let (mut prio, mut ideal) = (0i32, 0u32);
+        let prio_ok = self.n.get_thread_prio(th, &mut prio);
+        let ideal_ok = self.n.get_thread_ideal(th, &mut ideal) && ideal < 64;
         self.n.close(th);
-        ok.then_some(ideal)
+        (prio_ok.then_some(prio), ideal_ok.then_some(ideal))
+    }
+
+    /// The process fields Windows refused for this process (they are not tried again): "class", "io", "mem", "eco",
+    /// "boost", "affinity", "sets".
+    pub fn refused_fields(&self, pid: u32) -> Vec<String> {
+        let _g = self.gate.enter();
+        let prefix = format!("{}:", pid);
+        let mut v: Vec<String> = self.st().skip_field.iter().filter_map(|k| k.strip_prefix(&prefix)).filter(|f| !f.contains(':')).map(str::to_string).collect();
+        v.sort();
+        v
     }
 
     /// What the thread had before the first change: priority, boost, selected CPU Sets.
@@ -1850,9 +1996,7 @@ impl Engine {
             }
             let created = self.n.process_created(ph);
             self.st().note_born(upid, created);
-            let fresh = !self.st().proc_before.contains_key(&upid);
-            self.baseline(upid, ph, created, &exe, false);
-            if fresh {
+            if self.baseline(upid, ph, created, &exe, false, field::ALL) {
                 self.before_mutate();
             }
             let err = act(ph);
@@ -1933,10 +2077,7 @@ impl Engine {
                 }
                 let created = self.n.process_created(h);
                 self.st().note_born(pid, created);
-                if !self.st().proc_before.contains_key(&pid) {
-                    added = true;
-                }
-                self.baseline(pid, h, created, &exe, true);
+                added |= self.baseline(pid, h, created, &exe, true, field::ALL);
                 open.push((pid, h, level));
             }));
             if let Err(p) = r {
@@ -2013,10 +2154,7 @@ impl Engine {
                     }
                     let created = self.n.process_created(h);
                     self.st().note_born(pid, created);
-                    if !self.st().proc_before.contains_key(&pid) {
-                        added_t = true;
-                        self.baseline(pid, h, created, &exe, true);
-                    }
+                    added_t |= self.baseline(pid, h, created, &exe, true, field::ALL);
                     if added_t {
                         self.before_mutate();
                         added_t = false;
@@ -2150,6 +2288,10 @@ impl Engine {
             let r = catch_unwind(AssertUnwindSafe(|| {
                 let (mut born, mut ku) = (0i64, 0u64);
                 self.n.thread_times(th, &mut born, &mut ku);
+                if born == 0 && !self.n.thread_ended(th) {
+                    threads_left.push(k.clone()); // cannot be told apart now: kept and tried again
+                    return;
+                }
                 if born != tb.born {
                     return; // another thread with the same ID: skipped
                 }
@@ -2228,10 +2370,12 @@ impl Engine {
         let keep_ideal: Vec<(String, u32)> = threads_left.iter().filter_map(|k| st.ideal.get(k).map(|v| (k.clone(), *v))).collect();
         let keep_sets: Vec<(String, u32)> = threads_left.iter().filter_map(|k| st.thr_sets.get(k).map(|v| (k.clone(), *v))).collect();
         let name = st.proc_name.get(&pid).cloned().unwrap_or_default();
+        let tried = st.base_tried.get(&pid).copied().unwrap_or(0);
         let bg = st.bg_pids.contains(&pid);
         st.forget(pid);
         if let Some(kp) = keep_proc {
             st.proc_before.insert(pid, kp);
+            st.base_tried.insert(pid, tried);
             st.proc_name.insert(pid, name.clone());
             if bg {
                 st.bg_pids.insert(pid);
@@ -2255,10 +2399,6 @@ impl Engine {
             Sev::Warn,
         );
         n
-    }
-
-    fn restore_proc(&self, ph: Handle, level: i32, b: &ProcBefore) -> i32 {
-        self.restore_proc_counted(ph, level, b).0
     }
 
     fn restore_proc_counted(&self, ph: Handle, level: i32, b: &ProcBefore) -> (i32, i32) {
@@ -2295,7 +2435,7 @@ impl Engine {
     pub fn pending_text(&self) -> String {
         let _g = self.gate.enter();
         let st = self.st();
-        let mut pids: Vec<u32> = st.proc_before.keys().copied().collect();
+        let mut pids: Vec<u32> = st.proc_before.keys().copied().chain(st.carried.0.iter().map(|p| p.pid)).chain(st.carried.1.iter().map(|t| t.pid)).collect();
         for k in st.thr_before.keys() {
             if let Some(p) = k.split(':').next().and_then(|x| x.parse().ok()) {
                 if !pids.contains(&p) {
@@ -2304,14 +2444,15 @@ impl Engine {
             }
         }
         pids.sort_unstable();
+        pids.dedup();
         let list: Vec<String> = pids.iter().take(12).map(|p| p.to_string()).collect();
-        format!("{} programs, {} threads{}; PID {}", st.proc_before.len(), st.thr_before.len(), if st.timer_requested { ", timer" } else { "" }, list.join(", "))
+        format!("{} programs, {} threads{}; PID {}", st.proc_before.len() + st.carried.0.len(), st.thr_before.len() + st.carried.1.len(), if st.timer_requested { ", timer" } else { "" }, list.join(", "))
     }
 
     pub fn pending(&self) -> bool {
         let _g = self.gate.enter();
         let st = self.st();
-        !st.proc_before.is_empty() || !st.thr_before.is_empty() || st.timer_requested
+        !st.proc_before.is_empty() || !st.thr_before.is_empty() || st.timer_requested || !st.carried.0.is_empty() || !st.carried.1.is_empty()
     }
 
     fn revert_each(&self, pids: Vec<u32>) -> i32 {
@@ -2333,7 +2474,7 @@ impl Engine {
             let s: IndexSet<u32> = st.proc_before.keys().copied().chain(st.thr_before.keys().map(|k| split_key(k).0)).collect();
             s.into_iter().collect()
         };
-        self.revert_each(pids)
+        self.revert_each(pids) + self.retry_carried(None)
     }
 
     pub fn revert_background(&self) -> i32 {
@@ -2352,19 +2493,29 @@ impl Engine {
         self.st().bg_pids.len() as i32
     }
 
-    /// Forgets ended processes, ended threads of living processes, and thread data older than 5 minutes.
+    /// Forgets ended processes, ended threads of living processes, and thread data older than 5 minutes. None: the
+    /// list of the current pass, else read now.
     pub fn prune(&self, live: Option<&Tids>) {
         let _g = self.gate.enter();
         let read;
         let live = match live {
             Some(l) => l,
             None => {
-                read = self.n.threads_by_pid();
-                &read
+                let cached = {
+                    let st = self.st();
+                    if st.proc_before.is_empty() && st.thr_before.is_empty() && st.born.is_empty() && st.mod_cache.is_empty() && st.thr_meta.is_empty() && st.carried.0.is_empty() && st.carried.1.is_empty() {
+                        return; // nothing is known: no list is read for it
+                    }
+                    st.tid_cache.clone()
+                };
+                read = cached.unwrap_or_else(|| Arc::new(self.n.threads_by_pid()));
+                &*read
             }
         };
         let cut = self.now() - TimeSpan::from_minutes(5.0);
         let mut st = self.st();
+        st.carried.0.retain(|p| live.contains_key(&p.pid));
+        st.carried.1.retain(|t| live.get(&t.pid).map(|tids| tids.contains(&t.tid)).unwrap_or(false));
         let gone: IndexSet<u32> =
             st.proc_before.keys().chain(st.born.keys()).chain(st.mod_cache.keys()).copied().filter(|p| !live.contains_key(p)).collect();
         for pid in gone {
@@ -2438,6 +2589,8 @@ impl Engine {
                 ideal_set: tb.ideal_set && st.ideal.contains_key(k),
             });
         }
+        s.procs.extend(st.carried.0.iter().cloned());
+        s.threads.extend(st.carried.1.iter().cloned());
         s
     }
 
@@ -2459,24 +2612,54 @@ impl Engine {
 
     /// Restores a session left by a crash: only processes and threads whose creation times still match, only values
     /// that pass `session_proc_valid` / `session_thread_valid`, and only processes the guard lets the program touch
-    /// in normal operation (the name must still be the one saved; anti-cheat and protected ones are skipped).
+    /// in normal operation (the name must still be the one saved; anti-cheat and protected ones are skipped). What a
+    /// running process did not take now is kept (`carried`, also in the saved session) and tried again.
     pub fn restore_session(&self, s: Option<&SessionData>) -> i32 {
         let _g = self.gate.enter();
-        let mut n = 0;
         let Some(s) = s else { return 0 };
+        self.st().carried = Default::default(); // a saved session holds them too
+        self.restore_core(s)
+    }
+
+    /// Tries the kept values of a crashed run again (None: of every process).
+    fn retry_carried(&self, pid: Option<u32>) -> i32 {
+        let mut again = SessionData::default();
+        {
+            let mut st = self.st();
+            let of = |p: u32| pid.map(|x| x == p).unwrap_or(true);
+            let (p, t) = std::mem::take(&mut st.carried);
+            (again.procs, st.carried.0) = p.into_iter().partition(|x| of(x.pid));
+            (again.threads, st.carried.1) = t.into_iter().partition(|x| of(x.pid));
+        }
+        if again.procs.is_empty() && again.threads.is_empty() {
+            return 0;
+        }
+        self.restore_core(&again)
+    }
+
+    fn restore_core(&self, s: &SessionData) -> i32 {
+        #[derive(PartialEq)]
+        enum May {
+            Yes,
+            /// ended, or the number belongs to another program: nothing is left to put back
+            Gone,
+            Refused,
+        }
+        let mut n = 0;
         let procs = self.n.processes();
-        let refused = |pid: u32, saved_name: Option<&str>| -> Option<String> {
+        let tids = self.n.threads_by_pid();
+        let may = |pid: u32, saved_name: Option<&str>| -> May {
             let now = procs.get(&pid).map(|p| p.0.clone()).unwrap_or_default();
-            if now.is_empty() {
-                return Some("gone".into());
+            if now.is_empty() || saved_name.map(|sn| !sn.is_empty() && !ci::eq(&now, sn)).unwrap_or(false) {
+                return May::Gone;
             }
-            if let Some(sn) = saved_name {
-                if !sn.is_empty() && !ci::eq(&now, sn) {
-                    return Some("renamed".into());
-                }
+            if Guard::is_critical(&now) || Guard::is_anti_cheat_process(&now) {
+                return May::Gone; // never ours, whatever the file says
             }
-            self.gate_hook(pid, &now)
+            if self.gate_hook(pid, &now).is_some() { May::Refused } else { May::Yes }
         };
+        let keep_proc = |p: &SessionProc| self.st().carried.0.push(p.clone());
+        let keep_thread = |t: &SessionThread| self.st().carried.1.push(t.clone());
         let mut names: IndexMap<u32, String> = IndexMap::new();
         for p in &s.procs {
             names.entry(p.pid).or_insert_with(|| p.name.clone());
@@ -2495,16 +2678,26 @@ impl Engine {
                 AppLog::add_sev(lf!("Crash restore: the saved values of PID {0} are not ones the program writes; skipped", p.pid), Sev::Warn);
                 continue;
             }
-            if refused(p.pid, Some(&p.name)).is_some() {
-                continue;
+            match may(p.pid, Some(&p.name)) {
+                May::Yes => {}
+                May::Gone => continue,
+                May::Refused => {
+                    keep_proc(p);
+                    continue;
+                }
             }
             let mut level = 0;
             let ph = self.n.open_process_graceful(p.pid, &mut level);
             if level < 0 {
+                keep_proc(p);
                 continue;
             }
             let r = catch_unwind(AssertUnwindSafe(|| {
-                if self.n.process_created(ph) != p.created {
+                let created = self.n.process_created(ph);
+                if created != p.created {
+                    if created == 0 {
+                        keep_proc(p); // not readable now
+                    }
                     return; // someone else's PID now
                 }
                 let b = ProcBefore {
@@ -2526,7 +2719,11 @@ impl Engine {
                     boost_disabled: p.boost_disabled,
                     boost_set: p.boost_set,
                 };
-                n += self.restore_proc(ph, level, &b);
+                let (done, failed) = self.restore_proc_counted(ph, level, &b);
+                n += done;
+                if failed > 0 && !self.n.process_ended(ph) {
+                    keep_proc(p);
+                }
             }));
             self.n.close(ph);
             if let Err(e) = r {
@@ -2541,33 +2738,49 @@ impl Engine {
                 AppLog::add_sev(lf!("Crash restore: the saved values of thread {0} are not ones the program writes; skipped", t.tid), Sev::Warn);
                 continue;
             }
-            if refused(t.pid, names.get(&t.pid).map(|x| x.as_str())).is_some() {
-                continue;
+            match may(t.pid, names.get(&t.pid).map(|x| x.as_str())) {
+                May::Yes => {}
+                May::Gone => continue,
+                May::Refused => {
+                    keep_thread(t);
+                    continue;
+                }
             }
             let th = self.n.open_thread_of(t.pid, t.tid);
             if th.is_null() {
+                if tids.get(&t.pid).map(|l| l.contains(&t.tid)).unwrap_or(false) {
+                    keep_thread(t); // it runs but cannot be opened now
+                }
                 continue;
             }
             let r = catch_unwind(AssertUnwindSafe(|| {
                 let (mut born, mut ku) = (0i64, 0u64);
                 self.n.thread_times(th, &mut born, &mut ku);
                 if born != t.born {
+                    if born == 0 && !self.n.thread_ended(th) {
+                        keep_thread(t);
+                    }
                     return;
                 }
+                let mut bad = false;
+                let mut one = |needed: bool, write: &dyn Fn() -> bool| {
+                    if needed {
+                        if self.set(write()) {
+                            n += 1;
+                        } else {
+                            bad = true;
+                        }
+                    }
+                };
                 let mut cur = 0;
-                if t.prio_set && (!self.n.get_thread_prio(th, &mut cur) || cur != t.prio) && self.set(self.n.set_thread_prio(th, t.prio)) {
-                    n += 1;
-                }
+                one(t.prio_set && (!self.n.get_thread_prio(th, &mut cur) || cur != t.prio), &|| self.n.set_thread_prio(th, t.prio));
                 let mut cb = false;
-                if t.boost_set && (!self.n.get_thread_boost_disabled(th, &mut cb) || cb != t.boost_disabled) && self.set(self.n.set_thread_boost_disabled(th, t.boost_disabled)) {
-                    n += 1;
-                }
+                one(t.boost_set && (!self.n.get_thread_boost_disabled(th, &mut cb) || cb != t.boost_disabled), &|| self.n.set_thread_boost_disabled(th, t.boost_disabled));
                 let mut cs = Vec::new();
-                if t.sets_set && self.n.get_thread_cpu_sets(th, &mut cs) && ids_key(&cs) != ids_key(&t.sets) && self.set(self.n.set_thread_cpu_sets(th, &t.sets)) {
-                    n += 1;
-                }
-                if t.ideal_set && self.set(self.n.set_thread_ideal(th, t.ideal)) {
-                    n += 1;
+                one(t.sets_set && self.n.get_thread_cpu_sets(th, &mut cs) && ids_key(&cs) != ids_key(&t.sets), &|| self.n.set_thread_cpu_sets(th, &t.sets));
+                one(t.ideal_set, &|| self.n.set_thread_ideal(th, t.ideal));
+                if bad && !self.n.thread_ended(th) {
+                    keep_thread(t);
                 }
             }));
             self.n.close(th);

@@ -7,13 +7,14 @@
 //!
 //! "--revert-devices" reverts them without the window (also usable from Safe Mode).
 
-use super::util::{create_parent, move_overwrite, parse_stj_date, read_all_text, run_capture, stj_date, write_all_text};
+use super::event_log;
+use super::util::{create_parent, move_overwrite, parse_stj_date, read_all_text, stj_date, write_all_text};
+use crate::base::app_log::{AppLog, Sev};
 use crate::base::hooks::Hook;
 use crate::base::l::L;
 use crate::base::state_dir::store_dir;
 use crate::base::time::{DateTime, TimeSpan};
 use crate::lf;
-use crate::native::sys_exe::SysExe;
 use crate::topo::reservation::Reservation;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::PathBuf;
@@ -42,6 +43,10 @@ pub struct State {
     /// A later boot in which the program ran but has not confirmed yet (default = none).
     #[serde(rename = "SeenBootUtc", with = "stj_dt")]
     pub seen_boot_utc: DateTime,
+    /// 2.1.1-test7: a revert was decided and did not put everything back: it is tried again at every start, and the
+    /// changes are never confirmed.
+    #[serde(rename = "RevertFailed", skip_serializing_if = "std::ops::Not::not")]
+    pub revert_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +92,7 @@ impl BootGuard {
     /// The decision at the start of the program (pure).
     pub fn decide(s: Option<&State>, boot_utc: DateTime, crash_since_apply: bool) -> Verdict {
         let Some(s) = s.filter(|s| s.pending) else { return Verdict::Nothing };
-        if crash_since_apply {
+        if crash_since_apply || s.revert_failed {
             return Verdict::Revert;
         }
         // A boot after the change in which the program ran, but which ended before the confirmation.
@@ -99,7 +104,7 @@ impl BootGuard {
 
     /// The changes are confirmed in a boot after the one they were written in, after 2 minutes of uptime (pure).
     pub fn can_confirm(s: Option<&State>, boot_utc: DateTime, uptime: TimeSpan) -> bool {
-        matches!(s, Some(s) if s.pending && !Self::same_boot(boot_utc, s.applied_boot_utc) && uptime >= Self::CONFIRM_UPTIME)
+        matches!(s, Some(s) if s.pending && !s.revert_failed && !Self::same_boot(boot_utc, s.applied_boot_utc) && uptime >= Self::CONFIRM_UPTIME)
     }
 
     /// Device changes were written in this boot: they start working after a restart of Windows.
@@ -156,9 +161,10 @@ impl BootGuard {
                 s.applied_utc = DateTime::utc_now();
                 s.applied_boot_utc = Reservation::boot_utc();
                 s.seen_boot_utc = DateTime::MIN;
+                s.revert_failed = false;
                 s
             }
-            _ => State { pending: true, applied_utc: DateTime::utc_now(), applied_boot_utc: Reservation::boot_utc(), seen_boot_utc: DateTime::MIN },
+            _ => State { pending: true, applied_utc: DateTime::utc_now(), applied_boot_utc: Reservation::boot_utc(), seen_boot_utc: DateTime::MIN, revert_failed: false },
         };
         Self::save(&s)
     }
@@ -172,7 +178,13 @@ impl BootGuard {
         let crash = Self::unexpected_shutdown_since(s.applied_utc);
         let v = Self::decide(Some(&s), boot, crash);
         if v == Verdict::Revert {
-            let err = revert();
+            if let Some(e) = revert() {
+                // The marker stays: what could not be put back is tried again at the next start.
+                s.revert_failed = true;
+                let _ = Self::save(&s);
+                log.push(lf!("The device interrupt changes were not all put back, this is tried again at the next start: {0}", e));
+                return log;
+            }
             log.push(
                 if crash {
                     L::t("Windows went down unexpectedly after the device interrupt changes: they were reverted. Restart Windows.")
@@ -181,9 +193,6 @@ impl BootGuard {
                 }
                 .to_string(),
             );
-            if let Some(e) = err {
-                log.push(lf!("Devices: {0}", e));
-            }
             Self::clear();
             return log;
         }
@@ -192,6 +201,16 @@ impl BootGuard {
             let _ = Self::save(&s);
         }
         log
+    }
+
+    /// The undo of the device changes did not put everything back: it is tried again at every start until it does.
+    pub fn mark_revert_failed() {
+        let mut s = Self::load().unwrap_or(State { applied_utc: DateTime::utc_now(), applied_boot_utc: Reservation::boot_utc(), ..Default::default() });
+        s.pending = true;
+        s.revert_failed = true;
+        if let Err(e) = Self::save(&s) {
+            AppLog::add_sev(lf!("Devices: {0}", e), Sev::Warn);
+        }
     }
 
     /// Clears the marker when the change has been confirmed in this boot. Returns a log line or None.
@@ -204,25 +223,27 @@ impl BootGuard {
         Some(L::t("Windows started fine with the device interrupt changes: they are confirmed").to_string())
     }
 
-    /// Kernel-Power 41, EventLog 6008 or a bug check (WER 1001, blue screen) in the System log after the given time.
+    /// `crash_check` for callers that only wait on "not known" (the device guard): a log that cannot be read is named in
+    /// the journal and counts as no crash. Whoever applies an overclock on the answer uses `crash_check`.
     pub fn unexpected_shutdown_since(utc: DateTime) -> bool {
+        Self::crash_check(utc).unwrap_or_else(|e| {
+            AppLog::add_sev(lf!("Unexpected shutdowns could not be checked: {0}", e), Sev::Warn);
+            false
+        })
+    }
+
+    /// Kernel-Power 41, EventLog 6008 or a bug check (WER 1001, blue screen) in the System log after the given time.
+    /// Err: the log could not be read.
+    pub fn crash_check(utc: DateTime) -> Result<bool, String> {
         if let Some(h) = CRASH_HOOK.get() {
-            return h(utc);
+            return Ok(h(utc));
         }
         let since = utc.to_universal().format("yyyy-MM-ddTHH:mm:ss.fffZ", &crate::base::fmt::Culture::invariant());
         let q = format!(
             "*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='EventLog'] and EventID=6008) or (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001)) and TimeCreated[@SystemTime>='{}']]]",
             since
         );
-        let mut psi = SysExe::start("wevtutil.exe", false);
-        psi.redirect_standard_output = true;
-        for a in ["qe", "System", &format!("/q:{}", q), "/c:1", "/f:xml"] {
-            psi.arg(a);
-        }
-        match run_capture(&psi, 15000) {
-            Ok(r) if r.code.is_some() => r.stdout.contains("<Event"),
-            _ => false,
-        }
+        event_log::any(&q)
     }
 }
 
@@ -246,7 +267,7 @@ mod tests {
     }
 
     fn pending(seen: DateTime) -> State {
-        State { pending: true, applied_utc: boot1().add_minutes(30.0), applied_boot_utc: boot1(), seen_boot_utc: seen }
+        State { pending: true, applied_utc: boot1().add_minutes(30.0), applied_boot_utc: boot1(), seen_boot_utc: seen, revert_failed: false }
     }
 
     /// SafetyTests.BootGuardDecision
@@ -324,6 +345,33 @@ mod tests {
         assert!(BootGuard::on_start(&revert).is_empty());
         assert_eq!(reverts.load(Ordering::SeqCst), 2);
 
+        PATH_HOOK.set(None);
+        CRASH_HOOK.set(None);
+        BOOT_UTC_HOOK.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.1.1-test7: a safety revert that failed keeps its marker, is tried again at the next start and never confirmed.
+    #[test]
+    fn a_failed_revert_keeps_the_marker_and_is_tried_again() {
+        let _g = static_hooks();
+        let dir = std::env::temp_dir().join(format!("ds-guard-{}", super::super::util::guid_n()));
+        let d2 = dir.clone();
+        PATH_HOOK.set(Some(Arc::new(move || d2.join("guard.json"))));
+        BOOT_UTC_HOOK.set(Some(Arc::new(boot1)));
+        BootGuard::mark_pending().unwrap();
+        BOOT_UTC_HOOK.set(Some(Arc::new(boot2)));
+        CRASH_HOOK.set(Some(Arc::new(|_| true)));
+        let l = BootGuard::on_start(&|| Some("denied".into()));
+        assert_eq!(1, l.len());
+        assert!(l[0].contains("denied") && l[0].contains("next start"), "{:?}", l);
+        assert!(BootGuard::load().unwrap().pending);
+        assert!(BootGuard::confirm_if_due(TimeSpan::from_minutes(5.0)).is_none());
+        // the next start: no new crash is needed
+        CRASH_HOOK.set(Some(Arc::new(|_| false)));
+        BOOT_UTC_HOOK.set(Some(Arc::new(boot3)));
+        assert_eq!(1, BootGuard::on_start(&|| None).len());
+        assert!(BootGuard::load().is_none());
         PATH_HOOK.set(None);
         CRASH_HOOK.set(None);
         BOOT_UTC_HOOK.set(None);

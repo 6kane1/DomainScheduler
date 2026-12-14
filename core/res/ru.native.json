@@ -88,6 +88,25 @@
   "Game: {0} · threads untouched": "Игра: {0} · потоки не тронуты",
   "Background layer of Auto: off, {0} values put back": "Фоновый слой Авто: выключен, возвращено значений: {0}",
   "Background programs put back: {0} values": "Фоновые программы возвращены: значений {0}",
-  "Domain Dock is removed. The Windows keys come back after the next restart.": "Domain Dock удалён. Клавиши Windows вернутся после перезагрузки."
+  "Domain Dock is removed. The Windows keys come back after the next restart.": "Domain Dock удалён. Клавиши Windows вернутся после перезагрузки.",
+  "The GPU profiles cannot be read: nothing was changed": "Профили видеокарты не читаются: ничего не изменено",
+  "The backup of the import is damaged": "Копия настроек до импорта повреждена",
+  "{0}. Nothing was imported, the settings are as before.": "{0}. Ничего не импортировано, настройки прежние.",
+  "{0}. Not everything could be put back ({1}): press Undo import.": "{0}. Вернуть удалось не всё ({1}): нажмите «Отменить импорт».",
+  "Check: Windows did not say whether events were lost": "Проверка: Windows не сообщила, были ли потеряны события",
+  "Attention": "Внимание",
+  "Close": "Закрыть",
+  "Click again: {0}": "Ещё раз: {0}",
+  "Waits for Game threads": "Ждёт «Потоки игры»",
+  "Not finished because of an error, see the Action journal.": "Не закончено из-за ошибки, подробности в журнале действий.",
+  "A game runs: nothing is counted or cleaned until it closes.": "Идёт игра: до её закрытия ничего не считается и не чистится.",
+  "Undo the import, keep these": "Отменить импорт, это оставить",
+  "Put these back too": "Вернуть и это",
+  "Delete {0} for good": "Удалить {0} навсегда",
+  "You changed these after the import: {0}.": "После импорта вы изменили: {0}.",
+  "Back to the settings of {0}. Only what the import changed.": "Вернутся настройки от {0}. Только то, что изменил импорт.",
+  "An error happened. Open Toolbox to read it.": "Произошла ошибка. Откройте Toolbox, чтобы прочитать.",
+  "refused {0}": "отказано {0}",
+  "Apply the confirmed values again": "Применить подтверждённые значения ещё раз"
  }
 }

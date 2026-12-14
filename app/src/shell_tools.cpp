@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "core.h"
 #include "core_bridge.h"
 #include "dos_core.h"
+#include "lab_smoke.h"
 #include "page.h"
 #include "pages/pages_b.h"
 #include "shell.h"
@@ -22,7 +24,7 @@
 
 namespace {
 
-enum class Kind { Game, Sys, Profile, Rules, Page, Topo, Clean, Rollback, Mask, Aff, Programs, Reserve, Irq, Startup, Snapshots, Journal, NvDriver, Dock };
+enum class Kind { Game, Sys, Profile, Rules, Page, Topo, Clean, Rollback, Mask, Aff, Programs, Reserve, Irq, Startup, Snapshots, Journal, NvDriver };
 
 struct Tool {
 	int id;
@@ -55,7 +57,6 @@ const Tool kTools[] = {
 	{17, "SYS", Kind::Page, "Power plan", "The Windows power scheme", PageId::Power, "Always"},
 	{18, "GPU", Kind::Page, "Graphics card", "Overclock: clocks of the core and the memory, profiles", PageId::Gpu, "Always"},
 	{24, "GPU", Kind::NvDriver, "NVIDIA driver", "3D settings of the driver by sections, like Profile Inspector", PageId::NvDriver, "Always"},
-	// 25 "Domain Dock" was put aside by the owner on 2026-12-09 (the sources stay in dock/).
 	{19, "SYS", Kind::Page, "System changes", "Windows settings, each with a way back", PageId::Changes, "Always"},
 	{20, "SYS", Kind::Startup, "Autostart", "Programs Windows starts at logon", PageId::Count, "By a button"},
 	{21, "PRF", Kind::Snapshots, "Profiles", "Snapshots of the Toolbox settings, to a file and back", PageId::Count, "By a button"},
@@ -64,8 +65,8 @@ const Tool kTools[] = {
 };
 const int kToolCount = (int)(sizeof kTools / sizeof kTools[0]);
 
-const char* kCats[][2] = {{"ALL", "All"}, {"OPT", "Optimization"}, {"CPU", "Cores"}, {"GPU", "Graphics"}, {"CLN", "Cleanup"}, {"SYS", "System"}, {"DSK", "Desktop"}, {"PRF", "Profiles"}, {"LOG", "Journal"}};
-const int kCatCount = 9;
+const char* kCats[][2] = {{"ALL", "All"}, {"OPT", "Optimization"}, {"CPU", "Cores"}, {"GPU", "Graphics"}, {"CLN", "Cleanup"}, {"SYS", "System"}, {"PRF", "Profiles"}, {"LOG", "Journal"}};
+const int kCatCount = (int)(sizeof kCats / sizeof kCats[0]);
 
 std::string CatName(const char* cat)
 {
@@ -92,6 +93,7 @@ struct Rule {
 	std::string title, shown, match, matchLabel, pattern, prio, prioLabel, boost, ideal, tid;
 	bool enabled = true;
 	int hits = -1;
+	int refused = 0;   // matching threads that did not get the priority
 };
 
 std::vector<ui::Opt> Opts(const json::Value& a)
@@ -108,6 +110,7 @@ bool Hit(const char* id, ImRect r, bool* hovered = nullptr)
 {
 	ImVec2 save = ImGui::GetCursorScreenPos();
 	ImGui::SetCursorScreenPos(r.Min);
+	LAB_NAMED(ImGui::GetID(id), id);
 	bool c = ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, r.GetWidth()), std::max(1.0f, r.GetHeight())));
 	bool h = ImGui::IsItemHovered();
 	if (h) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -159,7 +162,7 @@ struct ToolsState {
 	std::vector<int> fav, recent;
 	bool loaded = false;
 	// optimization data (ffi/pages/opt.rs)
-	json::Value d;
+	json::Kept d;
 	std::string game, sig, err;
 	std::vector<Rule> rules;
 	ui::Combo cGame, cCls, cIo, cMem, cEco, cBoost;
@@ -169,7 +172,13 @@ struct ToolsState {
 	ui::Combo eMatch, ePrio, eBoost, eIdeal, eWhich;
 	bool confirmSys = false, addOpen = false;
 	std::string addName, addErr;
-	bool clicked = false, clickedWas = false;
+	bool clicked = false, clickedWas = false;   // Game threads was switched, the answer is not here yet
+	double clickedAt = 0;
+	// what the list shows beside the tools (other.rs tool_states), and the optimization data: read off this thread
+	json::Kept states;
+	pagesb::Job statesJob, optJob, updJob, gpuTempJob, gpuLiveJob;
+	uint64_t statesEdits = 0, optEdits = 0;
+	double statesAt = -100;
 	// search
 	// cleanup: what each kind would free (bytes, -1 = not counted yet), where it lies, the running jobs
 	std::vector<std::pair<std::string, double>> cleanBytes;
@@ -184,22 +193,36 @@ struct ToolsState {
 		ui::Combo basis;
 		std::string err;
 	} core[2];
-	json::Value coresJ, topoJ;
+	json::Kept coresJ, topoJ;
 	// the overclock window (three columns: profiles, offsets, the card now)
-	json::Value gpuJ;
+	json::Kept gpuJ;
 	bool gpuAsked = false, gpuRename = false;
 	pagesb::Job gpuJob;
 	std::string gpuName, gpuNewName, gpuTemp;
 	double gpuTempAt = -10;
+	// 2.1.1-test2, the undervolt mode: the limit field (dirty = typed, not sent yet), the live readout, its change counter
+	std::string gpuUvLimit;
+	bool gpuUvDirty = false;
+	// 2.1.1-test4: the switch was clicked with an empty limit: the field gets the focus once, a red line asks for it
+	bool gpuUvNeedLimit = false, gpuUvFocus = false;
+	json::Kept gpuLive;
+	int64_t gpuRev = -1;
 	// the settings block (one block in the middle: program, updates, reset)
 	bool setLoaded = false, autoOn = false, autoReady = false, checkUpd = true;
-	json::Value setJ, updJ;
+	json::Kept setJ, updJ;
 	double updAt = -10;
 	ui::Combo cLang;
 	pagesb::Job autoRead, autoSet, keySave;
 	std::string keyTyped, keyState;
+	// 2.1.1-test5, the settings file: the import preview (null = none), a tick per section, the note under the buttons
+	json::Kept trJ;
+	std::deque<bool> trTick;
+	std::string trNote;
+	bool trErr = false;
+	std::string resetErr;               // the factory reset was refused
+	std::vector<std::string> trLater;   // Undo import asks: these were changed after the import
 	// the Interrupts tool: the devices, the choice per device, the 5 second check, the jobs
-	json::Value irqJ;
+	json::Kept irqJ;
 	bool irqAsked = false;
 	pagesb::Job irqList, irqCheck, irqWrite;
 	std::vector<ui::Combo> irqSel;
@@ -207,37 +230,37 @@ struct ToolsState {
 	int irqChecking = -1;
 	std::string irqNote;
 	// the Action journal tool
-	json::Value jourJ;
+	json::Kept jourJ;
 	double jourAt = -10;
 	// the Profiles tool
-	json::Value snapJ;
+	json::Kept snapJ;
 	bool snapLoaded = false;
 	std::string snapName, snapNote;
 	bool snapErr = false;
 	// the installed games (Game profile) and the mode of System threads
-	json::Value findJ;
+	json::Kept findJ;
 	bool findAsked = false;
 	pagesb::Job findJob;
 	std::string findErr;
 	ui::Combo cWhen;
 	bool whenLoaded = false, confirmAlways = false, confirmEac = false, confirmVg = false;
 	// the Autostart tool
-	json::Value startJ;
+	json::Kept startJ;
 	bool startLoaded = false;
 	std::string startErr;
 	// the Core reserve tool
-	json::Value resJ;
+	json::Kept resJ;
 	bool resLoaded = false;
 	pagesb::Job resJob;
 	std::string resNote;
 	// the Programs tool: the list, the editor (-2 closed, -1 a new program, >= 0 a row)
-	json::Value progJ;
+	json::Kept progJ;
 	bool progLoaded = false;
 	int progEdit = -2;
 	std::string progName, progErr;
 	uint64_t progMask = 0;
 	// the NVIDIA driver tool (gpu/nv_drs.rs): the profile's settings, one combo per catalog setting, the jobs
-	json::Value nvJ, nvPrevJ;
+	json::Kept nvJ, nvPrevJ;
 	bool nvAsked = false;
 	pagesb::Job nvJob, nvAct, nvPrev;
 	std::string nvTarget = "base", nvSec = "frames", nvQuery, nvNote, nvFile;
@@ -249,6 +272,7 @@ struct ToolsState {
 	ui::Combo nvFor;
 	bool palette = false;
 	std::string query;
+	int hit = 0;                  // the row of the search the arrows are on
 	double lastTick = -1;
 };
 
@@ -285,9 +309,10 @@ static ToolsState& TS(void*& slot)
 	return *(ToolsState*)slot;
 }
 
-static void LoadOpt(ToolsState& s, bool force)
+static void SetOpt(ToolsState& s, json::Value data, bool force)
 {
-	s.d = bridge::Opt(s.game);
+	if (s.d["game_on"].Bool() != data["game_on"].Bool()) s.statesAt = -100;   // the core tools wait or work now
+	s.d = std::move(data);
 	s.game = s.d["selected"].Str();
 	const json::Value& p = s.d["profile"];
 	std::string sig = s.game + "|" + L::Lang() + "|" + p["class"].Str() + p["io"].Str() + p["mem"].Str() + p["eco"].Str() + "/" + p["boost"].Str() + "|" + std::to_string(s.d["games"].Arr().size());
@@ -307,6 +332,7 @@ static void LoadOpt(ToolsState& s, bool force)
 		x.tid = r["tid"].Str();
 		x.enabled = r["enabled"].Bool(true);
 		x.hits = r["hits"].Int(-1);
+		x.refused = r["refused"].Int(0);
 		sig += "|" + x.title + x.match + x.pattern + x.prio + x.boost + x.ideal + x.tid + (x.enabled ? "1" : "0");
 		rules.push_back(std::move(x));
 	}
@@ -334,6 +360,26 @@ static void LoadOpt(ToolsState& s, bool force)
 	for (const Rule& r : s.rules) s.cPrio.push_back(mk(Opts(o["prio"]), r.prio, 112));
 }
 
+static void LoadOpt(ToolsState& s, bool force) { SetOpt(s, bridge::Opt(s.game), force); }
+
+/// Everything read from the settings is read again: a profile or a settings file replaced them, and a draft left here
+/// (the old mask, the old list of programs) would be written back over the new values.
+static void SettingsReplaced(ToolsState& s)
+{
+	s.core[0].loaded = s.core[1].loaded = false;
+	s.progLoaded = s.snapLoaded = s.setLoaded = s.gpuAsked = false;
+	s.progEdit = s.edit = -2;
+	s.fav = ParseIds(core::Setting("ToolsFav", "1,5"));
+	s.recent = ParseIds(core::Setting("ToolsRecent", ""));
+	LoadOpt(s, true);
+}
+
+/// A game runs (taken by Toolbox or not): no disk work, and the window asks for less.
+static bool GameOn(const ToolsState& s, const json::Value& shell)
+{
+	return shell["game_running"].Bool() || !s.d["running"].Str().empty();
+}
+
 static double CleanBytes(const ToolsState& s, const char* key)
 {
 	for (auto& p : s.cleanBytes)
@@ -343,6 +389,7 @@ static double CleanBytes(const ToolsState& s, const char* key)
 
 static void StartScan(ToolsState& s)
 {
+	s.scanned = true;
 	if (!s.scanJob.Running()) s.scanJob.Start(bridge::Start("clean_scan"));
 }
 
@@ -394,47 +441,20 @@ static bool SaveProfile(ToolsState& s)
 	return s.err.empty();
 }
 
-/// The state shown in the list: text and the look of the 4 px mark (0 off, 1 on, 2 info).
-static std::pair<std::string, int> StatusNow(const Tool& t, const ToolsState& s, const json::Value& shell);
-
-/// The state shown for a tool in the list and in its panel. Found on the owner's PC (1.17.6-test9): the list asked
-/// the core for the state of every tool on every frame (registry reads, the process list, the log), which cost half
-/// a processor while the window was open. A state that needs the core is now asked for at most once a second.
-static std::pair<std::string, int> StatusOf(const Tool& t, const ToolsState& s, const json::Value& shell)
+/// The state shown for a tool in the list and in its panel: text and the look of the 4 px mark (0 off, 1 on, 2 info).
+/// Only from what the view already holds. 1.17.6-test9 asked the core here on every frame, later once a second on this
+/// thread: the registry, snapshots.json and the whole Downloads folder, also during a game. Now a job reads it
+/// (ToolsState::states).
+static std::pair<std::string, int> StatusOf(const Tool& t, const ToolsState& s, const json::Value& shell, const json::Value& facts)
 {
+	const json::Value& st = s.states;
+	const std::pair<std::string, int> wait{"\xE2\x80\xA6", 2};
 	switch (t.kind)
 	{
 	case Kind::Game:
-	case Kind::Sys:
-	case Kind::Profile:
-	case Kind::Rules:
-	case Kind::Clean:
-	case Kind::Rollback:
-		return StatusNow(t, s, shell);   // read from what the view already holds: nothing is asked
-	default:
-		break;
-	}
-	struct Kept {
-		std::pair<std::string, int> v;
-		double at = -10;
-	};
-	static std::map<int, Kept> kept;
-	Kept& k = kept[t.id];
-	double now = ImGui::GetTime();
-	if (now - k.at >= 1.0)
-	{
-		k.v = StatusNow(t, s, shell);
-		k.at = now;
-	}
-	return k.v;
-}
-
-static std::pair<std::string, int> StatusNow(const Tool& t, const ToolsState& s, const json::Value& shell)
-{
-	switch (t.kind)
-	{
-	case Kind::Game:
-		return s.d["game_on"].Bool() ? std::make_pair(s.d["state"].Int() == 2 ? L::T("Working") : L::T("Waiting"), 1) : std::make_pair(L::T("Off"), 0);
+		if (!s.d["game_on"].Bool()) return {L::T("Off"), 0};
+		if (!s.d["why"].Str().empty()) return {L::T("Attention"), 1};
+		return {s.d["state"].Int() == 2 ? L::T("Working") : L::T("Waiting"), 1};
 	case Kind::Sys:
 		return s.d["sys_on"].Bool() ? std::make_pair(s.d["sys_active"].Bool() ? L::T("Working") : L::T("Waiting"), 1) : std::make_pair(L::T("Off"), 0);
 	case Kind::Profile:
@@ -442,60 +462,87 @@ static std::pair<std::string, int> StatusNow(const Tool& t, const ToolsState& s,
 	case Kind::Rules:
 		return {L::F("{0} rules", {std::to_string(s.rules.size())}), 2};
 	case Kind::Topo:
-	{
-		json::Value tp = bridge::Topo();
-		return {std::to_string(tp["physical"].Int()) + "C / " + std::to_string(tp["logical"].Int()) + "T", 2};
-	}
+		return {std::to_string(facts["physical"].Int()) + "C / " + std::to_string(facts["logical"].Int()) + "T", 2};
 	case Kind::Clean:
 	{
 		double b = CleanBytes(s, t.key);
-		if (b < 0) return {"\xE2\x80\xA6", 2};
+		if (b < 0) return wait;
 		return {ui::Size((int64_t)b), b > 0 ? 1 : 0};
-	}
-	case Kind::Mask:
-	case Kind::Aff:
-	{
-		json::Value c = bridge::Cores();
-		bool on = c[t.kind == Kind::Aff ? "aff_on" : "sets_on"].Bool();
-		return on ? std::make_pair(bridge::Ranges(c[t.kind == Kind::Aff ? "aff_mask" : "sets_mask"].U64()), 1) : std::make_pair(L::T("Off"), 0);
-	}
-	case Kind::Journal:
-	{
-		const auto& l = bridge::Journal()["items"].Arr();
-		int warn = 0;
-		for (const auto& e : l) warn += e["warn"].Bool() ? 1 : 0;
-		return warn ? std::make_pair(L::F("{0} warnings", {std::to_string(warn)}), 1) : std::make_pair(L::F("{0} entries", {std::to_string(l.size())}), 2);
-	}
-	case Kind::Snapshots:
-	{
-		int n = (int)bridge::Snapshots()["items"].Arr().size();
-		return {L::F("{0} saved", {std::to_string(n)}), 2};
-	}
-	case Kind::Startup:
-	{
-		int on = 0;
-		for (const auto& it : bridge::Startup()["items"].Arr()) on += it["on"].Bool() ? 1 : 0;
-		return {L::F("{0} on", {std::to_string(on)}), 2};
-	}
-	case Kind::Reserve:
-	{
-		json::Value r = bridge::Reserve();
-		if (r["now"].Str().empty()) return {L::T("Off"), 0};
-		return {r["now"].Str() + (r["pending"].Bool() ? " \xC2\xB7 " + L::T("after a restart") : ""), 1};
-	}
-	case Kind::Programs:
-	{
-		int n = (int)bridge::ProgramRules()["items"].Arr().size();
-		return {L::F("{0} programs", {std::to_string(n)}), n > 0 ? 1 : 2};
 	}
 	case Kind::Rollback:
 	{
 		int n = shell["changed_count"].Int();
 		return {L::F("{0} changed", {std::to_string(n)}), n > 0 ? 1 : 0};
 	}
+	case Kind::NvDriver:
+	case Kind::Page:
+		return {"", 2};
+	default:
+		break;
+	}
+	if (st.IsNull()) return wait;
+	switch (t.kind)
+	{
+	case Kind::Mask:
+	case Kind::Aff:
+	{
+		const json::Value& c = st["cores"];
+		bool aff = t.kind == Kind::Aff;
+		if (!c[aff ? "aff_on" : "sets_on"].Bool()) return {L::T("Off"), 0};
+		if (c["waits"].Bool()) return {L::T("Waiting"), 1};   // the core tools act only while Game threads is on
+		return {bridge::Ranges(c[aff ? "aff_mask" : "sets_mask"].U64()), 1};
+	}
+	case Kind::Journal:
+	{
+		int warn = st["journal_warn"].Int();
+		return warn ? std::make_pair(L::F("{0} warnings", {std::to_string(warn)}), 1) : std::make_pair(L::F("{0} entries", {std::to_string(st["journal"].Int())}), 2);
+	}
+	case Kind::Snapshots:
+		return {L::F("{0} saved", {std::to_string(st["snapshots"].Int())}), 2};
+	case Kind::Startup:
+		return {L::F("{0} on", {std::to_string(st["startup_on"].Int())}), 2};
+	case Kind::Reserve:
+	{
+		const json::Value& r = st["reserve"];
+		if (r["now"].Str().empty()) return {L::T("Off"), 0};
+		return {r["now"].Str() + (r["pending"].Bool() ? " \xC2\xB7 " + L::T("after a restart") : ""), 1};
+	}
+	case Kind::Programs:
+	{
+		int n = st["programs"].Int();
+		return {L::F("{0} programs", {std::to_string(n)}), n > 0 ? 1 : 2};
+	}
 	default:
 		return {"", 2};
 	}
+}
+
+/// Asks for the data that changes by itself, as jobs, and takes the answers. During a game: less often, and the states of
+/// the list only after something was changed here.
+static void PollReads(ToolsState& s, const json::Value& shell)
+{
+	json::Value r;
+	double now = app::Now();
+	bool game = GameOn(s, shell);
+	// an answer asked for before the last change is thrown away: the change has loaded the new data itself
+	if (s.optJob.Poll(r) && bridge::Edits() == s.optEdits && r.IsObj()) SetOpt(s, r, false);
+	if (!s.optJob.Running() && now - s.lastTick > (game ? 5.0 : 1.0))
+	{
+		s.lastTick = now;
+		s.optEdits = bridge::Edits();
+		s.optJob.Start(bridge::StartGet("opt", bridge::Args().Add("exe", s.game)));
+	}
+	if (s.statesJob.Poll(r) && r.IsObj()) s.states = r;
+	if (!s.statesJob.Running() && s.page < 0 && (s.statesAt < 0 || bridge::Edits() != s.statesEdits || (!game && now - s.statesAt > 10.0)))
+	{
+		s.statesAt = now;
+		s.statesEdits = bridge::Edits();
+		s.statesJob.Start(bridge::StartGet("tool_states"));
+	}
+	// the cleanup walks the disk: only where its sizes are shown, and never while a game runs
+	const Tool* sel = Find(s.sel);
+	bool shown = s.page < 0 && ((s.view == 0 && s.cat == "CLN") || (sel && sel->kind == Kind::Clean));
+	if (shown && !s.scanned && !game) StartScan(s);
 }
 
 // ================================================================ header (the middle and the right of the top bar)
@@ -549,7 +596,7 @@ void Shell::DrawTopTools(ImRect r, float left, float right)
 			ImRect kr(ImVec2(br.Max.x - ui::S(8) - ks.x - ui::S(10), br.GetCenter().y - ui::S(9)), ImVec2(br.Max.x - ui::S(8), br.GetCenter().y + ui::S(9)));
 			ui::DrawBorder(dl, kr, ui::C("Panel"), ui::C("Line2"), 1, ui::RadiusSm);
 			ui::LblAt(dl, ImVec2(kr.Min.x + ui::S(5), kr.GetCenter().y - ks.y / 2), "Ctrl K", ui::C("Text"), 10, 0.04f);
-			if (click) { s.palette = true; s.query.clear(); }
+			if (click) { s.palette = true; s.query.clear(); s.hit = 0; }
 			right = br.Min.x - ui::S(16);
 		}
 	}
@@ -601,19 +648,16 @@ void Shell::DrawTools(ImRect r)
 		s.recent = ParseIds(core::Setting("ToolsRecent", ""));
 		LoadOpt(s, true);
 	}
-	if (!s.scanned)
-	{
-		s.scanned = true;
-		StartScan(s);
-	}
+	PollReads(s, state_);
 	PollClean(s);
-	double now = ImGui::GetTime();
-	if (now - s.lastTick > 1.0)
+	if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_K)) { s.palette = true; s.query.clear(); s.hit = 0; }
+	// Esc: back from a page to the list, then the detail panel closes (an open list, a text field and the search take it first)
+	else if (!s.palette && ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
 	{
-		s.lastTick = now;
-		LoadOpt(s, false);
+		if (s.page >= 0 && s.nvOverlay) s.nvOverlay = 0;
+		else if (s.page >= 0) s.page = -1;
+		else s.sel = 0;
 	}
-	if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_K)) { s.palette = true; s.query.clear(); }
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float line = std::max(1.0f, std::round(ui::S(1)));
 	float footH = std::round(ui::S(30));
@@ -696,11 +740,11 @@ void Shell::DrawTools(ImRect r)
 			s.pageTool = 24;
 			s.sel = 0;
 		}
-		if (!once && tp && std::string(tp) == "dock")
+		if (!once && tp && std::string(tp) == "settings")
 		{
 			once = true;
-			s.page = (int)PageId::Dock;
-			s.pageTool = 25;
+			s.page = (int)PageId::Settings;
+			s.pageTool = 0;
 			s.sel = 0;
 		}
 		if (!once && tp && std::string(tp) == "gpu")
@@ -744,10 +788,6 @@ void Shell::DrawTools(ImRect r)
 		else if (s.page == (int)PageId::NvDriver)
 		{
 			DrawNvWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
-		}
-		else if (s.page == (int)PageId::Dock)
-		{
-			DrawDockWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
 		}
 		else if (s.page >= 0)
 		{
@@ -819,7 +859,7 @@ void Shell::DrawTools(ImRect r)
 			ui::TextFit(ld, ImVec2(cName, row.Min.y + ui::S(11)), ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), L::T(t.name), nameW, ImGui::GetID("##n"));
 			ui::TextFit(ld, ImVec2(cName, row.Min.y + ui::S(31)), ui::Face::Ui, ui::Weight::Normal, 11, ui::C("Dim"), L::T(t.desc), nameW, ImGui::GetID("##d"));
 			ui::LblAt(ld, ImVec2(cCat, cyr - ui::FontPx(ui::Face::Mono, 10) / 2), t.cat, ui::C("Dim"), 10, 0.12f);
-			auto st = StatusOf(t, s, state_);
+			auto st = StatusOf(t, s, state_, facts_);
 			if (!st.first.empty())
 			{
 				float sq = std::round(ui::S(4));
@@ -866,17 +906,73 @@ void Shell::DrawTools(ImRect r)
 		ImVec2 rs = ui::LblSize(rightText, 10, 0.08f);
 		ui::LblAt(dl, ImVec2(foot.Max.x - ui::S(16) - rs.x, fy), rightText, ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
 	}
+	DrawErrors(body);
 	DrawPalette(body);
 }
 
-void Shell::OpenDockPage()
+// ================================================================ errors
+
+/// The errors since the last look, in a strip over the bottom of the window. (Before 2.1.1-test7 a message box: it stopped
+/// the window's whole loop, and with the window in the tray it could open behind everything else.)
+void Shell::DrawErrors(ImRect body)
 {
-	// Domain Dock's "Dock settings": straight to the Domain Dock page, not the tools list (owner 2026-12-05)
-	OpenTool(25);
-	ToolsState& s = TS(tools_);
-	s.page = (int)PageId::Dock;
-	s.pageTool = 25;
-	s.sel = 0;
+	if (errors_.empty()) return;
+	const size_t show = 3;
+	size_t from = errors_.size() > show ? errors_.size() - show : 0;
+	float w = std::min(ui::S(760), body.GetWidth() - ui::S(48)), btnW = ui::S(130), textW = w - btnW - ui::S(48);
+	std::string text;
+	for (size_t i = from; i < errors_.size(); i++) text += (text.empty() ? "" : "\n") + errors_[i].first + "  " + errors_[i].second;
+	if (from) text += "\n" + L::F("…and {0} earlier", {std::to_string(from)});
+	ImVec2 ts = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 12, text, textW);
+	float textH = std::min(ts.y, ui::S(160)), h = std::max(textH + ui::S(44), ui::S(84));
+	ImRect r(ImVec2(std::round(body.GetCenter().x - w / 2), std::round(body.Max.y - ui::S(42) - h)), ImVec2(std::round(body.GetCenter().x + w / 2), std::round(body.Max.y - ui::S(42))));
+	ImGui::SetNextWindowPos(r.Min);
+	ImGui::SetNextWindowSize(r.GetSize());
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::C4("Bg"));
+	ImGui::Begin("##errors", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+	ImGui::PopStyleColor();
+	if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+	ui::PushFont(ui::Face::Ui, ui::Weight::Normal, ui::FsBody);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	ui::DrawBorder(dl, r, ui::C("WarnSoft"), ui::C("Error"), 1, ui::S(ui::RadiusSm));
+	ui::LblAt(dl, r.Min + ui::S(16, 12), L::T("Error"), ui::C("Error"), 10, 0.12f);
+	dl->PushClipRect(r.Min, ImVec2(r.Max.x, r.Max.y - ui::S(6)), true);
+	ui::TextAt(dl, r.Min + ui::S(16, 30), ui::Face::Ui, ui::Weight::Normal, 12, ui::C("Strong"), text, 0, textW);
+	dl->PopClipRect();
+	float bx = r.Max.x - ui::S(12) - btnW;
+	ui::ButtonStyle b = ui::BtnStyle(0);
+	b.width = btnW / ui::Dpi();
+	b.height = 28;
+	b.margin = ui::Thick(0);
+	bool journal, close;
+	ImGui::SetCursorScreenPos(ImVec2(bx, r.Min.y + ui::S(12)));
+	{
+		ui::Box box(bx, r.Max.x);
+		journal = ui::Button(L::T("Action journal") + "##errjournal", b);
+	}
+	ImGui::SetCursorScreenPos(ImVec2(bx, r.Min.y + ui::S(46)));
+	{
+		ui::Box box(bx, r.Max.x);
+		close = ui::Button(L::T("Close") + "##errclose", b);
+	}
+	ui::PopFont();
+	ImGui::End();
+	if (journal) OpenTool(22);
+	if (journal || close) errors_.clear();
+}
+
+#ifdef DOS_UI_SHOT
+std::vector<int> Shell::ToolIds()
+{
+	std::vector<int> v;
+	for (const Tool& t : kTools) v.push_back(t.id);
+	return v;
+}
+#endif
+
+bool Shell::GameRuns() const
+{
+	return tools_ ? GameOn(*(const ToolsState*)tools_, state_) : state_["game_running"].Bool();
 }
 
 void Shell::OpenTool(int id)
@@ -989,28 +1085,43 @@ void NoteBox(const std::string& text)
 	ui::EndPanel();
 }
 
-/// The two small icon buttons of a list row: edit (a pen) and delete (a bin). Returns 1 for edit, 2 for delete.
-int RowIcons(ImRect r, float top)
+/// The bin of a list row; true when it was clicked twice: the first click asks (amber), a double click is no answer.
+/// `target` = what goes: after the list changed under the mouse it is another question.
+bool BinIcon(ImRect dr, const std::string& target)
+{
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	ui::ConfirmState& c = ui::Confirming(ImGui::GetID("##delq"));
+	bool armed = c.Armed(app::Now(), ImGui::GetFrameCount(), target), hov = false;
+	bool yes = Hit("##del", dr, &hov) && c.Click(app::Now());
+	if (c.armed) app::WakeIn((int)(ui::ConfirmState::Hold * 1000) + 10);
+	if (armed) ui::DrawBorder(dl, dr, ui::C("WarnSoft"), ui::C("Warn"), 1, ui::S(ui::RadiusSm));
+	else if (hov) dl->AddRectFilled(dr.Min, dr.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
+	ui::TipRect(dr, armed ? L::T("Click again to confirm") : L::T("Delete"), ImGui::GetID("##deltip"));
+	ImU32 col = ui::C(armed ? "Warn" : hov ? "Error" : "Dim");
+	ImVec2 m = dr.GetCenter();
+	dl->AddRect(m + ui::S(-3.5f, -2.5f), m + ui::S(3.5f, 5), col, ui::S(1), 0, ui::S(1.2f));
+	dl->AddLine(m + ui::S(-5, -3.5f), m + ui::S(5, -3.5f), col, ui::S(1.2f));
+	dl->AddLine(m + ui::S(-1.5f, -5), m + ui::S(1.5f, -5), col, ui::S(1.2f));
+	return yes;
+}
+
+/// The two small icon buttons of a list row: edit (a pen) and delete (a bin, asks first). Returns 1 for edit, 2 for
+/// delete.
+int RowIcons(ImRect r, float top, const std::string& target)
 {
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float x = r.Max.x - ui::S(52);
 	ImRect er(ImVec2(x, r.Min.y + ui::S(top)), ImVec2(x + ui::S(24), r.Min.y + ui::S(top + 24)));
 	ImRect dr(ImVec2(x + ui::S(28), r.Min.y + ui::S(top)), ImVec2(x + ui::S(52), r.Min.y + ui::S(top + 24)));
-	bool eh = false, dh = false;
+	bool eh = false;
 	int res = 0;
 	if (Hit("##edit", er, &eh)) res = 1;
-	if (Hit("##del", dr, &dh)) res = 2;
+	if (BinIcon(dr, target)) res = 2;
 	if (eh) dl->AddRectFilled(er.Min, er.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
-	if (dh) dl->AddRectFilled(dr.Min, dr.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
 	ImU32 c = ui::C(eh ? "Strong" : "Dim");
 	ImVec2 a = er.GetCenter() + ui::S(-4, 4), b = er.GetCenter() + ui::S(4, -4);
 	dl->AddLine(a, b, c, ui::S(1.6f));
 	dl->AddLine(a + ui::S(-1.5f, 1.5f), a + ui::S(1.5f, 1.5f), c, ui::S(1.2f));
-	c = ui::C(dh ? "Error" : "Dim");
-	ImVec2 m = dr.GetCenter();
-	dl->AddRect(m + ui::S(-3.5f, -2.5f), m + ui::S(3.5f, 5), c, ui::S(1), 0, ui::S(1.2f));
-	dl->AddLine(m + ui::S(-5, -3.5f), m + ui::S(5, -3.5f), c, ui::S(1.2f));
-	dl->AddLine(m + ui::S(-1.5f, -5), m + ui::S(1.5f, -5), c, ui::S(1.2f));
 	return res;
 }
 
@@ -1214,7 +1325,7 @@ void Shell::DrawToolDetail(ImRect r)
 			Star(dd, sr.GetCenter(), ui::S(6), fav, ui::C(fav ? "Strong" : hov ? "Text" : "Dim"));
 		}
 		ui::Text(L::T(t.desc), 13, "Text", false, true, ui::Thick(0, 10, 0, 0));
-		auto st = StatusOf(t, s, state_);
+		auto st = StatusOf(t, s, state_, facts_);
 		Sec(L::T("Facts"));
 		MetaRow(L::T("Number"), Pad(t.id));
 		MetaRow(L::T("Section"), CatName(t.cat));
@@ -1228,17 +1339,25 @@ void Shell::DrawToolDetail(ImRect r)
 			bool on = s.d["game_on"].Bool();
 			bool working = on && s.d["state"].Int() == 2;
 			Sec(L::T("State"));
+			// A click that ends where it began (arming failed, the click was refused, the tray was faster) never changes
+			// game_on: the switch comes back after 3 s.
+			if (s.clicked && app::Now() - s.clickedAt > 3.0) s.clicked = false;
+			bool free = !s.clicked && state_["button_enabled"].Bool(true);
 			ImRect row = CtlRow(L::T("Thread optimizer"), 40);
-			bool flip = SwitchAt(row, "##gsw", on, !s.clicked);
+			bool flip = SwitchAt(row, "##gsw", on, free);
+			const std::string& why = !s.d["why"].Str().empty() ? s.d["why"].Str() : state_["blocked"].Str();
+			if (!why.empty()) ui::Text(why, 12, "Warn", false, true, ui::Thick(0, 4, 0, 0));
 			Sec(L::T("Session"));
 			double age = state_["applied_age_s"].Num(-1);
 			Stats({{L::T("Changed"), std::to_string(working ? s.d["changed"].Int() : 0)}, {L::T("Step"), "2 " + L::T("s")}, {L::T("Running"), working && age >= 0 ? ui::Elapsed(age) : "\xE2\x80\x94"}});
 			if (BlockBtn(L::T("Open the thread rules") + "##gorules", false, true, 12)) OpenTool(4);
-			if (BlockBtn((on ? L::T("Turn off") : L::T("Turn on")) + "##gbtn", !on, !s.clicked, 16)) flip = true;
+			if (BlockBtn((on ? L::T("Turn off") : L::T("Turn on")) + "##gbtn", !on, free, 16)) flip = true;
 			if (flip)
 			{
 				s.clicked = true;
 				s.clickedWas = on;
+				s.clickedAt = app::Now();
+				app::WakeIn(3050);
 				dos_auto_click();
 			}
 			break;
@@ -1333,7 +1452,7 @@ void Shell::DrawToolDetail(ImRect r)
 		}
 		case Kind::Profile:
 		{
-			const json::Value& p = s.d["profile"];
+			const json::Value p = s.d["profile"];   // a copy: every list and switch below reloads s.d in the middle of the frame
 			Sec(L::T("Game"));
 			ImRect row = CtlRow(p["own"].Bool() ? L::T("Own profile") : p["factory"].Bool() ? L::T("Factory profile") : L::T("Empty profile"), 150);
 			if (ComboAt(row, s.cGame, "##pgame"))
@@ -1409,7 +1528,7 @@ void Shell::DrawToolDetail(ImRect r)
 					LoadOpt(s, true);
 				}
 				if (!s.findErr.empty()) ui::Text(s.findErr, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
-				NoteBox(L::T("A ticked game starts with an empty profile: its threads are not changed until you set rules. Core tools and System threads work for it at once."));
+				NoteBox(L::T("A ticked game starts with an empty profile: its threads are not changed until you set rules. The core tools work for it at once."));
 				{
 					bool eac = s.d["eac_on"].Bool();
 					ImRect er = CtlRow(L::T("Easy Anti-Cheat games"), 40);
@@ -1540,6 +1659,8 @@ void Shell::DrawToolDetail(ImRect r)
 			int hit = CoreGrid(s.topoJ, c.mask, irq);
 			if (hit >= 0) c.mask ^= 1ull << hit;
 			Readout(L::T("Mask") + " " + Hex(c.mask), L::T("Applied") + " " + (c.on ? Hex(c.applied) : std::string("\xE2\x80\x94")));
+			// the two core tools act only while Game threads is on
+			if (c.on && s.states["cores"]["waits"].Bool()) ui::Text(L::T("Waits for Game threads"), 12, "Warn", false, true, ui::Thick(0, 0, 0, 8));
 			int cnt = 0;
 			for (int i = 0; i < 64; i++) cnt += (int)((c.mask >> i) & 1);
 			int left = logical - cnt;
@@ -1548,6 +1669,8 @@ void Shell::DrawToolDetail(ImRect r)
 			Cons(cnt == logical || left >= 2, L::F("Windows keeps {0} threads to itself", {std::to_string(left)}));
 			NoteBox(aff ? L::T("Hard affinity: the game cannot run on other cores. Set when the game starts and every 2 seconds, put back when the game closes. Off by default.")
 			            : L::T("Processor sets: Windows prefers these cores for the game, the game and its anti-cheat can still use others. Set when the game starts and every 2 seconds, put back when the game closes. Off by default."));
+			const std::string& extra = s.coresJ[aff ? "aff_note" : "sets_note"].Str();
+			if (!extra.empty()) NoteBox(extra);
 			if (!c.err.empty()) ui::Text(c.err, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
 			if (BlockBtn((aff ? L::T("Apply the affinity") : L::T("Apply the mask")) + "##coreapply", true, some && (c.mask != c.applied || !c.on), 16)) store(true, c.mask);
 			if (BlockBtn(L::T("Reset") + "##corereset", false, c.mask != full))
@@ -1607,14 +1730,20 @@ void Shell::DrawToolDetail(ImRect r)
 			}
 			if (s.irqWrite.Poll(jr))
 			{
-				s.irqNote = jr["ok"].IsNull() ? L::T("Everything is put back. Restart Windows.") : jr["ok"].Bool() ? L::F("Written: {0}. Skipped: {1}.", {std::to_string(jr["written"].Int()), std::to_string(jr["skipped"].Int())}) : jr["error"].Str();
+				// null: the job itself failed (the error is in the journal). Put all back answers without "written".
+				if (!jr.IsObj() || !jr["ok"].Bool(true)) s.irqNote = jr["error"].Str().empty() ? L::T("Not finished because of an error, see the Action journal.") : jr["error"].Str();
+				else if (jr.Has("written")) s.irqNote = L::F("Written: {0}. Skipped: {1}.", {std::to_string(jr["written"].Int()), std::to_string(jr["skipped"].Int())});
+				else s.irqNote = L::T("Everything is put back. Restart Windows.");
 				s.irqAsked = false;
+				s.core[0].loaded = s.core[1].loaded = s.progLoaded = false;   // their grids mark the pinned processors
 			}
 			ImDrawList* pd = ImGui::GetWindowDrawList();
 			float hair = std::max(1.0f, std::round(ui::S(1)));
 			Sec(L::T("Devices"));
 			const auto& rows = s.irqJ["rows"].Arr();
 			if (s.irqList.Running() || (rows.empty() && s.irqJ.IsNull())) ui::Text(L::T("Reading devices…"), 12, "Dim", false, true);
+			// the pin of the graphics card is gone (a driver update): only named, the user writes it again or not
+			if (!s.irqJ["warn"].Str().empty()) ui::Text(s.irqJ["warn"].Str(), 12, "Warn", false, true, ui::Thick(0, 0, 0, 8));
 			int locked = 0, chosen = 0;
 			std::string items;
 			for (int i = 0; i < (int)rows.size() && (size_t)i < s.irqSel.size(); i++)
@@ -1671,7 +1800,7 @@ void Shell::DrawToolDetail(ImRect r)
 				ImGui::PopID();
 			}
 			if (locked > 0) ui::Text(L::F("{0} devices are not shown: storage controllers and devices without MSI are never changed.", {std::to_string(locked)}), 11, "Dim", false, true, ui::Thick(0, 10, 0, 0));
-			NoteBox(L::T("The check only measures for 5 seconds on which processors the device's driver worked; it changes nothing. Writing saves the current values first, then restarts the device. Not while a game runs."));
+			NoteBox(L::T("The check only measures for 5 seconds on which processors the device's driver worked; it changes nothing. Writing saves the current values first, then restarts the device. Put all back restarts the devices too. Not while a game runs."));
 			if (!s.irqNote.empty()) ui::Text(s.irqNote, 12, "Text", false, true, ui::Thick(0, 10, 0, 0));
 			bool busy = s.irqWrite.Running() || s.irqChecking >= 0 || s.irqList.Running();
 			{
@@ -1681,7 +1810,7 @@ void Shell::DrawToolDetail(ImRect r)
 				b.margin = ui::Thick(0, 16, 0, 0);
 				b.enabled = chosen > 0 && !busy;
 				ui::Primary(b, true);
-				if (ui::ConfirmBtn("irqwrite", L::T("Write"), b)) s.irqWrite.Start(bridge::IrqWriteAll("[" + items + "]"));
+				if (ui::ConfirmBtn("irqwrite", L::T("Write"), b, items)) s.irqWrite.Start(bridge::IrqWriteAll("[" + items + "]"));
 				ui::ButtonStyle r = ui::BtnStyle(0);
 				r.width = -1;
 				r.height = 32;
@@ -1693,7 +1822,7 @@ void Shell::DrawToolDetail(ImRect r)
 		}
 		case Kind::Journal:
 		{
-			double now = ImGui::GetTime();
+			double now = app::Now();
 			if (now - s.jourAt > 1.0)
 			{
 				s.jourJ = bridge::Journal();
@@ -1734,7 +1863,7 @@ void Shell::DrawToolDetail(ImRect r)
 				s.snapErr = !res["ok"].Bool();
 				s.snapNote = s.snapErr ? res["error"].Str() : res["text"].Str();
 				s.snapLoaded = false;
-				if (!s.snapErr) LoadOpt(s, true);
+				if (!s.snapErr && std::string(what) == "snapshot_apply") SettingsReplaced(s);
 			};
 			Sec(L::T("Saved profiles"));
 			const auto& items = s.snapJ["items"].Arr();
@@ -1756,9 +1885,9 @@ void Shell::DrawToolDetail(ImRect r)
 					b.margin = ui::Thick(0, 0, 6, 0);
 					ui::ButtonStyle pb = b;
 					ui::Primary(pb, true);
-					if (ui::ConfirmBtn("papply", L::T("Apply"), pb)) act("snapshot_apply", nm);
+					if (ui::ConfirmBtn("papply", L::T("Apply"), pb, nm)) act("snapshot_apply", nm);
 					if (ui::Button(L::T("To a file") + "##pexp", b)) act("snapshot_export", nm);
-					if (ui::ConfirmBtn("pdel", L::T("Delete"), b)) act("snapshot_delete", nm);
+					if (ui::ConfirmBtn("pdel", L::T("Delete"), b, nm)) act("snapshot_delete", nm);
 				}
 				ImRect hl = ui::Place(ImVec2(ui::AvailW(), hair), ui::Thick(0, 10, 0, 0));
 				pd->AddRectFilled(hl.Min, hl.Max, ui::C("Hair"));
@@ -1782,7 +1911,7 @@ void Shell::DrawToolDetail(ImRect r)
 				ImGui::PopID();
 			}
 			if (!s.snapNote.empty()) ui::Text(s.snapNote, 11.5f, s.snapErr ? "Error" : "Text", false, true, ui::Thick(0, 10, 0, 0));
-			NoteBox(L::T("A profile holds only the settings of Toolbox: the games with their profiles and rules, the game mask and affinity, the programs with their cores, the system threads switch and the favourites. Nothing of Windows is in it. A profile is not applied while a game runs."));
+			NoteBox(L::T("A profile holds only the settings of Toolbox: the games with their profiles and rules, the game mask and affinity, the programs with their cores and the favourites. Nothing of Windows is in it. A profile is not applied while a game runs."));
 			break;
 		}
 		case Kind::Startup:
@@ -1826,14 +1955,7 @@ void Shell::DrawToolDetail(ImRect r)
 				if (!locked)
 				{
 					ImRect dr(ImVec2(r.Max.x - ui::S(24), r.Min.y + ui::S(5)), ImVec2(r.Max.x, r.Min.y + ui::S(29)));
-					bool dh = false;
-					if (Hit("##sdel", dr, &dh)) act("startup_remove", it["id"].Str(), false);
-					if (dh) pd->AddRectFilled(dr.Min, dr.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
-					ImU32 c = ui::C(dh ? "Error" : "Dim");
-					ImVec2 m = dr.GetCenter();
-					pd->AddRect(m + ui::S(-3.5f, -2.5f), m + ui::S(3.5f, 5), c, ui::S(1), 0, ui::S(1.2f));
-					pd->AddLine(m + ui::S(-5, -3.5f), m + ui::S(5, -3.5f), c, ui::S(1.2f));
-					pd->AddLine(m + ui::S(-1.5f, -5), m + ui::S(1.5f, -5), c, ui::S(1.2f));
+					if (BinIcon(dr, it["id"].Str())) act("startup_remove", it["id"].Str(), false);
 				}
 				pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
 				ImGui::SetCursorScreenPos(after);
@@ -1891,7 +2013,7 @@ void Shell::DrawToolDetail(ImRect r)
 			bool set = !rj["now"].Str().empty();
 			Readout(L::T("Reserved") + " " + (set ? rj["now_mask"].Str() : std::string("\xE2\x80\x94")), set ? (rj["pending"].Bool() ? L::T("after a restart") : L::T("Works")) : L::T("Off"));
 			if (!rj["target"].Str().empty()) MetaRow(L::T("Would be reserved"), rj["target"].Str());
-			NoteBox(L::T("Windows keeps ordinary programs off the reserved cores. Only the cores outside the game half of a processor with a checked split can be reserved (two-die X3D, Intel hybrid). The old value is saved first; a restart of Windows is needed. Not while a game runs."));
+			NoteBox(L::T("Windows keeps ordinary programs off the reserved cores. Only the cores outside the game half of a processor with a checked split can be reserved (two-die X3D, Intel hybrid). The old value is saved first; a restart of Windows is needed. While it is on, devices without a pin of their own move their interrupts onto the game cores. Not while a game runs."));
 			if (!s.resNote.empty()) ui::Text(s.resNote, 12, "Text", false, true, ui::Thick(0, 10, 0, 0));
 			bool busy = s.resJob.Running();
 			{
@@ -1941,7 +2063,7 @@ void Shell::DrawToolDetail(ImRect r)
 					int run = it["running"].Int();
 					std::string sub = it["cores"].Str() + "  \xC2\xB7  " + (run == 0 ? L::T("not running") : run == 1 ? L::T("running") : L::F("running, {0} processes", {std::to_string(run)}));
 					ui::LblAt(pd, ImVec2(r.Min.x, r.Min.y + ui::S(29)), sub, ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, nameW);
-					int k = RowIcons(r, 13);
+					int k = RowIcons(r, 13, it["exe"].Str());
 					if (k == 1) edit = i;
 					if (k == 2) del = i;
 					pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
@@ -2014,6 +2136,8 @@ void Shell::DrawToolDetail(ImRect r)
 				if (p.first == t.key) where = p.second;
 			Sec(L::T("Now"));
 			Stats({{L::T("Can be freed"), bytes < 0 ? "\xE2\x80\xA6" : ui::Size((int64_t)bytes)}});
+			bool game = GameOn(s, state_);
+			if (game && bytes < 0) ui::Text(L::T("A game runs: nothing is counted or cleaned until it closes."), 12, "Text", false, true, ui::Thick(0, 10, 0, 0));
 			if (!where.empty())
 			{
 				ui::TextStyle w;
@@ -2025,8 +2149,21 @@ void Shell::DrawToolDetail(ImRect r)
 				ui::TextEx(where, w);
 			}
 			NoteBox(L::T("Only by this button and never while a game runs. Files a running program holds are left; fresh files are not touched. Nothing is scheduled for a restart."));
-			bool busy = s.cleanJob.Running() || s.scanJob.Running();
-			if (BlockBtn((s.cleanJob.Running() && s.cleanKey == t.key ? L::T("Cleaning") + "\xE2\x80\xA6" : L::T("Clean")) + "##clean", true, !busy && bytes > 0, 16))
+			bool busy = s.cleanJob.Running() || s.scanJob.Running() || game;
+			bool go = false;
+			if (std::string(t.key) == "bin" && !s.cleanJob.Running())
+			{
+				// the only kind that holds things people fetch back, and Windows cannot bring them back
+				ui::ButtonStyle b = ui::BtnStyle(0);
+				b.width = -1;
+				b.height = 32;
+				b.margin = ui::Thick(0, 16, 0, 0);
+				b.enabled = !busy && bytes > 0;
+				ui::Primary(b, true);
+				go = ui::ConfirmBtn("cleanbin", L::F("Delete {0} for good", {ui::Size((int64_t)std::max(0.0, bytes))}), b);
+			}
+			else go = BlockBtn((s.cleanJob.Running() && s.cleanKey == t.key ? L::T("Cleaning") + "\xE2\x80\xA6" : L::T("Clean")) + "##clean", true, !busy && bytes > 0, 16);
+			if (go)
 			{
 				s.cleanKey = t.key;
 				s.cleanNote.clear();
@@ -2040,7 +2177,7 @@ void Shell::DrawToolDetail(ImRect r)
 		{
 			Sec(L::T("Now"));
 			Stats({{L::T("Programs changed"), std::to_string(state_["changed_count"].Int())}, {L::T("Lowered"), std::to_string(state_["background_count"].Int())}});
-			NoteBox(L::T("Puts back everything the optimizers changed in running programs and switches both optimizers off. Settings of Windows the program wrote are returned by the factory reset in Settings."));
+			NoteBox(L::T("Puts back everything Toolbox changed in running programs and switches Game threads off. The undervolt goes back to stock, and the permissions for Easy Anti-Cheat games and VALORANT are switched off. Settings of Windows the program wrote are returned by the factory reset in Settings."));
 			if (BlockBtn(L::T("Put everything back") + "##undo", true, true, 16))
 			{
 				dos_undo_everything();
@@ -2055,14 +2192,6 @@ void Shell::DrawToolDetail(ImRect r)
 				s.page = (int)PageId::NvDriver;
 				s.pageTool = t.id;
 				s.nvAsked = false;
-			}
-			break;
-		case Kind::Dock:
-			NoteBox(L::T("A dock with your programs, the Domain OS Start menu and a thin top bar instead of the Windows taskbar. Everything comes back with one button."));
-			if (BlockBtn(L::T("Open") + "##opendock", true, true, 20))
-			{
-				s.page = (int)PageId::Dock;
-				s.pageTool = t.id;
 			}
 			break;
 		case Kind::Page:
@@ -2123,27 +2252,12 @@ void Shell::DrawRules()
 			}
 		}
 		std::string found = L::T("Found") + " " + (rule.hits < 0 ? "\xE2\x80\x93" : std::to_string(rule.hits));
+		if (rule.refused > 0) found += " \xC2\xB7 " + L::F("refused {0}", {std::to_string(rule.refused)});
 		ImVec2 fs = ui::LblSize(found, 8.5f, 0.1f);
-		ui::LblAt(dl, ImVec2(xSel + ui::S(112) - fs.x, r.Min.y + ui::S(40)), found, ui::C("Dim", op), 8.5f, 0.1f, ui::Weight::Normal);
-		// edit and delete
-		ImRect er(ImVec2(xIcons, r.Min.y + ui::S(9)), ImVec2(xIcons + ui::S(24), r.Min.y + ui::S(33)));
-		ImRect dr(ImVec2(xIcons + ui::S(28), r.Min.y + ui::S(9)), ImVec2(xIcons + ui::S(52), r.Min.y + ui::S(33)));
-		bool eh = false, dh = false;
-		if (Hit("##edit", er, &eh)) edit = i;
-		if (Hit("##del", dr, &dh)) del = i;
-		if (eh) dl->AddRectFilled(er.Min, er.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
-		if (dh) dl->AddRectFilled(dr.Min, dr.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
-		{
-			ImU32 c = ui::C(eh ? "Strong" : "Dim");
-			ImVec2 a = er.GetCenter() + ui::S(-4, 4), b = er.GetCenter() + ui::S(4, -4);
-			dl->AddLine(a, b, c, ui::S(1.6f));
-			dl->AddLine(a + ui::S(-1.5f, 1.5f), a + ui::S(1.5f, 1.5f), c, ui::S(1.2f));
-			c = ui::C(dh ? "Error" : "Dim");
-			ImVec2 m = dr.GetCenter();
-			dl->AddRect(m + ui::S(-3.5f, -2.5f), m + ui::S(3.5f, 5), c, ui::S(1), 0, ui::S(1.2f));
-			dl->AddLine(m + ui::S(-5, -3.5f), m + ui::S(5, -3.5f), c, ui::S(1.2f));
-			dl->AddLine(m + ui::S(-1.5f, -5), m + ui::S(1.5f, -5), c, ui::S(1.2f));
-		}
+		ui::LblAt(dl, ImVec2(xSel + ui::S(112) - fs.x, r.Min.y + ui::S(40)), found, ui::C(rule.refused > 0 ? "Warn" : "Dim", op), 8.5f, 0.1f, ui::Weight::Normal);
+		int k = RowIcons(r, 9, rule.shown + "|" + rule.pattern);
+		if (k == 1) edit = i;
+		if (k == 2) del = i;
 		// a click on the name switches the rule on and off
 		if (Hit("##tog", ImRect(r.Min, ImVec2(xSel - ui::S(8), r.Max.y)))) toggle = i;
 		dl->AddRectFilled(ImVec2(r.Min.x, r.Max.y - line), r.Max, ui::C("Hair"));
@@ -2285,6 +2399,9 @@ void Shell::DrawPalette(ImRect body)
 		if (q.empty() || hay.find(q) != std::string::npos) hits.push_back(&t);
 	}
 	int shown = std::min<int>((int)hits.size(), 8);
+	if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) s.hit++;
+	if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) s.hit--;
+	s.hit = std::clamp(s.hit, 0, std::max(0, shown - 1));
 	float h = ui::S(52) + rowH * (float)std::max(1, shown) + ui::S(34);
 	ImRect p(ImVec2(std::round(body.GetCenter().x - w / 2), std::round(body.Min.y + ui::S(70))), ImVec2(std::round(body.GetCenter().x + w / 2), std::round(body.Min.y + ui::S(70) + h)));
 	ui::DrawBorder(dl, p, ui::C("Bg"), ui::C("Line2"), 1, ui::Radius);
@@ -2293,7 +2410,7 @@ void Shell::DrawPalette(ImRect body)
 	{
 		ui::Box bx(p.Min.x + ui::S(12), p.Max.x - ui::S(12));
 		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-		ui::Input("##palq", s.query, (w - ui::S(24)) / ui::Dpi(), ui::Thick(0), 60);
+		if (ui::Input("##palq", s.query, (w - ui::S(24)) / ui::Dpi(), ui::Thick(0), 60)) s.hit = 0;
 	}
 	float y = p.Min.y + ui::S(52);
 	dl->AddRectFilled(ImVec2(p.Min.x, y - 1), ImVec2(p.Max.x, y), ui::C("Line"));
@@ -2306,7 +2423,8 @@ void Shell::DrawPalette(ImRect body)
 		ImGui::PushID(t.id);
 		if (Hit("##pal", row, &hov)) open = t.id;
 		ImGui::PopID();
-		if (hov || i == 0) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel"));
+		if (i == s.hit) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel"));
+		else if (hov) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel2"));
 		ui::LblAt(dl, ImVec2(row.Min.x + ui::S(14), row.GetCenter().y - ui::FontPx(ui::Face::Mono, 10) / 2), Pad(t.id), ui::C("Faint"), 10, 0.0f, ui::Weight::Normal);
 		ImVec2 ns = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 13, L::T(t.name));
 		ui::TextAt(dl, ImVec2(row.Min.x + ui::S(46), row.GetCenter().y - ns.y / 2), ui::Face::Ui, ui::Weight::Medium, 13, ui::C("Strong"), L::T(t.name));
@@ -2322,7 +2440,7 @@ void Shell::DrawPalette(ImRect body)
 	}
 	dl->AddRectFilled(ImVec2(p.Min.x, y), ImVec2(p.Max.x, y + 1), ui::C("Line"));
 	ui::LblAt(dl, ImVec2(p.Min.x + ui::S(14), y + ui::S(12)), "Enter  " + L::T("open") + "     Esc  " + L::T("close"), ui::C("Dim"), 9.5f, 0.1f, ui::Weight::Normal);
-	if (!open && shown > 0 && ImGui::IsKeyPressed(ImGuiKey_Enter)) open = hits[0]->id;
+	if (!open && shown > 0 && ImGui::IsKeyPressed(ImGuiKey_Enter)) open = hits[(size_t)s.hit]->id;
 	ui::PopFont();
 	ImGui::End();
 	if (open)
@@ -2336,6 +2454,69 @@ void Shell::DrawPalette(ImRect body)
 }
 
 // ================================================================ the settings block
+namespace {
+
+/// The Windows Open dialog for one file of a type; "" when cancelled. UTF-8 full path.
+std::string PickOpenFile(const wchar_t* filterName, const wchar_t* pattern, const wchar_t* ext, const std::string& titleUtf8)
+{
+	std::string out;
+	HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	IFileOpenDialog* d = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d))))
+	{
+		COMDLG_FILTERSPEC f[] = {{filterName, pattern}};
+		d->SetFileTypes(1, f);
+		d->SetDefaultExtension(ext);
+		FILEOPENDIALOGOPTIONS o = 0;
+		d->GetOptions(&o);
+		d->SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+		std::wstring title(MultiByteToWideChar(CP_UTF8, 0, titleUtf8.c_str(), (int)titleUtf8.size(), nullptr, 0), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, titleUtf8.c_str(), (int)titleUtf8.size(), title.data(), (int)title.size());
+		d->SetTitle(title.c_str());
+		if (SUCCEEDED(d->Show(app::Hwnd())))
+		{
+			IShellItem* it = nullptr;
+			if (SUCCEEDED(d->GetResult(&it)))
+			{
+				PWSTR p = nullptr;
+				if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p)
+				{
+					int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+					if (n > 1)
+					{
+						out.resize((size_t)n - 1);
+						WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), n, nullptr, nullptr);
+					}
+					CoTaskMemFree(p);
+				}
+				it->Release();
+			}
+		}
+		d->Release();
+	}
+	if (ci == S_OK || ci == S_FALSE) CoUninitialize();
+	return out;
+}
+
+/// The preview came back: a tick per section (machine-specific ones start unticked), or the error as the note.
+void TrPreview(ToolsState& s, const json::Value& j)
+{
+	if (!j["ok"].Bool())
+	{
+		s.trJ = json::Value();
+		s.trNote = j["error"].Str();
+		s.trErr = true;
+		return;
+	}
+	s.trJ = j;
+	s.trTick.clear();
+	for (const json::Value& sec : j["sections"].Arr()) s.trTick.push_back(sec["ticked"].Bool());
+	s.trNote.clear();
+	s.trErr = false;
+}
+
+} // namespace
+
 void Shell::DrawSettingsBlock(ImRect r)
 {
 	ToolsState& s = TS(tools_);
@@ -2362,19 +2543,129 @@ void Shell::DrawSettingsBlock(ImRect r)
 		s.autoOn = jr["exists"].Bool();
 		s.autoReady = true;
 	}
-	double now = ImGui::GetTime();
-	if (now - s.updAt > 1.0)
+	double now = app::Now();
+	if (s.updJob.Poll(jr) && jr.IsObj())
 	{
-		s.updJ = bridge::Update();
+		s.updJ = jr;
 		s.checkUpd = s.updJ["enabled"].Bool(true);
 		if (s.keyState.empty()) s.keyState = s.updJ["tester"]["state"].Str();
+	}
+	if (now - s.updAt > 1.0 && !s.updJob.Running())
+	{
 		s.updAt = now;
+		s.updJob.Start(bridge::StartGet("update"));
 	}
 	if (s.keySave.Poll(jr))
 	{
 		s.keyState = jr["state"].Str();
 		if (jr["ok"].Bool()) s.keyTyped.clear();
 		s.updAt = -10;
+	}
+#ifdef DOS_UI_SHOT
+	// screenshots only: DOS_SHOT_SETIMP=1 opens the import preview of a sample file made on another PC
+	if (getenv("DOS_SHOT_SETIMP") && !s.trJ.IsObj())
+	{
+		static bool shotOnce = false;
+		if (!shotOnce)
+		{
+			shotOnce = true;
+			TrPreview(s, bridge::SettingsImportPreview("", R"({"format":"domainos-toolbox-settings","version":1,"toolbox":"2.1.1-test5","created":"2026-12-10T18:00:00Z","cpu":"13600KF","gpu":"RTX 4070 SUPER","sections":{"program":{"Language":"en","LiveIrq":"true","HomeCharts":"false","ToolsFav":"1,5,12,18","TesterKey":"DOST-X"},"auto":{"ReapplyMs":"5000","Top5Prio":"false"},"games":{"WatchList":"cs2.exe, FortniteClient-Win64-Shipping.exe, r5apex_dx12.exe","profiles":[{"exe":"cs2.exe","class":"normal","io":"normal","mem":"normal","eco":"off","boost":"","rules":[{"title":"Main thread","match":"desc","pattern":"*MainThrd*","prio":"highest","boost":"","ideal":"","tid":"","enabled":true},{"title":"Render","match":"desc","pattern":"*RenderThread*","prio":"above","boost":"","ideal":"","tid":"","enabled":true}]}]},"cpu":{"settings":{"MaskName":"pcores","MaskNoSmt":"true","GameSetsOn":"true","GameSetsMask":"FFF0"},"programs":{"discord.exe":"F0000","obs64.exe":"F00000"}},"gpu":{"profiles":[{"name":"Daily +150","core_mhz":150,"mem_mhz":1000,"volt_pct":0,"power_pct":10,"volt_mv":0,"vendor":"nvidia"}],"undervolt":{"offset_mhz":175,"limit_mhz":2700}},"extras":{}}})"));
+		}
+	}
+#endif
+	// ---------------------------------------------------------------- the import preview (over the three columns)
+	if (s.trJ.IsObj())
+	{
+		const json::Value p = s.trJ;   // a copy: an import below replaces s.trJ in the middle of the frame
+		float w = std::min(ui::S(820), r.GetWidth() - ui::S(48));
+		float x0 = std::round(r.GetCenter().x - w / 2);
+		ImGui::SetCursorScreenPos(ImVec2(x0, r.Min.y + ui::S(20)));
+		ImGui::BeginChild("##trov", ImVec2(w, r.GetHeight() - ui::S(28)), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+		ImDrawList* od = ImGui::GetWindowDrawList();
+		{
+			ui::Box bx(x0, x0 + w - ui::S(14));   // closed before EndChild (its group must end inside the child)
+			const json::Value& src = p["source"];
+			const json::Value& here = p["here"];
+			ui::Lbl(L::T("Import settings"), "Dim", ui::Thick(0, 0, 0, 8));
+			ui::TextStyle h;
+			h.size = 20;
+			h.weight = ui::Weight::Medium;
+			h.brush = "Strong";
+			h.wrap = true;
+			ui::TextEx(L::F("From Toolbox {0}, {1}", {src["toolbox"].Str().empty() ? L::T("unknown") : src["toolbox"].Str(), src["created"].Str()}), h);
+			auto hw = [](const json::Value& o) {
+				std::string c = o["cpu"].Str().empty() ? L::T("unknown") : o["cpu"].Str();
+				std::string g = o["gpu"].Str().empty() ? L::T("unknown") : o["gpu"].Str();
+				return c + " / " + g;
+			};
+			ui::Text(L::F("Made on {0}. This PC: {1}.", {hw(src), hw(here)}), 12.5f, "Text", false, true, ui::Thick(0, 6, 0, 6));
+			ui::Text(L::T("Tick the sections to import. Sections tied to this PC's processor or graphics card start unticked."), 12, "Dim", false, true, ui::Thick(0, 0, 0, 6));
+			for (const json::Value& sk : p["skipped"].Arr()) ui::Text(sk.Str(), 11.5f, "Warn", false, true, ui::Thick(0, 2, 0, 0));
+			float cw = ui::AvailW();
+			auto rowOut = [&](const std::string& name, const std::string& was, const std::string& nw, int k) {
+				ImRect rr = ui::Place(ImVec2(cw, std::round(ui::S(28))));
+				float y = rr.GetCenter().y - ui::FontPx(ui::Face::Ui, 12.5f) / 2;
+				float vw = std::round(std::min(ui::S(190), cw * 0.27f));
+				float nameW = cw - ui::S(26) - vw * 2 - ui::S(40);
+				std::string id = std::to_string(k);
+				ui::TextFit(od, ImVec2(rr.Min.x + ui::S(26), y), ui::Face::Ui, ui::Weight::Normal, 12.5f, ui::C("Text"), name, nameW, ImGui::GetID(("##trn" + id).c_str()));
+				float vx = rr.Max.x - vw * 2 - ui::S(30);
+				ui::TextFit(od, ImVec2(vx, y + ui::S(1)), ui::Face::Mono, ui::Weight::Normal, 11, ui::C("Dim"), was, vw, ImGui::GetID(("##tro" + id).c_str()));
+				ui::TextAt(od, ImVec2(vx + vw + ui::S(8), y + ui::S(1)), ui::Face::Mono, ui::Weight::Normal, 11, ui::C("Dim"), "\xE2\x86\x92");
+				ui::TextFit(od, ImVec2(vx + vw + ui::S(30), y + ui::S(1)), ui::Face::Mono, ui::Weight::Normal, 11, ui::C("Accent"), nw, vw, ImGui::GetID(("##trv" + id).c_str()));
+				od->AddRectFilled(ImVec2(rr.Min.x + ui::S(26), rr.Max.y - line), rr.Max, ui::C("Line"));
+			};
+			int si = 0, rk = 0, ticked = 0;
+			for (const json::Value& sec : p["sections"].Arr())
+			{
+				if ((size_t)si >= s.trTick.size()) break;
+				Sec(sec["name"].Str());
+				int n = sec["changes"].Int();
+				bool machine = sec["machine"].Bool();
+				std::string label = n > 0 ? L::F("Import this section (changes: {0})", {std::to_string(n)}) : L::T("No changes in this section");
+				std::string hint = machine ? sec["why"].Str() : sec["note"].Str();
+				ImGui::PushID(si);
+				bool v = s.trTick[(size_t)si] && n > 0;
+				if (ui::CheckRow("##trtick", label, hint, v, n > 0)) s.trTick[(size_t)si] = v;
+				ImGui::PopID();
+				if (machine && !sec["note"].Str().empty()) ui::Text(sec["note"].Str(), 11.5f, "Dim", false, true, ui::Thick(26, 4, 0, 4));
+				for (const json::Value& rw : sec["rows"].Arr()) rowOut(rw["name"].Str(), rw["was"].Str(), rw["will"].Str(), rk++);
+				if (s.trTick[(size_t)si] && n > 0) ticked++;
+				si++;
+			}
+			NoteBox(L::T("Before the import the current settings are saved. Undo import on this page puts them back. GPU values only go to the profile list; nothing is applied to the card."));
+			ui::ButtonStyle b = ui::BtnStyle(0);
+			b.width = -1;
+			b.height = 34;
+			b.margin = ui::Thick(0, 16, 0, 0);
+			b.enabled = ticked > 0;
+			ui::Primary(b, true);
+			if (ui::Button(L::F("Import the ticked sections: {0}", {std::to_string(ticked)}) + "##trok", b))
+			{
+				std::string secs;
+				int i = 0;
+				for (const json::Value& sec : p["sections"].Arr())
+				{
+					if ((size_t)i < s.trTick.size() && s.trTick[(size_t)i] && sec["changes"].Int() > 0) secs += (secs.empty() ? "" : ",") + json::Quote(sec["key"].Str());
+					i++;
+				}
+				json::Value res = bridge::SettingsImportApply("[" + secs + "]");
+				s.trJ = json::Value();
+				s.trErr = !res["ok"].Bool();
+				s.trNote = s.trErr ? res["error"].Str() : L::T("Settings imported. Undo import puts back the settings from before.");
+				s.trLater.clear();
+				L::Reload();
+				SettingsReplaced(s);
+			}
+			if (BlockBtn(L::T("Cancel") + "##trcancel", false))
+			{
+				bridge::SettingsImportCancel();
+				s.trJ = json::Value();
+			}
+			ui::Space(20);
+		}
+		ImGui::EndChild();
+		return;
 	}
 	float cw = std::floor(r.GetWidth() / 3);
 	auto head = [](const std::string& label, bool first) {
@@ -2444,6 +2735,11 @@ void Shell::DrawSettingsBlock(ImRect r)
 				note(u["when"].Str());
 				if (t.IsObj()) note(t["notes"].Str(), "Text");
 				if (u["busy"].IsStr()) note(u["busy"].Str(), "Accent");
+				if (u["can_cancel"].Bool() && BlockBtn(L::T("Cancel") + "##updcancel", false))
+				{
+					bridge::UpdateCancel();
+					s.updAt = -10;
+				}
 				if (u["error"].IsStr()) note(u["error"].Str(), "Warn");
 				if (t.IsObj())
 				{
@@ -2492,14 +2788,83 @@ void Shell::DrawSettingsBlock(ImRect r)
 			}
 			else
 			{
-				head(L::T("Factory reset"), true);
+				head(L::T("Settings file"), true);
+				ui::Text(L::T("All your Toolbox settings in one file: games and their profiles, switches, masks and cores, saved profiles, GPU profiles. No keys, backups or logs."), 11.5f, "Dim", false, true);
+				if (BlockBtn(L::T("Export settings") + "##trexp", true, true, 12))
+				{
+					json::Value res = bridge::SettingsExport();
+					s.trErr = !res["ok"].Bool();
+					s.trNote = s.trErr ? res["error"].Str() : L::F("Saved to {0}", {res["file"].Str()});
+				}
+				if (BlockBtn(L::T("Copy as text") + "##trcopy", false))
+				{
+					ImGui::SetClipboardText(bridge::SettingsText().c_str());
+					s.trErr = false;
+					s.trNote = L::T("Copied. Paste it into Discord or a text file; Paste text imports it.");
+				}
+				if (BlockBtn(L::T("Import settings") + "##trimp", false))
+				{
+					std::string f = PickOpenFile(L"Domain OS Toolbox settings (*.dostb)", L"*.dostb", L"dostb", L::T("Choose a settings file"));
+					if (!f.empty()) TrPreview(s, bridge::SettingsImportPreview(f, ""));
+				}
+				if (BlockBtn(L::T("Paste text") + "##trpaste", false))
+				{
+					const char* c = ImGui::GetClipboardText();
+					if (c == nullptr || *c == 0)
+					{
+						s.trErr = true;
+						s.trNote = L::T("The clipboard holds no text");
+					}
+					else TrPreview(s, bridge::SettingsImportPreview("", c));
+				}
+				if (s.setJ["undo_import"].Bool())
+				{
+					ui::ButtonStyle b = ui::BtnStyle(0);
+					b.width = -1;
+					b.height = 32;
+					b.margin = ui::Thick(0, 8, 0, 0);
+					const char* later = nullptr;
+					if (!s.trLater.empty())
+					{
+						std::string list;
+						for (size_t i = 0; i < s.trLater.size() && i < 6; i++) list += (i ? ", " : "") + s.trLater[i];
+						if (s.trLater.size() > 6) list += ", \xE2\x80\xA6";
+						ui::Text(L::F("You changed these after the import: {0}.", {list}), 12, "Strong", false, true, ui::Thick(0, 12, 0, 0));
+						if (BlockBtn(L::T("Undo the import, keep these") + "##trkeep", true)) later = "keep";
+						if (BlockBtn(L::T("Put these back too") + "##trback", false)) later = "back";
+						if (BlockBtn(L::T("Cancel") + "##trno", false)) s.trLater.clear();
+					}
+					else if (ui::ConfirmBtn("trundo", L::T("Undo import"), b)) later = "";
+					else if (!s.setJ["undo_import_day"].Str().empty()) note(L::F("Back to the settings of {0}. Only what the import changed.", {s.setJ["undo_import_day"].Str()}));
+					if (later)
+					{
+						json::Value res = bridge::SettingsImportUndo(later);
+						s.trLater.clear();
+						for (const json::Value& n : res["changed"].Arr()) s.trLater.push_back(n.Str());
+						if (!res["ask"].Bool())
+						{
+							s.trErr = !res["ok"].Bool();
+							s.trNote = s.trErr ? res["error"].Str() : L::T("The settings from before the import are back.");
+							L::Reload();
+							SettingsReplaced(s);
+						}
+						else s.trNote.clear();
+					}
+				}
+				note(s.trNote, s.trErr ? "Warn" : "Text");
+				head(L::T("Factory reset"), false);
 				ui::Text(L::T("Puts everything back, deletes the settings, presets, autostart and data, then closes Toolbox."), 11.5f, "Dim", false, true);
 				{
 					ui::ButtonStyle b = ui::BtnStyle(0);
 					b.width = -1;
 					b.height = 32;
 					b.margin = ui::Thick(0, 14, 0, 0);
-					if (ui::ConfirmBtn("factory", L::T("Factory reset"), b)) bridge::FactoryReset();
+					if (ui::ConfirmBtn("factory", L::T("Factory reset"), b))
+					{
+						json::Value res = bridge::FactoryReset();
+						s.resetErr = res["ok"].Bool(true) ? "" : res["error"].Str();
+					}
+					note(s.resetErr, "Error");
 				}
 				const json::Value& p = s.updJ["playbook"];
 				head(L::T("Domain OS playbook"), false);
@@ -2546,33 +2911,76 @@ void Shell::DrawGpuWindow(ImRect r)
 		s.gpuName.clear();
 		s.gpuRename = false;
 		s.gpuNewName = jr["selected"].Str();
+		s.gpuUvDirty = false;
 	}
 #ifdef DOS_UI_SHOT
 	// screenshots only: this machine has no graphics card, so the window is drawn with sample values
 	if (!s.gpuJob.Running() && s.gpuJ["oc"].Int() != 3 && getenv("DOS_SHOT_TOOLPAGE"))
 		s.gpuJ = json::Parse(R"J({"loaded":true,"flag_open":false,"oc":3,"oc_text":"","skipped":"","amd_note":"","selected":"Каждый день",
 "now_text":"На карте сейчас: ядро +120 МГц, память +800 МГц, напряжение 0 %","limits":"Границы сообщает драйвер карты.","risk":"Слишком высокие значения дают артефакты, чёрный экран или перезапуск драйвера.","stay":"Значения остаются в драйвере после закрытия программы. Перезагрузка Windows возвращает карту к заводским.",
-"tiles":[{"caption":"Ядро","value":"2 640","unit":"МГц"},{"caption":"Память","value":"8 300","unit":"МГц"},{"caption":"Температура","temp":true},{"caption":"Напряжение","value":"0","unit":"%"}],
+"tiles":[{"caption":"Curve top","value":"3 785","unit":"МГц"},{"caption":"Память","value":"8 300","unit":"МГц"},{"caption":"Температура","temp":true},{"caption":"Напряжение","value":"0","unit":"%"}],
 "gpus":[{"name":"NVIDIA GeForce RTX 5060","driver":"616.56","nv_link":true,"maker_url":""}],
 "profiles":[{"name":"Каждый день","core":"+120","mem":"+800","last":"0","selected":true,"at_start":true},{"name":"Максимум","core":"+180","mem":"+1200","last":"50"},{"name":"Тихий","core":"-100","mem":"0","last":"0"}],
 "actions":{"at_start_label":"","note":"","note_warn":false},
-"items":[{"slider":{"key":"core","label":"Смещение частоты ядра","unit":"МГц","min":-300,"max":300,"step":5,"value":120,"value_text":"+120","span":"-300…+300","hint":"заводская 2520 МГц · шаг 5 МГц","lo":"-300","hi":"+300","applied":120}},
-{"slider":{"key":"mem","label":"Смещение частоты памяти","unit":"МГц","min":0,"max":1500,"step":10,"value":900,"value_text":"+900","span":"0…+1500","hint":"заводская 7500 МГц · шаг 10 МГц","lo":"0","hi":"+1500","applied":800}},
-{"slider":{"key":"volt","label":"Добавка напряжения","unit":"%","min":0,"max":100,"step":1,"value":0,"value_text":"0","span":"0…+100","hint":"0–100% от добавки, которую разрешает производитель","lo":"0","hi":"+100 %"}}]})J");
+"items":[{"slider":{"key":"core","label":"Смещение частоты ядра","unit":"МГц","min":0,"max":500,"step":5,"value":330,"value_text":"+330","span":"0…+500","hint":"режим андервольта: 0…500 МГц · чем выше смещение, тем ниже напряжение на пределе частоты","lo":"0","hi":"+500","applied":300}},
+{"note":"В режиме андервольта записываются смещение ядра, предел частоты и смещение памяти: добавка напряжения остаётся как есть."},
+{"slider":{"key":"mem","label":"Смещение частоты памяти","unit":"МГц","min":-300,"max":1500,"step":25,"value":1250,"value_text":"+1250","span":"-300…+1500","hint":"стандарт 14001 МГц · допустимо -300…1500 МГц · шаг 25 МГц · выше частота памяти не всегда даёт прирост FPS: замеряйте до и после","lo":"-300","hi":"+1500","zero":true,"zero_at":0.1667,"applied":1000,"warn_above":1000,"warn":"Поднимайте шагами по 250-500, проверяйте FPS на каждом шаге: GDDR7 может терять производительность раньше, чем появятся артефакты."}}],
+"uv":{"show":true,"available":true,"why":"","on":true,"limit":2900,"seen_max":2752,"oc_warn":"Above the clock the card held under load at stock: this is an overclock, not an undervolt.","limit_lo":1545,"limit_hi":3090,"limit_hint":"допустимо 1545…3090 МГц · наибольшая частота под нагрузкой: 2752 МГц",
+"explain":"Смещение ядра поднимает всю кривую напряжения; предел частоты останавливает карту на этой частоте, и она достигает её при меньшем напряжении. Чем выше смещение, тем ниже напряжение на пределе. Поднимайте смещение небольшими шагами и нажимайте «Применить».",
+"state":"Действует: смещение ядра +300 МГц, предел частоты 2900 МГц, смещение памяти +1000 МГц. Подтверждается через 2 минуты без сброса драйвера.","curve_ok":true,"curve":"V/F curve: 96 points read. The curve is edited point by point: +offset up to the limit, flat at the limit above it (like a curve editor); the clock lock stays as well.",
+"safety":"Новое значение подтверждается через 2 минуты без сброса драйвера. Сброс драйвера возвращает последнее подтверждённое значение; перезагрузка Windows до подтверждения возвращает карту к заводским значениям."}})J");
 	if (s.gpuTemp.empty()) s.gpuTemp = "61 \xC2\xB0" "C";
+	if (!s.gpuLive.IsObj()) s.gpuLive = json::Parse(R"J({"ok":true,"rev":0,"clock":"2857 МГц","power":"93.8 W","temp":"65 °C","load":"98 %","lock":"2900 МГц (Toolbox)"})J");
 #endif
-	const json::Value& d = s.gpuJ;
+	// 2.1.1-test4: a copy (it shares the parsed storage), not a reference: reload() below replaces s.gpuJ in the
+	// middle of the frame (a slider moved, a profile picked) and every reference into the old value (d["uv"],
+	// d["actions"], the loops over d's arrays) then pointed into freed map nodes. The owner's crash in test3
+	// (0xc0000005 in json::Value::operator[] after moving the core slider in undervolt mode and pressing Apply).
+	const json::Value d = s.gpuJ;
 	auto reload = [&]() { s.gpuJ = bridge::Gpu(); };
 	bool loaded = d["loaded"].Bool();
 	int oc = d["oc"].Int();
 	bool busy = s.gpuJob.Running();
-	double now = ImGui::GetTime();
+	double now = app::Now();
+	const json::Value uv = d["uv"];
+	bool uvLive = uv["show"].Bool() && uv["available"].Bool();
+	if (!s.gpuUvDirty) s.gpuUvLimit = uv["limit"].Int() > 0 ? std::to_string(uv["limit"].Int()) : std::string();
 	if (loaded && d["flag_open"].Bool() && now - s.gpuTempAt > 1.0)
 	{
-		int t = bridge::GpuTemp();
-		s.gpuTemp = t > 0 ? std::to_string(t) + " \xC2\xB0" "C" : std::string("\xE2\x80\x94");
 		s.gpuTempAt = now;
+#ifndef DOS_UI_SHOT
+		if (!s.gpuTempJob.Running()) s.gpuTempJob.Start(bridge::StartGet("gpu_temp"));
+		if (uvLive && !s.gpuLiveJob.Running()) s.gpuLiveJob.Start(bridge::StartGet("gpu_live"));
+#endif
 	}
+	if (s.gpuTempJob.Poll(jr))
+	{
+		int t = jr["value"].Int();
+		s.gpuTemp = t > 0 ? std::to_string(t) + " \xC2\xB0" "C" : std::string("\xE2\x80\x94");
+	}
+	if (s.gpuLiveJob.Poll(jr))
+	{
+		s.gpuLive = jr;
+		// a confirmation or a driver reset changed the mode: read the window again
+		int64_t rev = (int64_t)s.gpuLive["rev"].Num();
+		if (s.gpuRev >= 0 && rev != s.gpuRev && !busy) s.gpuJob.Start(bridge::GpuRead());
+		s.gpuRev = rev;
+	}
+	// the typed limit goes to the core before a write (the core clamps it to the card's range)
+	auto sendLimit = [&]() {
+		if (!s.gpuUvDirty) return;
+		bridge::GpuUvLimit(std::atoi(s.gpuUvLimit.c_str()));
+		s.gpuUvDirty = false;
+	};
+	// 2.1.1-test3: a curve write on a card for the first time shows the planned curve and asks (default No)
+	auto uvAsk = [&]() -> bool {
+		sendLimit();
+		json::Value q = bridge::GpuUvCheck();
+		if (!q["ask"].IsStr()) return true;
+		if (!pagesb::AskYesNo(q["ask"].Str(), q["title"].Str())) return false;
+		bridge::GpuUvConfirm();
+		return true;
+	};
 	float leftW = std::round(ui::S(300)), rightW = std::round(ui::S(320));
 	if (r.GetWidth() < ui::S(980))
 	{
@@ -2664,9 +3072,9 @@ void Shell::DrawGpuWindow(ImRect r)
 							b.width = -1;
 							b.height = 32;
 							b.margin = ui::Thick(0, 8, 0, 0);
-							b.enabled = !busy;
+							b.enabled = !busy && !uv["on"].Bool();
 							ui::Primary(b, true);
-							if (ui::ConfirmBtn("papply", L::T("Apply the profile"), b)) s.gpuJob.Start(bridge::GpuApply(sel));
+							if (ui::ConfirmBtn("papply", L::T("Apply the profile"), b, sel)) s.gpuJob.Start(bridge::GpuApply(sel));
 						}
 						if (BlockBtn((s.gpuRename ? L::T("Cancel") : L::T("Rename")) + "##pren", false)) s.gpuRename = !s.gpuRename;
 						if (s.gpuRename)
@@ -2686,7 +3094,7 @@ void Shell::DrawGpuWindow(ImRect r)
 							b.width = -1;
 							b.height = 32;
 							b.margin = ui::Thick(0, 8, 0, 0);
-							if (ui::ConfirmBtn("pdelete", L::T("Delete the profile"), b))
+							if (ui::ConfirmBtn("pdelete", L::T("Delete the profile"), b, sel))
 							{
 								bridge::GpuProfileDelete();
 								reload();
@@ -2813,6 +3221,8 @@ void Shell::DrawGpuWindow(ImRect r)
 						ImVec2 hs = ui::LblSize(sl["hi"].Str(), 9, 0.06f);
 						ui::LblAt(cd, ImVec2(sc.Max.x - hs.x, sc.Min.y), sl["hi"].Str(), ui::C("Faint"), 9, 0.06f, ui::Weight::Normal);
 						ui::Text(sl["hint"].Str(), 11.5f, "Dim", false, true, ui::Thick(0, 6, 0, 10));
+						// 2.1.1-test6: the memory slider above +1000 MHz asks for small steps (compared as you drag)
+						if (sl["warn"].IsStr() && v > sl["warn_above"].Int()) ui::Text(sl["warn"].Str(), 11.5f, "Warn", false, true, ui::Thick(0, 0, 0, 10));
 						ImRect hl = ui::Place(ImVec2(w, line));
 						cd->AddRectFilled(hl.Min, hl.Max, ui::C("Hair"));
 						want = std::clamp(want, mn, mx);
@@ -2825,18 +3235,80 @@ void Shell::DrawGpuWindow(ImRect r)
 					}
 					if (moved) reload();
 					if (!d["amd_note"].Str().empty()) ui::Text(d["amd_note"].Str(), 11.5f, "Dim", false, true, ui::Thick(0, 10, 0, 0));
+					// ------------------------------------------------ the undervolt mode (NVIDIA, 2.1.1-test2)
+					if (uv["show"].Bool())
+					{
+						Sec(L::T("Undervolt"));
+						bool avail = uv["available"].Bool(), on = uv["on"].Bool();
+						ImRect row = CtlRow(L::T("Undervolt mode"), 40);
+						// 2.1.1-test3: no limit, no switching on (the card's highest clock is never taken by itself)
+						// 2.1.1-test4: the switch is always clickable on a supported card; with an empty limit it does not
+						// write anything, the field gets the focus and a red line asks for the number (the core also
+						// refuses a write without a limit)
+						if (SwitchAt(row, "##uvmode", on, avail && !busy))
+						{
+							if (!on && s.gpuUvLimit.empty())
+							{
+								s.gpuUvNeedLimit = true;
+								s.gpuUvFocus = true;
+							}
+							else
+							{
+								sendLimit();
+								if (on || uvAsk()) s.gpuJob.Start(bridge::GpuUvSwitch(!on));
+							}
+						}
+						if (!s.gpuUvLimit.empty()) s.gpuUvNeedLimit = false;
+						if (!avail) ui::Text(uv["why"].Str(), 11.5f, "Warn", false, true, ui::Thick(0, 4, 0, 0));
+						else
+						{
+							row = CtlRow(L::T("Clock limit, MHz"), 110);
+							{
+								ImVec2 save = ImGui::GetCursorScreenPos();
+								float iw = ui::S(110);
+								ImGui::SetCursorScreenPos(ImVec2(std::round(row.Max.x - iw), std::round(row.GetCenter().y - ui::S(15))));
+								{
+									ui::Box bx(row.Max.x - iw, row.Max.x);
+									if (s.gpuUvFocus)
+									{
+										ImGui::SetKeyboardFocusHere();
+										s.gpuUvFocus = false;
+									}
+									if (ui::Input("##uvlimit", s.gpuUvLimit, 110, ui::Thick(0), 5))
+									{
+										s.gpuUvLimit.erase(std::remove_if(s.gpuUvLimit.begin(), s.gpuUvLimit.end(), [](char ch) { return ch < '0' || ch > '9'; }), s.gpuUvLimit.end());
+										s.gpuUvDirty = true;
+									}
+								}
+								ImGui::SetCursorScreenPos(save);
+							}
+							if (s.gpuUvNeedLimit) ui::Text(L::T("Enter the clock limit first"), 11.5f, "Error", false, true, ui::Thick(0, 2, 0, 0));
+							ui::Text(uv["limit_hint"].Str(), 11.5f, "Dim", false, true, ui::Thick(0, 2, 0, 0));
+							int typed = std::atoi(s.gpuUvLimit.c_str()), seenMax = uv["seen_max"].Int();
+							if (seenMax > 0 && typed > seenMax) ui::Text(uv["oc_warn"].Str(), 11.5f, "Warn", false, true, ui::Thick(0, 4, 0, 0));
+							ui::Text(uv["explain"].Str(), 11.5f, "Text", false, true, ui::Thick(0, 8, 0, 0));
+							if (!uv["state"].Str().empty()) ui::Text(uv["state"].Str(), 11.5f, uv["lost"].Bool() || !uv["skipped"].Str().empty() ? "Error" : "Accent", false, true, ui::Thick(0, 8, 0, 0));
+							if (uv["can_reapply"].Bool() && BlockBtn(L::T("Apply the confirmed values again") + "##uvagain", false, !busy, 8)) s.gpuJob.Start(bridge::GpuUvReapply());
+							ui::Text(uv["curve"].Str(), 11.5f, uv["curve_ok"].Bool() ? "Dim" : "Warn", false, true, ui::Thick(0, 8, 0, 0));
+							if (uv["curve_ok"].Bool() && BlockBtn(L::T("Show the curve (read only)") + "##uvdump", false, !busy, 8)) bridge::GpuUvDump();
+						}
+					}
 					{
 						ui::ButtonStyle b = ui::BtnStyle(0);
 						b.width = -1;
 						b.height = 34;
 						b.margin = ui::Thick(0, 16, 0, 0);
-						b.enabled = !busy;
+						b.enabled = !busy && !(uv["on"].Bool() && s.gpuUvLimit.empty());
 						ui::Primary(b, true);
-						if (ui::ConfirmBtn("apply", busy ? L::T("Writing…") : L::T("Apply"), b)) s.gpuJob.Start(bridge::GpuApply(""));
+						if (ui::ConfirmBtn("apply", busy ? L::T("Writing…") : L::T("Apply"), b))
+						{
+							if (!uv["on"].Bool() || uvAsk()) s.gpuJob.Start(bridge::GpuApply(""));
+						}
 						if (BlockBtn(L::T("Reset to stock") + "##reset", false, !busy)) s.gpuJob.Start(bridge::GpuReset());
 					}
 					ui::Text(d["risk"].Str(), 11.5f, "Warn", false, true, ui::Thick(0, 12, 0, 0));
-					NoteBox(L::T("Nothing is written until Apply is pressed. After Apply the values are read back from the card. Fans and memory timings are never touched."));
+					if (uvLive) NoteBox(uv["safety"].Str());
+					NoteBox(L::T("Only Apply, the undervolt switch and Reset to stock write to the card. After Apply the values are read back from the card. Fans and memory timings are never touched."));
 				}
 			}
 			else
@@ -2855,6 +3327,15 @@ void Shell::DrawGpuWindow(ImRect r)
 					}
 				}
 				if (!pair.empty()) Stats(pair);
+				if (uvLive && s.gpuLive["ok"].Bool())
+				{
+					// the live readout (NVML, every second): the clock, the power, the load and Toolbox's clock limit
+					head(L::T("Live"), false);
+					Stats({{L::T("Clock"), s.gpuLive["clock"].Str()}, {L::T("Power draw"), s.gpuLive["power"].Str()}});
+					Stats({{L::T("Temperature"), s.gpuLive["temp"].Str()}, {L::T("Load"), s.gpuLive["load"].Str()}});
+					ui::Space(6);
+					MetaRow(L::T("Clock limit"), s.gpuLive["lock"].Str());
+				}
 				head(L::T("Facts"), false);
 				for (const json::Value& g : d["gpus"].Arr())
 				{
@@ -2930,47 +3411,7 @@ void NvLoad(ToolsState& s, const json::Value& j)
 }
 
 /// The Windows Open dialog for one .nip file; "" when cancelled. UTF-8 full path.
-std::string NvPickNip()
-{
-	std::string out;
-	HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-	IFileOpenDialog* d = nullptr;
-	if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d))))
-	{
-		COMDLG_FILTERSPEC f[] = {{L"NVIDIA Profile Inspector (*.nip)", L"*.nip"}};
-		d->SetFileTypes(1, f);
-		d->SetDefaultExtension(L"nip");
-		FILEOPENDIALOGOPTIONS o = 0;
-		d->GetOptions(&o);
-		d->SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-		std::string tu = L::T("Choose a .nip file");
-		std::wstring title(MultiByteToWideChar(CP_UTF8, 0, tu.c_str(), (int)tu.size(), nullptr, 0), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, tu.c_str(), (int)tu.size(), title.data(), (int)title.size());
-		d->SetTitle(title.c_str());
-		if (SUCCEEDED(d->Show(app::Hwnd())))
-		{
-			IShellItem* it = nullptr;
-			if (SUCCEEDED(d->GetResult(&it)))
-			{
-				PWSTR p = nullptr;
-				if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p)
-				{
-					int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
-					if (n > 1)
-					{
-						out.resize((size_t)n - 1);
-						WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), n, nullptr, nullptr);
-					}
-					CoTaskMemFree(p);
-				}
-				it->Release();
-			}
-		}
-		d->Release();
-	}
-	if (ci == S_OK || ci == S_FALSE) CoUninitialize();
-	return out;
-}
+std::string NvPickNip() { return PickOpenFile(L"NVIDIA Profile Inspector (*.nip)", L"*.nip", L"nip", L::T("Choose a .nip file")); }
 
 int NvLevelOf(const std::string& lv) { return lv == "basic" ? 0 : lv == "advanced" ? 1 : 2; }
 
@@ -3045,7 +3486,7 @@ void Shell::DrawNvWindow(ImRect r)
 		s.nvPrevJ = jr;
 		s.nvOverlay = 3;
 	}
-	const json::Value& d = s.nvJ;
+	const json::Value d = s.nvJ;   // 2.1.1-test4: a copy (shared storage) so a reload mid-frame cannot free what d points into
 	bool busy = s.nvJob.Running() || s.nvAct.Running() || s.nvPrev.Running();
 	if (d.IsNull() || (!d["ok"].Bool() && !busy))
 	{

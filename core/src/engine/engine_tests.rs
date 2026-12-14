@@ -208,30 +208,38 @@ fn revert_is_idempotent_and_skips_reused_ids() {
 fn an_ended_thread_or_process_is_not_a_value_that_could_not_be_put_back() {
     let _e = env();
     // an ended thread inside a living process: the other thread is restored, nothing is pending
-    let (e, f, _) = make();
+    let (e, f, _) = make_named("ended.exe");
     e.apply_auto(500, &synth2(&[(100, "2", "above", ""), (101, "4", "above", "")]), 0xFFFF, &opts(false));
     {
         let st = f.lock(); // one lock for both reads (two in one expression would wait on each other)
         assert_eq!((1, 1), (st.threads[&100].prio, st.threads[&101].prio));
     }
     f.lock().threads.get_mut(&101).unwrap().ended = true;
-    let warned = || crate::base::app_log::AppLog::tail(50).iter().any(|l| l.msg.contains("could not be put back"));
+    let warned = || crate::base::app_log::AppLog::tail(50).iter().any(|l| l.msg.contains("some values of ended.exe"));
     assert!(e.revert(500) > 0);
     assert_eq!(0, f.lock().threads[&100].prio);
     assert!(!e.pending() && !warned());
     // a thread that lives and refuses stays pending, as before
-    let (e, f, _) = make();
+    let (e, f, _) = make_named("ended.exe");
     e.apply_auto(500, &synth2(&[(100, "2", "above", "")]), 0xFFFF, &opts(false));
     f.lock().threads.get_mut(&100).unwrap().ended = true; // the fake refuses the write for an ended thread...
     assert!(e.revert(500) >= 0 && !e.pending()); // ...and the engine sees it has ended
     // the whole process ended: forgotten without a single write
-    let (e, f, _) = make();
+    let (e, f, _) = make_named("ended.exe");
     e.apply_auto(500, &synth2(&[(100, "2", "above", "")]), 0xFFFF, &opts(true));
     f.lock().procs.get_mut(&500).unwrap().ended = true;
     let w = f.lock().writes;
     assert_eq!(0, e.revert(500));
     assert_eq!(w, f.lock().writes);
     assert!(!e.pending() && !warned());
+}
+
+/// `make` with another name for process 500: the journal is shared by all tests that run at the same time, so a test
+/// that looks into it must look for a name no other test uses.
+fn make_named(exe: &str) -> (Arc<Engine>, Arc<FakeNative>, Arc<Mutex<DateTime>>) {
+    let m = make();
+    m.1.lock().procs.get_mut(&500).unwrap().name = exe.into();
+    m
 }
 
 /// The owner's rule: the whole algorithm is followed, so a thread is changed whatever its own priority is. A
@@ -241,7 +249,7 @@ fn an_ended_thread_or_process_is_not_a_value_that_could_not_be_put_back() {
 #[test]
 fn a_thread_is_changed_whatever_its_own_priority_and_an_unsettable_one_is_reported_once() {
     let _e = env();
-    let (e, f, _) = make();
+    let (e, f, _) = make_named("unsettable.exe");
     f.lock().threads.get_mut(&100).unwrap().prio = 15;
     f.lock().threads.get_mut(&101).unwrap().prio = 9;
     e.apply_auto(500, &synth2(&[(100, "2", "lowest", ""), (101, "4", "lowest", "")]), 0xFFFF, &opts(false));
@@ -258,7 +266,7 @@ fn a_thread_is_changed_whatever_its_own_priority_and_an_unsettable_one_is_report
     assert!(!e.pending(), "nothing is kept to retry");
     let log = crate::base::app_log::AppLog::tail(50);
     assert!(log.iter().any(|l| l.msg.contains("does not let a program set (9)")));
-    assert!(!log.iter().any(|l| l.msg.contains("could not be put back")));
+    assert!(!log.iter().any(|l| l.msg.contains("some values of unsettable.exe")));
 }
 
 #[test]
@@ -654,6 +662,158 @@ fn crash_restore_checks_values_names_and_the_guard() {
     assert_eq!(16384, st.procs[&500].cls);
     assert_ne!(15, st.threads[&100].prio);
     assert!(!Engine::session_thread_valid(&SessionThread { ideal: 4000, ideal_set: true, ..Default::default() }));
+}
+
+/// The class of the game and the priority of its main thread.
+fn now_of(f: &FakeNative) -> (u32, i32) {
+    let s = f.lock();
+    (s.procs[&500].cls, s.threads[&100].prio)
+}
+
+/// 13.12.2026 (audit B6): a game the rules refuse at the start (the FACEIT switch not read yet, ESEA running) keeps its
+/// saved originals: in the next session file, and before anything is written to it again.
+#[test]
+fn what_a_crashed_run_left_in_a_refused_game_is_kept_and_put_back_later() {
+    let _e = env();
+    let (e, f, _) = make();
+    e.apply_auto(500, &synth2(&[(100, "", "highest", "")]), 0, &opts(false));
+    let s = e.export();
+    assert_eq!((32768, 2), now_of(&f));
+
+    // the next start: a new engine, the game still refused
+    let allowed = Arc::new(AtomicBool::new(false));
+    let a2 = allowed.clone();
+    let e2 = Engine::new(f.clone());
+    e2.set_gate_hook(Some(Arc::new(move |_pid, _exe: &str| if a2.load(Ordering::SeqCst) { None } else { Some("refused".into()) })));
+    assert_eq!(0, e2.restore_session(Some(&s)));
+    assert!(e2.pending(), "the file must not be taken for done");
+    assert_eq!((1, 1), (e2.export().procs.len(), e2.export().threads.len()));
+    assert_eq!(0, e2.revert_all());
+    assert!(e2.pending());
+    // allowed now and laid out again: the first values are put back first, so the baseline holds them, not our own
+    allowed.store(true, Ordering::SeqCst);
+    e2.apply_auto(500, &synth2(&[(100, "", "above", "")]), 0, &opts(false));
+    assert_eq!(1, f.lock().threads[&100].prio);
+    e2.revert_all();
+    assert_eq!((32, 0), now_of(&f));
+    assert!(!e2.pending());
+
+    // not laid out again: the next full revert puts them back; an ended game is forgotten
+    e.apply_auto(500, &synth2(&[(100, "", "highest", "")]), 0, &opts(false));
+    let s = e.export();
+    for gone in [false, true] {
+        allowed.store(false, Ordering::SeqCst);
+        e2.restore_session(Some(&s));
+        assert!(e2.pending());
+        allowed.store(true, Ordering::SeqCst);
+        if gone {
+            f.lock().procs.shift_remove(&500);
+            e2.prune(None);
+        } else {
+            e2.revert_all();
+            assert_eq!((32, 0), now_of(&f));
+        }
+        assert!(!e2.pending());
+    }
+}
+
+/// 13.12.2026 (audit B10): one pass in which the creation times cannot be read (FACEIT takes the rights from the
+/// handle) is not another process and not another thread.
+#[test]
+fn an_unreadable_creation_time_keeps_the_saved_values() {
+    let _e = env();
+    let (e, f, now) = make();
+    let p = synth2(&[(100, "", "highest", "")]);
+    e.apply_auto(500, &p, 0, &opts(false));
+    let (created, born) = {
+        let s = f.lock();
+        (s.procs[&500].created, s.threads[&100].born)
+    };
+    let times = |c: i64, b: i64| {
+        let mut s = f.lock();
+        s.procs.get_mut(&500).unwrap().created = c;
+        s.threads.get_mut(&100).unwrap().born = b;
+    };
+    times(0, 0);
+    add_secs(&now, 2.0);
+    e.apply_auto(500, &p, 0, &opts(false));
+    times(created, born);
+    add_secs(&now, 2.0);
+    e.apply_auto(500, &p, 0, &opts(false));
+    // a revert at such a moment keeps what it cannot check
+    times(created, 0);
+    e.revert_all();
+    assert!(e.pending());
+    times(created, born);
+    e.revert_all();
+    assert_eq!((32, 0), now_of(&f));
+    assert!(!e.pending());
+}
+
+/// 13.12.2026 (audit B9): the list of modules is read again only after 5 s; a thread that starts in a library loaded
+/// meanwhile is asked again, like a thread without a name.
+#[test]
+fn a_thread_of_a_library_loaded_just_now_gets_its_module_rule() {
+    let _e = env();
+    let (e, f, now) = make();
+    let p = Preset {
+        class: String::new(),
+        threads: vec![ThreadRule { match_: "module".into(), pattern: "phonon.dll".into(), prio: "lowest".into(), ..Default::default() }],
+        ..synth2(&[])
+    };
+    e.apply_auto(500, &p, 0, &opts(false));
+    {
+        let mut s = f.lock();
+        s.procs.get_mut(&500).unwrap().mods.push(ModRange { base: 0x90000, size: 0x1000, name: "phonon.dll".into() });
+        s.threads.insert(120, crate::native::fake::T { pid: 500, born: 1200, start: 0x90010, ..Default::default() });
+    }
+    add_secs(&now, 2.0);
+    e.apply_auto(500, &p, 0, &opts(false));
+    assert_eq!(0, f.lock().threads[&120].prio, "the cached list does not know the library yet");
+    for _ in 0..3 {
+        add_secs(&now, 2.0);
+        e.apply_auto(500, &p, 0, &opts(false));
+    }
+    assert_eq!(-2, f.lock().threads[&120].prio);
+}
+
+/// 13.12.2026 (audit B2): a field the profile does not name is neither written nor put back: what the game does with
+/// it meanwhile stays.
+#[test]
+fn a_field_nobody_asked_for_is_not_written_and_not_put_back() {
+    let _e = env();
+    let (e, f, _) = make();
+    let p = Preset { class: String::new(), io: String::new(), mem: String::new(), ..synth2(&[(100, "", "highest", "")]) };
+    e.apply_auto(500, &p, 0, &opts(false));
+    {
+        let mut s = f.lock();
+        let g = s.procs.get_mut(&500).unwrap();
+        (g.cls, g.io, g.mem) = (128, 3, 4);
+    }
+    e.apply_auto(500, &p, 0, &opts(false));
+    let s = e.export();
+    assert!(!s.procs[0].prio_set && !s.procs[0].io_set && !s.procs[0].mem_set && s.procs[0].eco_set);
+    // asked for later: saved then, with the value of that moment
+    e.apply_auto(500, &Preset { class: "above".into(), ..p.clone() }, 0, &opts(false));
+    assert_eq!(32768, f.lock().procs[&500].cls);
+    e.revert_all();
+    let s = f.lock();
+    let g = &s.procs[&500];
+    assert_eq!((128, 3, 4, 0), (g.cls, g.io, g.mem, s.threads[&100].prio));
+}
+
+#[test]
+fn a_prune_inside_a_pass_uses_the_list_of_the_pass() {
+    let _e = env();
+    let (e, f, _) = make();
+    e.apply_auto(500, &synth2(&[(100, "", "highest", "")]), 0, &opts(false));
+    e.begin_pass();
+    f.lock().procs.shift_remove(&500);
+    e.prune(None);
+    assert!(e.pending(), "the list of the pass still has the process");
+    e.end_pass();
+    e.prune(None);
+    assert!(!e.pending());
 }
 
 // ---- port checks ---------------------------------------------------------------------------------------------------

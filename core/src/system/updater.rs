@@ -3,8 +3,8 @@
 //! `UpdateCheck`, `Updater`). The same URLs, keys, signature check (ECDSA P-256 over SHA-256, base64 DER), sealed test
 //! feed (AES-256-GCM, "DOSE1" | nonce 12 | tag 16 | ciphertext) and `.signed` format.
 //!
-//! The C# async methods are blocking functions here (the app calls them from a worker thread); no caller passes a
-//! cancellation token, so there is none.
+//! The C# async methods are blocking functions here (the app calls them from a worker thread); only the download can be
+//! cancelled (`download_with`).
 
 use super::http::{resolve, Client, HttpError};
 use super::util::{hex_lower, hex_upper, random_bytes};
@@ -19,6 +19,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 #[cfg(test)]
 use std::sync::Arc;
@@ -822,10 +823,21 @@ impl Updater {
     /// also in memory. Returns the checked (and opened) bytes: exactly what the caller writes. Err on any mismatch.
     /// Progress is reported only when the whole percent changes.
     pub fn download_bytes(f: &UpdateFile, progress: Option<&dyn Fn(f64)>) -> Result<Vec<u8>, String> {
+        Self::download_with(f, progress, None)
+    }
+
+    /// A connection that gives nothing for this long ends the download (2.1.1-test7; before, each step of WinHTTP waited
+    /// the 30 minutes of the whole download).
+    pub const STALL: TimeSpan = TimeSpan::from_secs_i(30);
+    pub const DOWNLOAD_LIMIT: TimeSpan = TimeSpan::from_secs_i(30 * 60);
+
+    /// `download_bytes` that stops when cancel is set (looked at between the chunks read).
+    pub fn download_with(f: &UpdateFile, progress: Option<&dyn Fn(f64)>, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, String> {
         if f.size <= 0 || f.size > Self::MAX_DOWNLOAD_BYTES {
             return Err("The update entry has no valid size.".into());
         }
-        let http = Self::client(TimeSpan::from_minutes(30.0));
+        let http = Self::client(Self::STALL);
+        let until = std::time::Instant::now() + Self::DOWNLOAD_LIMIT.to_std();
         let mut buf = vec![0u8; f.size as usize];
         let url = if f.token.is_some() { Self::resolve_private_asset(f)? } else { f.url.clone() };
         {
@@ -838,7 +850,7 @@ impl Updater {
                     return Err("The file is not the size the update says.".into());
                 }
             }
-            Self::read_all(&mut resp.body, &mut buf, progress)?;
+            Self::read_until(&mut resp.body, &mut buf, progress, cancel, Some(until))?;
         }
         Self::check_bytes(buf, f)
     }
@@ -877,11 +889,24 @@ impl Updater {
 
     /// Reads exactly buf.len() bytes; more data than that is refused.
     pub fn read_all(src: &mut dyn Read, buf: &mut [u8], progress: Option<&dyn Fn(f64)>) -> Result<(), String> {
+        Self::read_until(src, buf, progress, None, None)
+    }
+
+    fn read_until(src: &mut dyn Read, buf: &mut [u8], progress: Option<&dyn Fn(f64)>, cancel: Option<&AtomicBool>, until: Option<std::time::Instant>) -> Result<(), String> {
+        const CHUNK: usize = 64 * 1024; // small enough that a slow connection still shows progress and a cancel is seen
         let (mut got, mut shown) = (0usize, -1i64);
         while got < buf.len() {
-            let n = match src.read(&mut buf[got..]) {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err("The download was cancelled: nothing was changed.".into());
+            }
+            if until.is_some_and(|u| std::time::Instant::now() >= u) {
+                return Err("The download took longer than 30 minutes: nothing was changed.".into());
+            }
+            let end = buf.len().min(got + CHUNK);
+            let n = match src.read(&mut buf[got..end]) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err("The connection gave no data for 30 seconds: nothing was changed.".into()),
                 Err(e) => return Err(e.to_string()),
             };
             if n == 0 {
@@ -989,31 +1014,41 @@ impl Updater {
         }
     }
 
-    /// Installs the new program file: the running exe is renamed to "<exe>.prev" (Windows allows renaming a running
-    /// program) and the checked bytes are written as the exe, created new and unshared while written. On any failure the
-    /// old file is put back.
+    /// Installs the new program file: the checked bytes are written whole to "<exe>.new" (created new, unshared, flushed
+    /// to the disk) while the program file is still in its place; then the running exe is renamed to "<exe>.prev"
+    /// (Windows allows renaming a running program) and the new one to the exe. Only the moment between the two renames
+    /// is without a program file. On any failure the old file is put back.
     pub fn swap(exe: &Path, content: &[u8]) -> Result<(), UpdError> {
         if content.is_empty() {
             return Err(UpdError::InvalidData("No program file to install.".into()));
         }
-        let prev = with_suffix(exe, ".prev");
-        if prev.exists() {
-            Self::retry(|| std::fs::remove_file(&prev))?;
-        }
-        Self::retry(|| move_file(exe, &prev))?;
+        let (prev, new) = (with_suffix(exe, ".prev"), with_suffix(exe, ".new"));
+        Self::clean_new(exe);
         let r = (|| -> std::io::Result<()> {
-            let mut fs = create_new_unshared(exe)?;
+            let mut fs = create_new_unshared(&new)?;
             fs.write_all(content)?;
             fs.sync_all()
         })();
-        if let Err(e) = r {
-            if exe.exists() {
-                let _ = std::fs::remove_file(exe);
+        let r = r.map_err(io).and_then(|_| {
+            if prev.exists() {
+                Self::retry(|| std::fs::remove_file(&prev))?;
             }
-            Self::retry(|| move_file(&prev, exe))?;
-            return Err(io(e));
+            Self::retry(|| move_file(exe, &prev))?;
+            Self::retry(|| move_file(&new, exe)).map_err(|e| match Self::retry(|| move_file(&prev, exe)) {
+                Ok(()) => e,
+                Err(back) => back,
+            })
+        });
+        if r.is_err() {
+            Self::clean_new(exe);
         }
-        Ok(())
+        r
+    }
+
+    /// A "<exe>.new" left by an update that was cut off before its renames (a power cut): deleted at the next start and
+    /// before the next update.
+    pub fn clean_new(exe: &Path) {
+        let _ = std::fs::remove_file(with_suffix(exe, ".new"));
     }
 
     /// Puts the previous program file back (after a failed start of the new one). The program file is never left
@@ -1212,6 +1247,48 @@ mod tests {
         assert!(Updater::installed_playbook(Some(&p)).is_none());
         assert!(Updater::installed_playbook(Some(&with_suffix(&p, ".missing"))).is_none());
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// 2.1.1-test7: the new file is whole before the program file moves; a cut-off update leaves the program in place and
+    /// its rest goes with the next one.
+    #[test]
+    fn the_program_file_stays_until_the_new_one_is_written() {
+        let dir = std::env::temp_dir().join(format!("ds-swap-{}", super::super::util::guid_n()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("DomainScheduler.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        // the power went while the new file was written
+        std::fs::write(dir.join("DomainScheduler.exe.new"), b"ha").unwrap();
+        Updater::clean_new(&exe);
+        assert!(!dir.join("DomainScheduler.exe.new").exists() && std::fs::read(&exe).unwrap() == b"old");
+        // the new file cannot be written: the program file was never moved
+        std::fs::create_dir(dir.join("DomainScheduler.exe.new")).unwrap();
+        assert!(Updater::swap(&exe, b"new").is_err());
+        assert!(std::fs::read(&exe).unwrap() == b"old" && !dir.join("DomainScheduler.exe.prev").exists());
+        std::fs::remove_dir(dir.join("DomainScheduler.exe.new")).unwrap();
+        Updater::swap(&exe, b"new").unwrap();
+        assert_eq!((b"new".to_vec(), b"old".to_vec()), (std::fs::read(&exe).unwrap(), std::fs::read(dir.join("DomainScheduler.exe.prev")).unwrap()));
+        assert!(!dir.join("DomainScheduler.exe.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.1.1-test7: a download is cancelled between two chunks, and a dead connection says so.
+    #[test]
+    fn a_download_can_be_cancelled_and_names_a_dead_connection() {
+        struct Dead;
+        impl Read for Dead {
+            fn read(&mut self, _b: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        }
+        assert!(Updater::read_all(&mut Dead, &mut [0u8; 5], None).unwrap_err().contains("30 seconds"));
+        let cancel = AtomicBool::new(false);
+        let data = vec![1u8; 300_000];
+        let mut buf = vec![0u8; 300_000];
+        let r = Updater::read_until(&mut std::io::Cursor::new(data.clone()), &mut buf, Some(&|_| cancel.store(true, Ordering::SeqCst)), Some(&cancel), None);
+        assert!(r.unwrap_err().contains("cancelled"));
+        assert_eq!(0, buf[200_000]); // stopped after the first chunk
+        assert!(Updater::read_until(&mut std::io::Cursor::new(data), &mut buf, None, None, Some(std::time::Instant::now())).unwrap_err().contains("30 minutes"));
     }
 
     /// UpdaterTests.SwapAndSwapBack

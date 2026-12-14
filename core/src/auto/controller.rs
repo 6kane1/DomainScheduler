@@ -165,6 +165,9 @@ fn ex_describe(p: &(dyn Any + Send)) -> String {
 
 type Caught = Box<dyn Any + Send>;
 
+// Release builds abort on a panic (Cargo.toml): there nothing is caught below, the panic hook of ffi::app puts
+// everything back and the program ends. These catches work in the tests and in a build that unwinds.
+
 fn catch<R>(f: impl FnOnce() -> R) -> Result<R, Caught> {
     catch_unwind(AssertUnwindSafe(f))
 }
@@ -349,6 +352,10 @@ struct Cfg {
     no_bg: bool,
     /// 1.17.6-test3: rules by name instead of Top-5 (see `set_rules_mode`)
     rules_mode: bool,
+    /// The user turned the optimizer on or off (the button, the tray, --auto): the choice is remembered.
+    on_choice: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    /// A game was taken.
+    on_game: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The two core tools (off = 0): processor sets for the game (soft) and hard affinity for the game.
     game_sets: u64,
     game_aff: u64,
@@ -381,6 +388,10 @@ struct St {
     plan_tids: IndexSet<u32>,
     /// 1.17.6-test4: the threads the rules mode gave a rule, for the pages (the Top-5 view is empty in that mode)
     rules_view: Vec<Top5Slot>,
+    /// The threads that matched a rule but do not have its priority, read back after the writes.
+    rules_refused: HashSet<u32>,
+    /// Passes in a row in which the game could not be opened.
+    open_fails: i32,
     /// The game the core tools wrote to in this session, and which of the two fields (sets, affinity) were written:
     /// a tool switched off while the game runs gives the field back all processors; the exact value returns at the end.
     cores_pid: u32,
@@ -394,12 +405,46 @@ struct St {
     last_thread_count: i32,
     apply_errors: i32,
     tick: i32,
+    /// The tick of the last new game or change of the settings, see `settled`.
+    fresh_tick: i32,
     // frame time before the changes (shown on the overview and in the report; Auto never reverts on it)
     baseline_p99: f64,
     baseline_frames: i32,
     applied_at: DateTime,
     last_revert_reason: String,
     bg_fail_logged: DateTime,
+    /// Waiting for a game (rules mode): when the list of processes was read last, and the first game of the list it had
+    /// (0 = none), also one the gate refuses.
+    searched_at: DateTime,
+    seen_game: u32,
+    /// What the `changed` handlers were told last.
+    told: (AutoState, String),
+    /// Why the game is not (fully) handled, apart from `blocked`: what the window shows under the switch.
+    trouble: Option<(WhyKind, String)>,
+}
+
+/// What stands behind [`AutoController::why`]; `key` is the name the window gets in the JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyKind {
+    /// The anti-cheat rules refuse the game.
+    AntiCheat,
+    /// Windows does not let the game process be opened now; it is tried again.
+    Denied,
+    /// The game is handled, but Windows refused some of the writes.
+    Refused,
+    /// An error switched the optimizer off; everything was put back.
+    Error,
+}
+
+impl WhyKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            WhyKind::AntiCheat => "anticheat",
+            WhyKind::Denied => "denied",
+            WhyKind::Refused => "refused",
+            WhyKind::Error => "error",
+        }
+    }
 }
 
 /// `AutoController`.
@@ -473,6 +518,8 @@ impl AutoController {
                 plan: Vec::new(),
                 plan_tids: IndexSet::new(),
                 rules_view: Vec::new(),
+                rules_refused: HashSet::new(),
+                open_fails: 0,
                 cores_pid: 0,
                 cores_sets: false,
                 cores_aff: false,
@@ -483,11 +530,16 @@ impl AutoController {
                 last_thread_count: 0,
                 apply_errors: 0,
                 tick: 0,
+                fresh_tick: 0,
                 baseline_p99: 0.0,
                 baseline_frames: 0,
                 applied_at: DateTime::MIN,
                 last_revert_reason: String::new(),
                 bg_fail_logged: DateTime::MIN,
+                trouble: None,
+                searched_at: DateTime::MIN,
+                seen_game: 0,
+                told: (AutoState::Idle, L::t("Off").to_string()),
             }),
             e: engine,
             probe,
@@ -613,11 +665,35 @@ impl AutoController {
     pub fn set_rules_mode(&self, on: bool) {
         self.cfg_mut().rules_mode = on;
     }
+    pub fn set_on_choice(&self, f: Option<Arc<dyn Fn(bool) + Send + Sync>>) {
+        self.cfg_mut().on_choice = f;
+    }
+    pub fn set_on_game(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.cfg_mut().on_game = f;
+    }
+    /// On, and no game is handled: the mode in which nothing but the start of one is looked for.
+    pub fn waiting(&self) -> bool {
+        self.rules_mode() && self.s().state == AutoState::Armed
+    }
+    /// While waiting: the first process of the game list in the last search, taken or refused (0 = none).
+    pub fn seen_game(&self) -> u32 {
+        self.s().seen_game
+    }
+    fn chosen(&self, on: bool) {
+        let f = self.cfg().on_choice.clone();
+        if let Some(f) = f {
+            f(on);
+        }
+    }
     /// The core tools: masks of the processors the game gets (0 = the tool is off).
     pub fn set_game_cores(&self, sets: u64, aff: u64) {
-        let mut c = self.cfg_mut();
-        c.game_sets = sets;
-        c.game_aff = aff;
+        {
+            let mut c = self.cfg_mut();
+            c.game_sets = sets;
+            c.game_aff = aff;
+        }
+        let mut s = self.s();
+        s.fresh_tick = s.tick; // called with every change of the settings
     }
     pub fn game_cores(&self) -> (u64, u64) {
         let c = self.cfg();
@@ -666,6 +742,11 @@ impl AutoController {
         }
     }
 
+    /// Threads of the game whose rule is not in force (rules mode), see `rules_refused`.
+    pub fn refused_threads(&self) -> HashSet<u32> {
+        self.s().rules_refused.clone()
+    }
+
     /// The bundled thread rules for a game by its file name (None: no rules for it).
     pub fn bundled_rules(exe: &str) -> Option<Preset> {
         // 1.17.6-test8: the profile of a game of the list (the user's own, the factory one or an empty one).
@@ -688,35 +769,72 @@ impl AutoController {
             s.plan_tids = IndexSet::new();
             s.pins = false;
         }
-        let Some(preset) = Self::bundled_rules(&exe) else {
-            self.s().rules_view = Vec::new();
-            self.s().apply_errors = 0;
+        let idle = || {
+            {
+                let mut s = self.s();
+                s.rules_view = Vec::new();
+                s.rules_refused.clear();
+                s.apply_errors = 0;
+                s.trouble = None;
+            }
             self.set_status(lf!("Game: {0} · no rules for this game, nothing is changed", &exe));
-            return true;
+            true
         };
+        let Some(preset) = Self::bundled_rules(&exe) else { return idle() };
         // 04.12.2026 (owner): a game under Easy Anti-Cheat and VALORANT get the mask only. An unedited profile asks for nothing else,
         // so not one more call is made on its process.
         let mut preset = preset;
-        if Guard::is_guarded_game(&exe) && !super::games::Games::is_own(&exe) {
+        let mask_only = Guard::is_guarded_game(&exe) && !super::games::Games::is_own(&exe);
+        if mask_only {
             for f in [&mut preset.class, &mut preset.io, &mut preset.mem, &mut preset.eco, &mut preset.boost] {
                 f.clear();
             }
             preset.threads.clear();
         }
         let (sets_mask, aff_mask) = self.cores_now(game);
-        let rep = self.e.apply(game, &preset, &ApplyOptions { do_mask: false, sets_mask, aff_mask, do_threads: true, warmup: false, game: true, first_match: true, ..Default::default() }, None);
+        if mask_only && sets_mask == 0 && aff_mask == 0 {
+            return idle(); // nothing to write: the game is not even opened
+        }
+        let o = ApplyOptions { do_mask: false, sets_mask, aff_mask, do_threads: true, warmup: false, game: true, first_match: true, batch_baselines: true, ..Default::default() };
+        let rep = self.e.apply(game, &preset, &o, None);
         if !rep.failures.is_empty() && rep.handle_level < 0 {
-            let sn = self.e.snapshot(game);
-            return if self.game_closing(&sn) { false } else { self.watchdog(L::t("The game process cannot be opened")) };
+            return self.game_denied(game, &exe);
+        }
+        if !rep.failures.is_empty() {
+            if let Some(why) = self.e.gate(game) {
+                // an anti-cheat that guards this game was started meanwhile: nothing more is written
+                {
+                    let mut s = self.s();
+                    s.rules_view = Vec::new();
+                    s.rules_refused.clear();
+                    s.trouble = Some((WhyKind::AntiCheat, why));
+                }
+                self.set_status(L::t("Anti-cheat: the game is not changed"));
+                return true;
+            }
+        }
+        if std::mem::take(&mut self.s().open_fails) > 0 {
+            note(lf!("{0} can be opened again", &exe));
         }
         // What the pages show: every thread a rule took, the busiest first (the first matching rule wins, as applied).
+        // The priority is read back: a thread Windows did not let change is counted apart and not shown as changed.
         let mut view: Vec<Top5Slot> = Vec::new();
-        if let Some(snap) = self.e.last_snap() {
+        let mut refused: HashSet<u32> = HashSet::new();
+        let mut critical = 0;
+        if let Some(snap) = self.e.last_snap().filter(|_| rep.last_threads > 0) {
             let total = AutoLogic::total_rate(&snap).max(1) as f64;
             let mut taken: HashSet<u32> = HashSet::new();
-            for rule in &preset.threads {
+            for rule in preset.threads.iter().filter(|r| r.enabled) {
                 for row in Engine::filter_tid(Engine::rule_hits(rule, &snap.rows), &rule.tid) {
-                    if !taken.insert(row.tid) {
+                    if !Engine::thread_eligible(&row, false) || !taken.insert(row.tid) {
+                        continue;
+                    }
+                    let (prio, lp) = self.e.thread_now(game, row.tid);
+                    let Some(prio) = prio else { continue }; // the thread has ended
+                    let want = Engine::tprio(&rule.prio);
+                    if want.is_some_and(|w| w != prio) {
+                        refused.insert(row.tid);
+                        critical += (want == Some(15)) as usize;
                         continue;
                     }
                     let role = if rule.pattern.contains("MainThrd") {
@@ -728,8 +846,8 @@ impl AutoController {
                     };
                     let name = if row.desc.is_empty() { Engine::module_of(&row.sym).to_string() } else { row.desc.clone() };
                     // the preferred core Windows itself gave the thread (read only; nothing is written)
-                    let lp = self.e.thread_ideal_now(game, row.tid).unwrap_or(u32::MAX);
-                    view.push(Top5Slot { index: 0, tid: row.tid, lp, prio: Engine::tprio(&rule.prio), share: row.rate as f64 / total, score: 0.0, role, name, since: DateTime::MIN, placed: false });
+                    let lp = lp.unwrap_or(u32::MAX);
+                    view.push(Top5Slot { index: 0, tid: row.tid, lp, prio: want, share: row.rate as f64 / total, score: 0.0, role, name, since: DateTime::MIN, placed: false });
                 }
             }
             view.sort_by(|a, b| b.share.total_cmp(&a.share).then(a.tid.cmp(&b.tid)));
@@ -738,11 +856,74 @@ impl AutoController {
             }
         }
         if first {
-            note(lf!("Rules by name: {0} thread rules for {1}, {2} threads matched", preset.threads.len(), &exe, view.len()));
+            note(lf!("Rules by name: {0} thread rules for {1}, {2} threads matched", preset.threads.len(), &exe, view.len() + refused.len()));
         }
-        self.s().rules_view = view;
-        self.s().apply_errors = 0;
+        let mut why: Vec<String> = Vec::new();
+        if refused.len() > critical {
+            why.push(lf!("Windows refused the priority of {0} of {1} threads", refused.len() - critical, view.len() + refused.len()));
+        }
+        if critical > 0 {
+            why.push(lf!("{0} threads have a rule with Time critical: Toolbox does not set it", critical));
+        }
+        let mut fields = self.e.refused_fields(game);
+        if rep.handle_level == 0 && aff_mask != 0 {
+            fields.push("affinity".into()); // opened without the right to write
+        }
+        if !fields.is_empty() {
+            let names: Vec<&str> = fields.iter().map(|f| Self::field_name(f)).collect();
+            why.push(lf!("Windows refused for the game process: {0}", names.join(", ")));
+        }
+        if why.is_empty() && rep.last_threads == 0 && rep.named_hits == 0 && !preset.threads.is_empty() {
+            why.extend(rep.failures.first().cloned());
+        }
+        let why = (!why.is_empty()).then(|| (WhyKind::Refused, why.join("; ")));
+        let told = {
+            let mut s = self.s();
+            s.rules_view = view;
+            s.rules_refused = refused;
+            s.apply_errors = 0;
+            // once per game: the numbers change with every thread that comes and goes
+            std::mem::replace(&mut s.trouble, why.clone()).is_some_and(|t| t.0 == WhyKind::Refused)
+        };
+        if let (false, Some((_, text))) = (told, why) {
+            note_sev(format!("{}: {}", exe, text), Sev::Warn);
+        }
         self.set_status(lf!("Game: {0} · rules by name", &exe));
+        true
+    }
+
+    fn field_name(f: &str) -> &'static str {
+        match f {
+            "class" => L::t("Priority class"),
+            "io" => L::t("I/O priority"),
+            "mem" => L::t("Memory priority"),
+            "eco" => L::t("EcoQoS"),
+            "boost" => L::t("Priority boost"),
+            "affinity" => L::t("Affinity"),
+            _ => "CPU Sets",
+        }
+    }
+
+    /// The game runs but Windows does not let it be opened (FACEIT and Easy Anti-Cheat can do that for a while): the
+    /// optimizer stays on and tries again, after DENIED_TRIES passes only once a minute. False = the game has ended.
+    fn game_denied(&self, game: u32, exe: &str) -> bool {
+        let created = self.s().game_created;
+        if !self.process_alive(game, created) {
+            return !self.game_closing(&ThreadSnap::default());
+        }
+        let text = lf!("{0} cannot be opened now (an anti-cheat can refuse it). It is tried again", exe);
+        let first = {
+            let mut s = self.s();
+            s.open_fails += 1;
+            s.rules_view = Vec::new();
+            s.rules_refused.clear();
+            s.trouble = Some((WhyKind::Denied, text.clone()));
+            s.open_fails == 1
+        };
+        if first {
+            note_sev(&text, Sev::Warn);
+        }
+        self.set_status(text);
         true
     }
 
@@ -902,6 +1083,16 @@ impl AutoController {
         }
     }
 
+    /// Why a running game is not handled, or not fully: the kind and a sentence for the window. None = nothing to say.
+    pub fn why(&self) -> Option<(WhyKind, String)> {
+        let _g = self.gate.enter();
+        let s = self.s();
+        if s.state == AutoState::Armed && !s.blocked.is_empty() {
+            return Some((WhyKind::AntiCheat, s.blocked.clone()));
+        }
+        s.trouble.clone()
+    }
+
     /// The last game Auto laid out still runs (also after a revert or an error switched Auto off). Read without the
     /// lock: the error window asks it so that it never opens over a game that is still being played.
     pub fn last_game_running(&self) -> bool {
@@ -931,8 +1122,17 @@ impl AutoController {
         matches!(self.s().state, AutoState::Armed | AutoState::Active)
     }
 
-    fn set_status(&self, s: impl Into<String>) {
-        self.s().status = s.into();
+    /// The handlers (the window is woken by one) run only when the state or the text is another one.
+    fn set_status(&self, text: impl Into<String>) {
+        {
+            let mut s = self.s();
+            s.status = text.into();
+            let now = (s.state, s.status.clone());
+            if s.told == now {
+                return;
+            }
+            s.told = now;
+        }
         let hs = self.changed.read().unwrap_or_else(|e| e.into_inner()).clone();
         for h in hs {
             h();
@@ -958,7 +1158,16 @@ impl AutoController {
         }
     }
 
-    /// Restores what a crashed run left (session.json with cleanShutdown = false).
+    /// For the panic hook only: the panicking thread usually holds these locks (a pass runs under them) and never
+    /// continues, so the thread that puts everything back may take them.
+    pub fn give_up_locks(&self) {
+        self.gate.release_all();
+        self.e.give_up_lock();
+    }
+
+    /// Restores what a crashed run left (session.json with cleanShutdown = false). What a running program did not take
+    /// now stays in the session file and is tried again (see `Engine::restore_session`); the file is free to go when
+    /// `Engine::pending` is false.
     pub fn recover_crashed_session(&self, s: Option<&SessionData>) -> i32 {
         let Some(s) = s else { return 0 };
         if s.clean_shutdown {
@@ -966,6 +1175,10 @@ impl AutoController {
         }
         let n = self.e.restore_session(Some(s));
         note(lf!("Previous run did not finish: {0} values restored", n));
+        if self.e.pending() {
+            self.shared.write_session();
+            note_sev(lf!("Some values of the previous run could not be put back yet ({0}): they stay saved and are tried again", self.e.pending_text()), Sev::Warn);
+        }
         n
     }
 
@@ -981,6 +1194,7 @@ impl AutoController {
         let r = catch(|| {
             let state = self.state();
             if state == AutoState::Idle {
+                self.chosen(true);
                 self.set_state(AutoState::Armed);
                 self.s().bg_standalone = false; // from here the background belongs to Auto (BgOn is forced)
                 *lock(&self.shared.session_start) = self.now_();
@@ -990,6 +1204,9 @@ impl AutoController {
                     let mut s = self.s();
                     s.arming_start = now;
                     s.tick = 0;
+                    s.trouble = None;
+                    s.searched_at = DateTime::MIN;
+                    s.seen_game = 0;
                 }
                 note(L::t("Armed"));
                 self.set_status(L::t("Waiting for the game…"));
@@ -1000,11 +1217,27 @@ impl AutoController {
                 }
                 self.e.end_pass();
             } else if matches!(state, AutoState::Armed | AutoState::Active) {
+                self.chosen(false);
                 self.revert_all_locked(L::t("Button"));
             }
         });
         if let Err(p) = r {
             self.fault_locked(p.as_ref());
+        }
+    }
+
+    pub fn turn_off(&self) {
+        let _g = self.gate.enter();
+        if self.on() {
+            self.click();
+        }
+    }
+
+    /// Nothing when it is on already. At the program's start, when the user left the switch on, and for --auto on.
+    pub fn turn_on(&self) {
+        let _g = self.gate.enter();
+        if self.state() == AutoState::Idle {
+            self.click();
         }
     }
 
@@ -1102,7 +1335,8 @@ impl AutoController {
             self.clear_game();
         });
         self.set_state(AutoState::Idle);
-        self.set_status(L::t("Error. Everything was put back. Open the Report."));
+        self.s().trouble = Some((WhyKind::Error, lf!("Switched off after an error, everything was put back: {0}", ex_message(ex))));
+        self.set_status(L::t("Error. Everything was put back. See the Journal."));
         if let Err(p) = r {
             resume_unwind(p);
         }
@@ -1128,6 +1362,12 @@ impl AutoController {
         s.pins = false;
         s.confidence = 0.0;
         s.apply_errors = 0;
+        s.rules_view = Vec::new();
+        s.rules_refused.clear();
+        s.open_fails = 0;
+        s.trouble = None;
+        s.searched_at = DateTime::MIN;
+        s.seen_game = 0;
         s.last_thread_count = 0;
         s.baseline_p99 = 0.0;
         s.baseline_frames = 0;
@@ -1158,9 +1398,25 @@ impl AutoController {
                     self.probe.cpu_time(pid, &mut c, &mut u)
                 });
             }
-            self.in_pass(|| self.tick_locked());
-            if tick % 60 == 0 {
-                self.e.prune(None);
+            if self.waiting() {
+                self.wait_for_game();
+                if tick % 60 == 0 {
+                    self.e.prune(None);
+                }
+                return;
+            }
+            // The rules mode with a game: between two applications only the question "does it still run" is asked, no
+            // list of every process and thread is read for it.
+            let quiet = self.rules_mode() && self.state() == AutoState::Active && !self.reapply_tick() && tick % 60 != 0;
+            if quiet {
+                self.tick_locked();
+            } else {
+                self.in_pass(|| {
+                    self.tick_locked();
+                    if tick % 60 == 0 {
+                        self.e.prune(None); // from the list of this pass
+                    }
+                });
             }
         });
         if let Err(p) = r {
@@ -1168,20 +1424,62 @@ impl AutoController {
         }
     }
 
+    fn settled(&self) -> bool {
+        let s = self.s();
+        s.tick - s.fresh_tick > Self::SETTLE_TICKS
+    }
+
     fn reapply_tick(&self) -> bool {
-        // the rules mode re-applies every 2 s, so a new thread of the job pool gets its rule at once
+        // The rules mode re-applies every 2 s at first, so a new thread of the job pool gets its rule at once. A pass reads
+        // every process and every thread of the game (about 5 ms on the author's PC, measured in traces of 2026-12-11 and
+        // 13), and a game that has run for two minutes hardly starts threads: from then on it is every 10 s. A new game
+        // and any change of the settings start the two minutes again.
         // a game under Easy Anti-Cheat is opened as rarely as possible: every handle is recorded there
         let eac = Guard::is_guarded_game(&self.game_exe());
-        let ms = if eac { Self::EAC_REAPPLY_MS } else if self.rules_mode() { Self::RULES_REAPPLY_MS } else { AutoPolicy::REAPPLY_MS };
+        let denied = self.rules_mode() && self.s().open_fails >= Self::DENIED_TRIES;
+        let ms = if eac || denied { Self::EAC_REAPPLY_MS } else if self.rules_mode() { if self.settled() { Self::RULES_SETTLED_MS } else { Self::RULES_REAPPLY_MS } } else { AutoPolicy::REAPPLY_MS };
         self.s().tick % (ms / 1000).clamp(1, 1000) == 0
     }
 
     /// The rules mode: re-apply period.
     pub const RULES_REAPPLY_MS: i32 = 2000;
+    pub const RULES_SETTLED_MS: i32 = 10_000;
+    /// Seconds (ticks) after the start of a game or a change of the settings until the period is the long one.
+    pub const SETTLE_TICKS: i32 = 120;
     pub const EAC_REAPPLY_MS: i32 = 60_000;
+    /// So many passes in a row the game could not be opened: from then on once a minute.
+    const DENIED_TRIES: i32 = 5;
+    /// Waiting for a game: the processes are read every 2 s (the limit is lower: a second of the timer is not exact).
+    const SEARCH_MS: f64 = 1500.0;
+
+    /// One second of waiting in the rules mode: every 2 s the names of the running processes are read, without their
+    /// threads, and a game that is there is taken at once. Nothing else is done.
+    fn wait_for_game(&self) {
+        let now = self.now_();
+        {
+            let mut s = self.s();
+            let since = (now - s.searched_at).total_ms();
+            if s.searched_at != DateTime::MIN && (0.0..Self::SEARCH_MS).contains(&since) {
+                return;
+            }
+            s.searched_at = now;
+        }
+        self.e.begin_names_pass();
+        let target = catch(|| self.detect_by_name());
+        self.e.end_pass();
+        match target {
+            Err(p) => resume_unwind(p),
+            Ok(0) => {
+                let blocked = !self.s().blocked.is_empty();
+                self.set_status(if blocked { L::t("Anti-cheat: the game is not changed") } else { L::t("Waiting for the game…") });
+            }
+            Ok(pid) => self.in_pass(|| self.activate(pid, now)),
+        }
+    }
 
     /// The rules mode: a game is any running program of the watchlist, in front or not (an anti-cheat game or a
-    /// protected one is still refused by the gate). The first in process order wins.
+    /// protected one is still refused by the gate). The first in process order wins; of several, the first with a
+    /// window (a small starter of the same name may run beside the game).
     fn detect_by_name(&self) -> u32 {
         let procs = self.e.processes_now();
         let running = Self::running_exes(&procs);
@@ -1192,9 +1490,15 @@ impl AutoController {
             s.unrecognized = false;
             s.not_watched = String::new();
         }
+        // read once, not per process: every read is a look into the registry
+        let games = super::games::Games::list();
+        let is_game = |exe: &str| games.iter().any(|g| ci::eq(g, exe));
+        self.s().seen_game = procs.iter().find(|(pid, p)| **pid != 0 && **pid != 4 && **pid != own && is_game(&p.0)).map(|(pid, _)| *pid).unwrap_or(0);
+        Guard::retain_quiet(|pid| procs.get(&pid).is_some_and(|p| Guard::is_guarded_game(&p.0)));
+        let mut live: Vec<u32> = Vec::new();
         for (pid, p) in procs.iter() {
             // the games are the ones the rules know
-            if *pid == 0 || *pid == 4 || *pid == own || Self::bundled_rules(&p.0).is_none() {
+            if *pid == 0 || *pid == 4 || *pid == own || !is_game(&p.0) {
                 continue;
             }
             if let Some(why) = Guard::gate_game(&p.0, Some(&running), self.faceit_allowed()) {
@@ -1209,14 +1513,21 @@ impl AutoController {
             if !self.probe.cpu_time(*pid, &mut c, &mut u) {
                 continue;
             }
-            return *pid;
+            live.push(*pid);
         }
-        0
+        if live.len() > 1 {
+            let windows = self.probe.window_pids();
+            if let Some(pid) = live.iter().find(|p| windows.contains(*p)) {
+                return *pid;
+            }
+        }
+        live.first().copied().unwrap_or(0)
     }
 
     fn tick_locked(&self) {
         let now = self.now_();
-        let target = self.detect(now);
+        // the rules mode keeps its game until it ends: nothing is searched meanwhile
+        let target = if self.rules_mode() && self.state() == AutoState::Active { 0 } else { self.detect(now) };
 
         if self.state() == AutoState::Armed {
             if target != 0 {
@@ -1231,7 +1542,9 @@ impl AutoController {
                         s.candidate_since = now;
                         s.arming_start = now;
                     }
-                    self.frames.watch(target); // the frametime baseline is collected before the first change
+                    if !self.rules_mode() {
+                        self.frames.watch(target); // the frametime baseline is collected before the first change
+                    }
                     self.set_status(L::t("Detecting the game…"));
                 } else if self.rules_mode() || (now - since).total_ms() >= AutoPolicy::ENTER_STABLE_MS as f64 {
                     if (now - arming).total_ms() > (AutoPolicy::ARMING_TIMEOUT_MS + AutoPolicy::ENTER_STABLE_MS) as f64 {
@@ -1246,11 +1559,11 @@ impl AutoController {
                     let mut s = self.s();
                     s.candidate = 0;
                     if !s.blocked.is_empty() {
-                        L::t("Anti-cheat: the game is not changed, the background is muted").to_string()
+                        L::t("Anti-cheat: the game is not changed").to_string()
                     } else if !s.not_watched.is_empty() {
                         lf!("{0} is not on the watchlist: tick it on the Processes page", &s.not_watched)
                     } else if s.unrecognized {
-                        L::t("Game not recognized. Background muted.").to_string()
+                        L::t("Game not recognized").to_string()
                     } else {
                         L::t("Waiting for the game…").to_string()
                     }
@@ -1472,13 +1785,16 @@ impl AutoController {
         {
             let mut s = self.s();
             s.game = pid;
+            s.fresh_tick = s.tick;
             s.game_created = created;
             s.games.insert((pid, created));
             s.game_exe = exe.clone();
+            s.blocked = String::new(); // another game of the list may have been refused in the same search
             s.absent_since = DateTime::MIN;
         }
-        // Frametime baseline: the frames of the detection period, before any change.
-        if self.frames.available() {
+        // Frametime baseline: the frames of the detection period, before any change. Nothing reads it in the rules mode,
+        // so no frame trace runs there.
+        if !self.rules_mode() && self.frames.available() {
             let iv = self.frames.intervals(now.add_ms(-(AutoPolicy::BASELINE_MS as f64)), now);
             let mut s = self.s();
             s.baseline_frames = iv.len() as i32;
@@ -1486,6 +1802,10 @@ impl AutoController {
         }
         self.set_state(AutoState::Active);
         note(lf!("Game: {0} (PID {1})", &exe, pid));
+        let told = self.cfg().on_game.clone();
+        if let Some(f) = told {
+            f();
+        }
         self.dynamic.diag().begin(now, self.diag_reading());
         if self.timer_res() {
             self.e.timer_request();
@@ -1795,7 +2115,8 @@ impl AutoController {
     fn watchdog(&self, why: &str) -> bool {
         note_sev(lf!("Watchdog: {0}", why), Sev::Warn);
         self.revert_all_locked(&lf!("watchdog: {0}", why));
-        self.set_status(lf!("Reverted: {0}. Open the Report.", why));
+        self.s().trouble = Some((WhyKind::Error, lf!("Switched off, everything was put back: {0}", why)));
+        self.set_status(lf!("Reverted: {0}. See the Journal.", why));
         false
     }
 

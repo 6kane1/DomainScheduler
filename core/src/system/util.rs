@@ -48,6 +48,28 @@ pub fn create_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// A state file that is there but cannot be used: it is kept as it is and nothing is written over it.
+pub fn unreadable(file: &str, why: &str) -> String {
+    crate::lf!("the saved file {0} cannot be read ({1}): it was kept and nothing was changed", file, why)
+}
+
+/// Writes a JSON file of the user's own data (profiles, snapshots): through a temporary file, and a file that is there
+/// but does not parse is first kept as "<name>.bad". Err without a write when the old file cannot even be read (held by
+/// another program): the list in memory would then be an empty one.
+pub fn save_user_json(path: &Path, text: &str) -> Result<(), String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    create_parent(path).map_err(|e| e.to_string())?;
+    if path.is_file() {
+        let old = read_all_text(path).map_err(|e| unreadable(&name, &e.to_string()))?;
+        if serde_json::from_str::<serde_json::Value>(old.trim_start_matches('\u{feff}')).is_err() {
+            std::fs::copy(path, path.with_file_name(format!("{}.bad", name))).map_err(|e| unreadable(&name, &e.to_string()))?;
+        }
+    }
+    let tmp = path.with_file_name(format!("{}.tmp", name));
+    write_all_text(&tmp, text).map_err(|e| e.to_string())?;
+    move_overwrite(&tmp, path).map_err(|e| e.to_string())
+}
+
 /// `RandomNumberGenerator.GetBytes(n)` (the OS generator).
 pub fn random_bytes(n: usize) -> Vec<u8> {
     use aes_gcm::aead::rand_core::RngCore;
@@ -227,6 +249,20 @@ pub fn decode_console(b: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::base::time::Kind;
+
+    /// 2.1.1-test7: a damaged list is kept aside before the new one takes its place.
+    #[test]
+    fn a_damaged_user_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("ds-user-{}", guid_n()));
+        let p = dir.join("snapshots.json");
+        save_user_json(&p, "[1]").unwrap();
+        save_user_json(&p, "[2]").unwrap();
+        assert!(!dir.join("snapshots.json.bad").exists());
+        std::fs::write(&p, "[2, ").unwrap();
+        save_user_json(&p, "[3]").unwrap();
+        assert_eq!(("[3]".to_string(), "[2, ".to_string()), (read_all_text(&p).unwrap(), read_all_text(&dir.join("snapshots.json.bad")).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dates_like_system_text_json() {

@@ -1,3 +1,4 @@
+#include "lab_smoke.h"
 #include "widgets.h"
 
 #include <algorithm>
@@ -141,6 +142,7 @@ std::string Combo::Key() const { return sel_ >= 0 && sel_ < (int)opts_.size() ? 
 bool Combo::Draw(const char* id)
 {
 	ImGuiID gid = ImGui::GetID(id);
+	LAB_NAMED(gid, id);
 	ImRect r = Place(ImVec2(std::round(S(width)), std::round(S(height))), margin, gid);
 	ImGui::PushID(id);
 	bool open = ImGui::IsPopupOpen("##pop");

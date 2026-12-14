@@ -11,158 +11,64 @@ use crate::base::model::{IrqConfig, PciDevice};
 use crate::base::settings::Settings;
 use crate::base::time::DateTime;
 use crate::etw::rx::Rx;
-use crate::etw::{AutoDevice, AutoKind, IrqAuto};
 use crate::ffi::hardware::{self, Facts};
 use crate::ffi::{app, hub, win};
+use crate::gpu::nvml::NvmlClocks;
+use crate::gpu::undervolt::{Lines, Undervolt};
 use crate::gpu::{AmdOc, AmdState, GpuOc, GpuOcLogic, GpuProfile, GpuProfiles, GpuRange, NvClock, NvOc};
 use crate::lf;
 use crate::native::sys_exe::SysExe;
-use crate::system::Devices;
-use crate::topo::{GameMask, IrqLayout, IrqRole, IrqSlot, Masks, TopoBuilder};
+use crate::system::{deps, Devices};
+use crate::topo::{GameMask, Masks, TopoBuilder};
 use serde_json::{json, Value};
 use std::sync::Mutex;
-
-/// IrqAuto.Apply's result as the page uses it: an error (C# exception) is logged by BusyTask and gives no lines.
-pub fn apply_lines(r: Result<Vec<(String, bool)>, String>) -> Vec<(String, bool)> {
-    match r {
-        Ok(l) => l,
-        Err(e) => {
-            AppLog::add_sev(lf!("Error: {0}", e), Sev::Error);
-            Vec::new()
-        }
-    }
-}
-
-fn cut(name: &str, max: usize) -> String {
-    let u: Vec<u16> = name.encode_utf16().collect();
-    if u.len() > max {
-        String::from_utf16_lossy(&u[..max - 1]) + "…"
-    } else {
-        name.to_string()
-    }
-}
 
 // ---- devices (DevicesPage.cs) ------------------------------------------------------------------------------------
 
 struct DevPage {
-    plan: Vec<AutoDevice>,
     rows: Vec<(PciDevice, IrqConfig)>,
     pins: Vec<(String, u64)>,
 }
 
-static DEV: Mutex<DevPage> = Mutex::new(DevPage { plan: Vec::new(), rows: Vec::new(), pins: Vec::new() });
+static DEV: Mutex<DevPage> = Mutex::new(DevPage { rows: Vec::new(), pins: Vec::new() });
 
-fn role_text(r: IrqRole) -> &'static str {
-    match r {
-        IrqRole::Mouse => L::t("Mouse"),
-        IrqRole::Controller => L::t("Game controller"),
-        IrqRole::Gpu => L::t("Graphics card"),
-        IrqRole::Net => L::t("Network"),
-        IrqRole::Keyboard => L::t("Keyboard"),
+/// Writing and putting back restart the device: the graphics card or the mouse's controller would go away under a game.
+fn no_game() -> Result<(), &'static str> {
+    if deps::game_running() { Err(L::t("Not while a game runs: the change restarts the device. Close the game and select the device again.")) } else { Ok(()) }
+}
+
+/// "Put all back". {} = everything is back; {"ok": false, "error"} = refused, or not everything went back (the text says
+/// what is left; the backup keeps it and the next start tries again).
+pub fn devices_restore_now(from: &str) -> Value {
+    if let Err(e) = no_game() {
+        return json!({"ok": false, "error": e});
     }
-}
-
-fn kind_text(k: AutoKind) -> &'static str {
-    match k {
-        AutoKind::Gpu => L::t("Graphics"),
-        AutoKind::Audio => L::t("Audio"),
-        AutoKind::Net => L::t("Network"),
-        _ => L::t("USB"),
-    }
-}
-
-/// The core a device of the plan gets, as written in the registry (0 = Windows decides).
-fn want(d: &AutoDevice) -> u64 {
-    d.slot.as_ref().map(|s| s.mask).unwrap_or(0)
-}
-
-/// What the layout compares a device with on the page: (the processors now, the processors wanted). A device with
-/// a core: its processor. A device the layout leaves alone (1.17.4-test2): the pin it had before an older layout
-/// changed it, when the backup still holds one (applying puts it back); otherwise it counts as in place.
-fn now_and_want(d: &AutoDevice) -> (Option<u64>, u64) {
-    let now = Devices::read_irq(&d.id).assign;
-    let want = match want(d) {
-        0 => IrqAuto::original_affinity(&d.id).unwrap_or(now.unwrap_or(0)),
-        m => m,
-    };
-    (now, want)
-}
-
-/// One line of the confirmation: "Mouse · USB controller …: moved to processor 12: …" or "…: left alone: …".
-fn plan_line(d: &AutoDevice) -> String {
-    let role = match &d.slot {
-        Some(s) => role_text(s.role),
-        None => kind_text(d.kind),
-    };
-    let wh = match &d.slot {
-        Some(s) if !s.why.is_empty() => s.why.clone(),
-        Some(s) if s.mask != 0 => lf!("processor {0}", Masks::ranges(s.mask)),
-        _ if d.kind == AutoKind::Net && d.wifi => L::t("not touched").to_string(),
-        _ => L::t("Windows decides").to_string(),
-    };
-    let name = cut(&d.name, 48);
-    format!("{}{}:  {}", if role.is_empty() { String::new() } else { format!("{} · ", role) }, name, wh)
-}
-
-fn devices_plan() -> u64 {
-    task(|| {
-        let plan = IrqAuto::plan_now();
-        let now: Vec<(Option<u64>, u64)> = plan.iter().map(now_and_want).collect();
-        let has_backup = IrqAuto::has_backup();
-        let in_place = has_backup && IrqAuto::layout_in_place(&now);
-        let own = plan.iter().filter(|d| d.slot.as_ref().map(|s| s.mask != 0).unwrap_or(false)).count();
-        let mut lines: Vec<String> = plan.iter().map(plan_line).collect();
-        let slots: Vec<IrqSlot> = plan.iter().filter_map(|d| d.slot.clone()).collect();
-        lines.extend(IrqLayout::not_found(&slots));
-        let confirm = format!(
-            "{}\n\n{}\n\n{}",
-            L::t("The layout for these devices:"),
-            lines.join("\n"),
-            L::t("Works after a restart of Windows. Every original value is backed up; if Windows does not start, everything is undone by itself.")
-        );
-        let empty = plan.is_empty();
-        lock(&DEV).plan = plan;
-        json!({
-            "error": Value::Null, "empty": empty, "in_place": in_place,
-            "in_place_text": format!("✓  {}", lf!("The layout is in place: {0} devices have cores of their own.", own as i32)),
-            "flag_open": Flags::open("devices-write"), "has_backup": has_backup,
-            "confirm_title": L::t("Apply the layout"), "confirm_text": confirm, "lines": lines,
-        })
-    })
-}
-
-fn devices_apply_plan() -> u64 {
-    let plan = lock(&DEV).plan.clone();
-    task(move || {
-        let lines = apply_lines(IrqAuto::apply(&plan));
-        GameMask::invalidate_irq();
-        for (m, ok) in &lines {
-            did(m, if *ok { Sev::Info } else { Sev::Error });
+    let err = Devices::revert_all();
+    GameMask::invalidate_irq();
+    card_restart_note();
+    match err {
+        None => {
+            did(if from == "device" { L::t("Device policies restored from the backup") } else { L::t("Device policies restored from the backup; restart Windows") }, Sev::Info);
+            json!({})
         }
-        did(L::t("Restart Windows: the new interrupt cores start working after the restart"), Sev::Info);
-        json!({})
-    })
+        Some(e) => {
+            let text = lf!("Not everything was put back: {0}. The backup keeps what is left; it is tried again at the next start of Toolbox.", e);
+            did(&text, Sev::Error);
+            json!({"ok": false, "error": text})
+        }
+    }
+}
+
+/// An overclock profile lives in the driver: a restart of the card put it back to stock (the undervolt mode writes
+/// itself again, see `Undervolt::after_card_restart`).
+fn card_restart_note() {
+    if Devices::take_card_restarted() && !Undervolt::load().on && !Settings::get("GpuOcAppliedUtc").is_empty() {
+        did(L::t("The graphics card was restarted: its overclock values are back to stock until you apply them again"), Sev::Warn);
+    }
 }
 
 fn devices_restore(from: String) -> u64 {
-    task(move || {
-        let err = Devices::revert_all();
-        GameMask::invalidate_irq();
-        match err {
-            None => did(if from == "device" { L::t("Device policies restored from the backup") } else { L::t("Device policies restored from the backup; restart Windows") }, Sev::Info),
-            Some(e) => did(lf!("Devices: {0}", e), Sev::Error),
-        }
-        json!({})
-    })
-}
-
-fn irq_prio_text(p: Option<i32>) -> &'static str {
-    match p {
-        Some(1) => L::t("low"),
-        Some(2) => L::t("normal"),
-        Some(3) => L::t("high"),
-        _ => "",
-    }
+    task(move || devices_restore_now(&from))
 }
 
 fn devices_list() -> u64 {
@@ -177,13 +83,14 @@ fn devices_list() -> u64 {
             .iter()
             .map(|(d, c)| {
                 let a = c.assign.unwrap_or(0);
-                json!({"storage": Devices::is_storage(Some(d)), "name": d.name, "msi": c.msi, "pinned": if a != 0 { Masks::ranges(a) } else { String::new() }, "prio": irq_prio_text(c.priority), "assign": hex(a)})
+                json!({"storage": Devices::is_storage(Some(d)), "name": d.name, "msi": c.msi, "pinned": if a != 0 { Masks::ranges(a) } else { String::new() }, "assign": hex(a)})
             })
             .collect();
         let mut g = lock(&DEV);
         g.rows = list;
         g.pins = pins;
-        json!({"rows": rows})
+        // "warn": the pin of the graphics card is gone (only named; the user writes it again or not)
+        json!({"rows": rows, "warn": Devices::pin_warning().unwrap_or_default()})
     })
 }
 
@@ -201,7 +108,7 @@ fn device_facts(index: usize) -> u64 {
         let f = Devices::facts(&dev, Some(&pins));
         let topo = TopoBuilder::live();
         let others = f.others.iter().fold(0u64, |a, p| a | p.1);
-        let game = app::hub().map(|h| h.auto.game_pid() != 0).unwrap_or(false);
+        let game = deps::game_running();
         let (write, note) = if !Flags::open("devices-write") {
             (1, L::t("Writing device policies is switched off (feature flag devices-write)."))
         } else if game {
@@ -228,7 +135,6 @@ fn device_facts(index: usize) -> u64 {
             "resources": f.resources.iter().map(|r| lf!("Vector {0} · affinity {1} · group {2} · {3} · {4}", r.vector, hex(r.affinity), r.group as i32, if r.message { "MSI" } else { L::t("line") }, format!("{:?}", r.kind))).collect::<Vec<_>>(),
             "mine": hex(cfg.assign.unwrap_or(0)), "others": hex(others), "topo_ok": topo.is_some(),
             "write": write, "write_note": note, "lp_options": lp_options,
-            "prio_options": [{"key": "", "label": L::t("Priority: keep")}, {"key": "1", "label": L::t("low")}, {"key": "2", "label": L::t("normal")}, {"key": "3", "label": L::t("high")}],
         })
     })
 }
@@ -278,10 +184,9 @@ fn irq_check(index: usize) -> u64 {
 fn irq_write_all(a: &Value) -> u64 {
     let items: Vec<(usize, i32)> = a.get("items").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| Some((x.get("index")?.as_u64()? as usize, x.get("lp")?.as_i64()? as i32))).collect()).unwrap_or_default();
     let rows = lock(&DEV).rows.clone();
-    let game = app::hub().map(|h| h.auto.game_pid() != 0 || h.running_game().0 != 0).unwrap_or(false);
     task(move || {
-        if game {
-            return json!({"ok": false, "error": L::t("Not while a game runs: the change restarts the device. Close the game and select the device again.")});
+        if let Err(e) = no_game() {
+            return json!({"ok": false, "error": e});
         }
         let logical = TopoBuilder::live().map(|t| t.logical_count as i32).unwrap_or(0);
         let _ = Flags::set("devices-write", true);
@@ -306,28 +211,8 @@ fn irq_write_all(a: &Value) -> u64 {
             }
         }
         GameMask::invalidate_irq();
+        card_restart_note();
         json!({"ok": errors.is_empty(), "written": written, "skipped": skipped, "error": errors.join("; ")})
-    })
-}
-
-fn device_write(a: &Value) -> u64 {
-    let index = i(a, "index") as usize;
-    let Some((dev, cfg)) = lock(&DEV).rows.get(index).cloned() else { return 0 };
-    let mut w = IrqConfig { msi: cfg.msi, msg_limit: cfg.msg_limit, priority: cfg.priority, assign: None };
-    if let Ok(lp) = s(a, "lp").trim().parse::<i32>() {
-        w.assign = Some(1u64.wrapping_shl(lp as u32));
-    }
-    if let Ok(p) = s(a, "prio").trim().parse::<i32>() {
-        w.priority = Some(p);
-    }
-    task(move || {
-        let err = Devices::write(Some(&dev), &w);
-        GameMask::invalidate_irq();
-        match err {
-            None => did(lf!("{0}: policy written, read back, device restarted", &dev.name), Sev::Info),
-            Some(e) => did(lf!("{0}: {1}", &dev.name, e), Sev::Error),
-        }
-        json!({})
     })
 }
 
@@ -351,6 +236,18 @@ struct GpuPage {
     store: GpuProfiles,
     selected: String,
     facts: Option<Facts>,
+    /// 2.1.1-test2, the undervolt mode: why it is not offered (None: it is), on, the limit in the field, the card's
+    /// clock range (NVML).
+    uv_why: Option<String>,
+    uv_on: bool,
+    uv_limit: i32,
+    uv_clocks: Option<NvmlClocks>,
+    /// 2.1.1-test3: the V/F point interface: Ok(points) or why it is not used.
+    uv_curve: Result<usize, String>,
+    /// 2.1.1-test4: the offset the undervolt mode has in force (the slider and its "applied" mark show it).
+    uv_offset: Option<i32>,
+    /// 2.1.1-test7: the values of the mode were read back from the card (None: nothing in force, or not readable).
+    uv_on_card: Option<bool>,
 }
 
 static GPU: Mutex<Option<GpuPage>> = Mutex::new(None);
@@ -360,7 +257,16 @@ fn signed(v: i32) -> String {
 }
 
 fn mhz(v: i32) -> String {
-    format!("{} MHz", signed(v))
+    format!("{} {}", signed(v), L::t("MHz"))
+}
+
+fn mv(v: i32) -> String {
+    format!("{} {}", signed(v), L::t("mV"))
+}
+
+/// Milliwatts as watts with one decimal, in the number format of Windows like every other number of the window.
+fn watts(mw: u32, c: &Culture) -> String {
+    format!("{} {}", crate::base::fmt::num(mw as f64 / 1000.0, "0.0", c), L::t("W"))
 }
 
 impl GpuPage {
@@ -383,6 +289,13 @@ impl GpuPage {
             store: GpuProfiles::new(),
             selected: String::new(),
             facts: None,
+            uv_why: None,
+            uv_on: false,
+            uv_limit: 0,
+            uv_clocks: None,
+            uv_curve: Err(String::new()),
+            uv_offset: None,
+            uv_on_card: None,
         }
     }
     fn amd(&self) -> bool {
@@ -456,9 +369,43 @@ fn gpu_read_now() -> Value {
     p.clocks = clocks;
     p.core_range = GpuOcLogic::core_range(p.clock(0));
     p.mem_range = GpuOcLogic::mem_range(p.clock(4));
-    // The sliders start at what the driver reports now (read back, not what was asked for).
-    p.core = p.clock(0).map(|c| c.delta_khz).unwrap_or(0) / 1000;
-    p.mem = p.clock(4).map(|c| c.delta_khz).unwrap_or(0) / 1000;
+    // 2.1.1-test2: the undervolt mode (NVIDIA): on = the core slider runs 0..+500 and Apply writes offset + clock lock.
+    p.uv_on = false;
+    p.uv_offset = None;
+    p.uv_clocks = None;
+    p.uv_why = None;
+    p.uv_on_card = None;
+    let mut uv_want = None; // the mode is on but its values are not on the card: the sliders still offer them
+    if p.vendor == GpuOc::NVIDIA && p.clocks.is_some() && Flags::open("gpu-oc") {
+        let st = Undervolt::load();
+        let view = Undervolt::view(&p.vendor, &st);
+        p.uv_why = view.why;
+        if p.uv_why.is_none() {
+            p.uv_clocks = view.clocks;
+            p.uv_curve = view.curve;
+            p.uv_on_card = view.on_card;
+            p.uv_on = st.on;
+            p.uv_offset = st.in_force().filter(|_| p.uv_on_card != Some(false)).map(|(o, _)| o);
+            if p.uv_on && p.uv_offset.is_none() {
+                uv_want = st.in_force().map(|(o, _)| (o, st.in_force_mem())).or(st.confirmed.then_some((st.offset_mhz, st.mem_set.then_some(st.mem_mhz))));
+            }
+            if let Some(k) = &p.uv_clocks {
+                p.uv_limit = match st.in_force() {
+                    Some((_, lim)) => Undervolt::clamp_limit(lim, k),
+                    None => Undervolt::prefill(&st, k),
+                };
+            }
+            if p.uv_on {
+                if let Some(c) = p.clock(0) {
+                    p.core_range = Undervolt::offset_range(c);
+                }
+            }
+        }
+    }
+    // The sliders start at what the driver reports now (read back, not what was asked for). 2.1.1-test4: in undervolt
+    // mode the offset in force is the mode's own (with the curve the global offset is 0: the slider jumped back to 0).
+    p.core = p.uv_offset.or(uv_want.map(|w| w.0)).unwrap_or_else(|| p.clock(0).map(|c| c.delta_khz).unwrap_or(0) / 1000);
+    p.mem = uv_want.and_then(|w| w.1).unwrap_or_else(|| p.clock(4).map(|c| c.delta_khz).unwrap_or(0) / 1000);
     p.volt = volt.unwrap_or(0);
     p.has_volt = volt.is_some();
     // AMD: the power limit and the voltage as offsets from the driver's stock values.
@@ -485,10 +432,10 @@ fn slider(key: &str, label: &str, unit: &str, r: GpuRange, value: i32, hint: Str
     let f = if r.max > r.min { ((0.0 - r.min as f64) / (r.max - r.min) as f64).clamp(0.0, 1.0) } else { 0.0 };
     let pct = unit == "%" || unit == "±%";
     json!({"slider": {
-        "key": key, "label": label, "unit": if pct { "%" } else if unit == "mV" { "mV" } else { L::t("MHz") },
+        "key": key, "label": label, "unit": if pct { "%" } else if unit == "mV" { L::t("mV") } else { L::t("MHz") },
         "min": r.min, "max": r.max, "step": r.step, "value": value, "value_text": value_text(unit, value),
         "span": format!("{}…{}", signed(r.min), signed(r.max)), "hint": hint,
-        "lo": signed(r.min), "hi": format!("{}{}", signed(r.max), if pct { " %" } else if unit == "mV" { " mV" } else { "" }),
+        "lo": signed(r.min), "hi": if unit == "mV" { mv(r.max) } else { format!("{}{}", signed(r.max), if pct { " %" } else { "" }) },
         "zero": r.min < 0 && r.max > 0 && f > 0.08 && f < 0.92, "zero_at": f,
     }})
 }
@@ -528,7 +475,9 @@ fn gpu_view(p: &GpuPage) -> Value {
     let mut tiles = Vec::new();
     if let (Some(_), true) = (&p.clocks, flag) {
         if let Some(c) = p.clock(0) {
-            tiles.push(tile(L::t("Core"), int(((c.base_khz + c.delta_khz) / 1000) as i64, "N0", &Culture::current()), Some(L::t("MHz")), lf!("stock {0} · offset {1}", c.base_khz / 1000, signed(c.delta_khz / 1000)), false));
+            // 2.1.1-test3: the top of the (shifted) curve from the P-state table, not the clock the card runs now (the
+            // owner read 3,785 MHz there as the real clock); the real one is in the Live block.
+            tiles.push(tile(if amd { L::t("Core max") } else { L::t("Curve top") }, int(((c.base_khz + c.delta_khz) / 1000) as i64, "N0", &Culture::current()), Some(L::t("MHz")), lf!("stock {0} · offset {1}", c.base_khz / 1000, signed(c.delta_khz / 1000)), false));
         }
         if let Some(c) = p.clock(4) {
             tiles.push(tile(L::t("Memory"), int(((c.base_khz + c.delta_khz) / 1000) as i64, "N0", &Culture::current()), Some(L::t("MHz")), lf!("stock {0} · offset {1}", c.base_khz / 1000, signed(c.delta_khz / 1000)), false));
@@ -569,16 +518,31 @@ fn gpu_view(p: &GpuPage) -> Value {
         now_text = if let (true, Some(a)) = (amd, &p.amd) {
             lf!("In force now (read from the driver): core {0} · memory {1} · power limit {2} · voltage offset {3}", mhz(dc), mhz(dm),
                 if a.power.editable { format!("{} %", signed(a.power.offset())) } else { "—".into() },
-                if a.volt.editable { format!("{} mV", signed(a.volt.offset())) } else { "—".into() })
+                if a.volt.editable { mv(a.volt.offset()) } else { "—".into() })
         } else {
             lf!("In force now (read from the driver): core {0} · memory {1} · voltage boost {2}", mhz(dc), mhz(dm), if p.has_volt { format!("{} %", p.volt) } else { "—".into() })
         };
-        match c0.as_ref().filter(|c| c.editable) {
+        // 2.1.1-test4: in undervolt mode the slider is there also when only the curve can be written
+        match c0.as_ref().filter(|c| c.editable || p.uv_on) {
+            Some(c) if p.uv_on => items.push(with_applied(slider("core", L::t("Core clock offset"), "MHz", p.core_range, p.core, lf!("undervolt mode: {0}…{1} MHz · the higher the offset, the lower the voltage at the clock limit", p.core_range.min, p.core_range.max)), p.uv_offset.unwrap_or(c.delta_khz / 1000))),
             Some(c) => items.push(with_applied(slider("core", L::t("Core clock offset"), "MHz", p.core_range, p.core, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.core_range.min, p.core_range.max, p.core_range.step)), (c.delta_khz / 1000) as i32)),
             None => items.push(json!({"note": L::t("The driver does not allow changing the core clock on this card.")})),
         }
+        if p.uv_on {
+            items.push(json!({"note": L::t("In undervolt mode the core offset, the clock limit and the memory offset are written: the voltage boost stays as it is.")}));
+        }
+        // 2.1.1-test6: the memory slider stays in undervolt mode (the same range; written and confirmed with the curve)
         match c4.as_ref().filter(|c| c.editable) {
-            Some(c) => items.push(with_applied(slider("mem", L::t("Memory clock offset"), "MHz", p.mem_range, p.mem, lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz", c.base_khz / 1000, p.mem_range.min, p.mem_range.max, p.mem_range.step)), (c.delta_khz / 1000) as i32)),
+            Some(c) => {
+                let hint = lf!("stock {0} MHz · allowed {1}…{2} MHz · step {3} MHz · a higher memory clock may give no FPS gain: measure before and after", c.base_khz / 1000, p.mem_range.min, p.mem_range.max, p.mem_range.step);
+                let mut v = with_applied(slider("mem", L::t("Memory clock offset"), "MHz", p.mem_range, p.mem, hint), (c.delta_khz / 1000) as i32);
+                if let Some(o) = v.get_mut("slider").and_then(|x| x.as_object_mut()) {
+                    // shown under the slider while its value is above warn_above (the window compares as you drag)
+                    o.insert("warn_above".into(), json!(Undervolt::MEM_BIG_STEP_MHZ));
+                    o.insert("warn".into(), json!(L::t("Raise in steps of 250-500, check FPS each step: GDDR7 can lose performance before it shows artifacts.")));
+                }
+                items.push(v)
+            }
             None => items.push(json!({"note": L::t("The driver does not allow changing the memory clock on this card.")})),
         }
         if let (true, Some(a)) = (amd, &p.amd) {
@@ -592,6 +556,7 @@ fn gpu_view(p: &GpuPage) -> Value {
             } else {
                 items.push(json!({"note": L::t("This card or driver does not offer a voltage offset.")}));
             }
+        } else if p.uv_on {
         } else if p.has_volt {
             items.push(slider("volt", L::t("Voltage boost"), "%", GpuOcLogic::VOLT, p.volt, L::t("0–100% of the extra voltage the card's maker allows").to_string()));
         } else {
@@ -643,9 +608,115 @@ fn gpu_view(p: &GpuPage) -> Value {
         } else {
             L::t("The values stay in the driver when the program closes. A restart of Windows or of the driver returns the card to stock until they are applied again.")
         },
+        "uv": uv_view(p, oc),
         "profiles": profiles, "last_header": if amd { "P" } else { "U" },
         "selected": sel.as_ref().map(|x| x.name.clone()).unwrap_or_default(),
         "actions": actions,
+    })
+}
+
+/// The sentence of the undervolt block: "in force" only when it was read back from the card (2.1.1-test7).
+fn uv_state_text(st: &crate::gpu::undervolt::UvState, on_card: Option<bool>, mem: i32) -> String {
+    let last = || lf!("Last confirmed: core offset {0:+0;-0;0} MHz, clock limit {1} MHz, memory offset {2:+0;-0;0} MHz.", st.offset_mhz, st.limit_mhz, st.mem_mhz);
+    match st.in_force() {
+        Some(_) if on_card == Some(false) => L::t("NOT in force: the values are not on the card, the graphics driver was restarted or updated. Press Apply to write them again.").to_string(),
+        Some((off, lim)) if on_card.is_none() => lf!("Written by Toolbox, not read back now (the card did not answer): core offset {0:+0;-0;0} MHz, clock limit {1} MHz, memory offset {2:+0;-0;0} MHz.", off, lim, mem),
+        Some((off, lim)) if st.pending => lf!("In force: core offset {0:+0;-0;0} MHz, clock limit {1} MHz, memory offset {2:+0;-0;0} MHz. Confirmed after 2 minutes without a driver reset.", off, lim, mem),
+        Some((off, lim)) => lf!("In force and confirmed: core offset {0:+0;-0;0} MHz, clock limit {1} MHz, memory offset {2:+0;-0;0} MHz.", off, lim, mem),
+        None => match st.skipped_text() {
+            Some(why) => {
+                let t = lf!("NOT in force since {0}: {1}. The card is at stock.", fmt_g(st.skipped_utc), why);
+                if st.confirmed { format!("{} {}", t, last()) } else { t }
+            }
+            None if st.confirmed => last(),
+            None => String::new(),
+        },
+    }
+}
+
+/// The undervolt block of the window (2.1.1-test2).
+fn uv_view(p: &GpuPage, oc: i32) -> Value {
+    if oc != 3 || p.amd() {
+        return json!({"show": oc == 3, "available": false, "why": if oc == 3 { L::t("Undervolt mode is for NVIDIA cards only.") } else { "" }});
+    }
+    let st = Undervolt::load();
+    let (lo, hi) = p.uv_clocks.as_ref().map(Undervolt::limit_range).unwrap_or((0, 0));
+    // 2.1.1-test6: the memory offset is part of the values
+    let mem = st.in_force_mem().unwrap_or_else(|| p.clock(4).map(|c| c.delta_khz / 1000).unwrap_or(0));
+    let state = uv_state_text(&st, p.uv_on_card, mem);
+    let skipped = st.skipped_text().filter(|_| st.in_force().is_none());
+    let seen = if st.seen_max_mhz > 0 {
+        lf!("highest clock seen under load at stock: {0} MHz", st.seen_max_mhz)
+    } else {
+        L::t("not measured yet: enter the clock the card holds in games at stock (play with the offset at 0 and read the clock in the Live block)").to_string()
+    };
+    json!({
+        "show": true, "available": p.uv_why.is_none(), "why": p.uv_why.clone().unwrap_or_default(),
+        "on": p.uv_on, "limit": p.uv_limit, "limit_lo": lo, "limit_hi": hi, "seen_max": st.seen_max_mhz,
+        // 2.1.1-test3: shown under the field while the typed limit is above seen_max (the window compares as you type)
+        "oc_warn": L::t("Above the clock the card held under load at stock: this is an overclock, not an undervolt."),
+        "limit_hint": lf!("allowed {0}…{1} MHz · {2}", lo, hi, seen),
+        "explain": L::t("The core offset raises the whole voltage curve; the clock limit stops the card at that clock, so it reaches it at a lower voltage. The higher the offset, the lower the voltage at the limit. Raise the offset in small steps and Apply."),
+        "state": state,
+        // 2.1.1-test7: "skipped" = why the values are not on the card ("" = nothing to say); "lost" = they should be on it
+        // and are not; "can_reapply" = start "gpu_uv_reapply" writes the last confirmed values again
+        "skipped": skipped.unwrap_or_default(), "skipped_at": if st.skipped_why.is_empty() { String::new() } else { fmt_g(st.skipped_utc) },
+        "lost": p.uv_on_card == Some(false), "can_reapply": st.confirmed && (st.in_force().is_none() || p.uv_on_card == Some(false)),
+        "curve_ok": p.uv_curve.is_ok(),
+        "curve": match &p.uv_curve {
+            Ok(n) => lf!("V/F curve: {0} points read. The curve is edited point by point: +offset up to the limit, flat at the limit above it (like a curve editor); the clock lock stays as well.", *n as i32),
+            Err(e) => lf!("The V/F curve cannot be edited here ({0}): the core offset and the clock lock are used instead. The curve above the limit is not flattened; the lock still stops the card at the limit.", e),
+        },
+        "safety": L::t("A new value (core, limit and memory offset) is confirmed after 2 minutes without a driver reset. A driver reset goes back to the last confirmed value; a restart of Windows before the confirmation puts the card back to stock, the memory offset included."),
+    })
+}
+
+/// The live readout of the window (polled every second while it is open, NVIDIA only): the highest clock under load
+/// with the mode off and the core offset at 0 is remembered for the limit's prefill.
+fn gpu_live() -> Value {
+    let show = {
+        let g = lock(&GPU);
+        g.as_ref().map(|p| p.loaded && p.uv_why.is_none() && p.vendor == GpuOc::NVIDIA && p.uv_clocks.is_some()).unwrap_or(false)
+    };
+    if !show || !Flags::open("gpu-oc") {
+        return json!({"ok": false, "rev": Undervolt::rev()});
+    }
+    let Some(l) = Undervolt::live() else { return json!({"ok": false, "rev": Undervolt::rev()}) };
+    // at stock: the core offset the window last read from the driver is 0 (a profile's offset would raise the clock)
+    let at_stock = lock(&GPU).as_ref().and_then(|p| p.clock(0).map(|c| c.delta_khz == 0)).unwrap_or(false);
+    Undervolt::observe(&l, at_stock);
+    let st = Undervolt::load();
+    let lost = lock(&GPU).as_ref().is_some_and(|p| p.uv_on_card == Some(false));
+    let lock_text = match st.in_force().filter(|_| !lost) {
+        Some((_, lim)) => lf!("{0} MHz (Toolbox)", lim),
+        None => L::t("none").to_string(),
+    };
+    json!({
+        "ok": true, "rev": Undervolt::rev(),
+        "clock": if l.clock_mhz > 0 { format!("{} {}", l.clock_mhz, L::t("MHz")) } else { "—".into() },
+        "power": if l.power_mw > 0 { watts(l.power_mw, &Culture::current()) } else { "—".into() },
+        "temp": if l.temp_c > 0 { format!("{} °C", l.temp_c) } else { "—".into() },
+        "load": format!("{} %", l.util_pct),
+        "lock": lock_text,
+    })
+}
+
+fn log_lines(lines: Lines) {
+    for (l, sev) in lines {
+        did(l, sev);
+    }
+}
+
+/// The switch: on = the slider's offset and the limit written (lock first); off = the old offset back, lock removed.
+fn gpu_uv_switch(on: bool) -> u64 {
+    let (core, limit) = {
+        let mut g = lock(&GPU);
+        let p = g.get_or_insert_with(GpuPage::new);
+        (p.core, p.uv_limit)
+    };
+    task(move || {
+        log_lines(if on { Undervolt::apply(core, limit) } else { Undervolt::off() });
+        gpu_read_now()
     })
 }
 
@@ -691,6 +762,19 @@ fn gpu_set(a: &Value) -> Value {
 
 /// Writes the values, reads them back, logs what is in force and reads the page again.
 fn gpu_apply(profile: Option<String>) -> u64 {
+    // 2.1.1-test2: in undervolt mode Apply writes the core offset and the clock limit only; a profile is not applied.
+    // 2.1.1-test6: and the memory slider's offset (a memory change alone leaves the curve and the lock as they are).
+    let uv = lock(&GPU).as_ref().filter(|p| p.uv_on).map(|p| (p.core, p.uv_limit, p.clock(4).filter(|c| c.editable).map(|_| p.mem)));
+    if let Some((core, limit, mem)) = uv {
+        return task(move || {
+            if profile.is_some() {
+                did(L::t("Undervolt mode is on: switch it off before applying a profile"), Sev::Warn);
+            } else {
+                log_lines(Undervolt::apply_with_mem(core, limit, mem));
+            }
+            gpu_read_now()
+        });
+    }
     let (core, mem, volt, power, volt_mv, amd, vendor) = {
         let mut g = lock(&GPU);
         let p = g.get_or_insert_with(GpuPage::new);
@@ -719,6 +803,9 @@ fn gpu_reset() -> u64 {
     let (amd, vendor) = lock(&GPU).as_ref().map(|p| (p.amd(), p.vendor.clone())).unwrap_or((false, String::new()));
     task(move || {
         let _ = Settings::set("GpuOcAppliedUtc", "");
+        if !amd {
+            log_lines(Undervolt::put_back()); // the clock lock of the undervolt mode goes too
+        }
         let ok = if amd { AmdOc::reset(true) } else { NvOc::reset(true) };
         let err = GpuOc::error(&vendor);
         did(
@@ -750,6 +837,46 @@ fn gpu_do(name: &str, a: &Value) -> Option<Value> {
         "gpu_set" => {
             drop(g);
             return Some(gpu_set(a));
+        }
+        "gpu_uv_check" => {
+            // 2.1.1-test3: the first curve write on a card shows the planned curve and asks
+            match Undervolt::plan_question(p.core, p.uv_limit) {
+                Some(q) => json!({"ask": q, "title": L::t("Domain OS Toolbox: undervolt")}),
+                None => json!({}),
+            }
+        }
+        "gpu_uv_confirm" => {
+            drop(g);
+            Undervolt::confirm_card();
+            json!({"ok": true})
+        }
+        "gpu_uv_dump" => {
+            drop(g);
+            match Undervolt::dump() {
+                Ok(text) => {
+                    let path = crate::base::app_log::AppLog::file_path().ok().and_then(|p| p.parent().map(|d| d.join("vf-curve.txt")));
+                    match path.map(|p| (std::fs::write(&p, text.replace('\n', "\r\n")), p)) {
+                        Some((Ok(()), p)) => {
+                            did(lf!("V/F curve written to {0} (read only, nothing was changed)", p.display().to_string()), Sev::Info);
+                            let notepad = crate::native::sys::system_directory().join("notepad.exe");
+                            let _ = win::shell_open(&notepad.to_string_lossy(), Some(&format!("\"{}\"", p.display())));
+                        }
+                        Some((Err(e), _)) => did(lf!("V/F curve: {0}", e.to_string()), Sev::Warn),
+                        None => did(L::t("V/F curve: the log folder cannot be used"), Sev::Warn),
+                    }
+                }
+                Err(e) => did(lf!("V/F curve: {0}", e), Sev::Warn),
+            }
+            json!({"ok": true})
+        }
+        "gpu_uv_limit" => {
+            let v = a.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
+            // 0 / empty stays empty: nothing can be applied without a limit (2.1.1-test3)
+            p.uv_limit = match &p.uv_clocks {
+                Some(k) if v > 0 => Undervolt::clamp_limit(v, k),
+                _ => 0,
+            };
+            json!({"value": p.uv_limit})
         }
         "gpu_select" => {
             let n = s(a, "name");
@@ -963,6 +1090,7 @@ pub fn get(name: &str, _a: &Value) -> Option<Value> {
     Some(match name {
         "gpu" => gpu_get(),
         "gpu_temp" => gpu_temp(),
+        "gpu_live" => gpu_live(),
         "drivers_guide" => json!({"exists": guide_path().exists()}),
         _ => return None,
     })
@@ -982,17 +1110,19 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
 
 pub fn start(name: &str, a: &Value) -> Option<u64> {
     Some(match name {
-        "devices_plan" => devices_plan(),
-        "devices_apply_plan" => devices_apply_plan(),
         "devices_restore" => devices_restore(s(a, "from")),
         "devices_list" => devices_list(),
         "device_facts" => device_facts(i(a, "index") as usize),
-        "device_write" => device_write(a),
         "irq_check" => irq_check(i(a, "index") as usize),
         "irq_write_all" => irq_write_all(a),
         "gpu_read" => task(gpu_read_now),
         "gpu_apply" => gpu_apply(a.get("profile").and_then(|v| v.as_str()).map(str::to_string)),
         "gpu_reset" => gpu_reset(),
+        "gpu_uv_switch" => gpu_uv_switch(b(a, "on")),
+        "gpu_uv_reapply" => task(|| {
+            log_lines(Undervolt::reapply());
+            gpu_read_now()
+        }),
         "drivers" => drivers(),
         "power_list" => power_list(),
         "power_set" => power_set(a),
@@ -1014,5 +1144,68 @@ mod irq_text_tests {
         ms[5] = 0.001;
         let t = irq_share_text(&ms);
         assert!(t.starts_with("87%") && t.contains("14") && t.contains("13%") && !t.contains(" 5"), "{}", t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::hooks::static_hooks;
+    use crate::base::settings::MemorySettingsBackend;
+    use crate::base::state_dir::STORE_DIR_HOOK;
+    use crate::gpu::undervolt::UvState;
+    use std::sync::Arc;
+
+    /// 2.1.1-test7: "Put all back" is refused while a game runs, and a failed undo never says that everything is back.
+    #[test]
+    fn put_all_back_is_refused_in_a_game_and_names_a_failure() {
+        let _g = static_hooks();
+        let _b = Settings::scoped_backend(Arc::new(MemorySettingsBackend::new()));
+        let dir = std::env::temp_dir().join(format!("ds-hw-{}", crate::system::util::guid_n()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        STORE_DIR_HOOK.set(Some(Arc::new(move || d2.clone())));
+        std::fs::write(dir.join(Devices::BACKUP_NAME), "{ broken").unwrap();
+        deps::GAME_RUNNING.set(Some(Arc::new(|| true)));
+        let r = devices_restore_now("layout");
+        assert!(r["ok"] == json!(false) && r["error"].as_str().unwrap().contains("game"), "{}", r);
+        assert!(!dir.join(crate::system::BootGuard::FILE_NAME).exists()); // nothing was tried
+        deps::GAME_RUNNING.set(Some(Arc::new(|| false)));
+        let r = devices_restore_now("layout");
+        assert!(r["ok"] == json!(false) && r["error"].as_str().unwrap().contains(Devices::BACKUP_NAME), "{}", r);
+        std::fs::remove_file(dir.join(Devices::BACKUP_NAME)).unwrap();
+        assert_eq!(json!({}), devices_restore_now("layout")); // the window's "everything is put back"
+        deps::GAME_RUNNING.set(None);
+        STORE_DIR_HOOK.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.1.1-test7: the undervolt block says "in force" only when the card says so, and why when it does not.
+    #[test]
+    fn the_undervolt_state_follows_the_card() {
+        let mut s = UvState { on: true, confirmed: true, offset_mhz: 250, limit_mhz: 2900, ..Default::default() };
+        assert!(uv_state_text(&s, Some(true), 0).starts_with("In force and confirmed"));
+        assert!(uv_state_text(&s, Some(false), 0).starts_with("NOT in force"));
+        assert!(uv_state_text(&s, None, 0).contains("not read back"));
+        s.not_in_force = true;
+        s.skipped_why = "start".into();
+        s.skipped_info = "driver code -1".into();
+        let t = uv_state_text(&s, None, 0);
+        assert!(t.starts_with("NOT in force since") && t.contains("driver code -1") && t.contains("Last confirmed"), "{}", t);
+        s = UvState { confirmed: true, offset_mhz: 250, limit_mhz: 2900, ..Default::default() };
+        assert!(uv_state_text(&s, None, 0).starts_with("Last confirmed"));
+        assert_eq!("", uv_state_text(&UvState::default(), None, 0));
+    }
+
+    /// The live power in the number format of Windows, the units translated (they were fixed English text).
+    #[test]
+    fn units_and_decimals_are_those_of_the_window() {
+        let mut ru = Culture::invariant();
+        ru.decimal = ",".into();
+        assert!(watts(93_840, &ru).starts_with("93,8 "));
+        assert_eq!("93.8 W", watts(93_840, &Culture::invariant()));
+        for k in ["MHz", "W", "mV"] {
+            assert!(crate::base::l::resource("ru").unwrap().map.contains_key(k), "{}", k);
+        }
     }
 }

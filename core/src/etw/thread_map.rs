@@ -498,10 +498,10 @@ impl ThreadMapTrace {
         lock(&self.inner.feed).flush(&mut sink);
     }
 
-    /// Events lost by the session so far (0 for the demo or when it is not running).
+    /// Events lost by the session so far (0 for the demo, when it is not running or when Windows does not say).
     pub fn lost(&self) -> u32 {
         if self.running() && !self.demo() {
-            raw::lost(NAME)
+            raw::lost(NAME).unwrap_or(0)
         } else {
             0
         }

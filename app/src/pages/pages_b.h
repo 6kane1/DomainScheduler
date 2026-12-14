@@ -190,6 +190,9 @@ inline bool WrapButton(WrapRow& w, std::string_view label, const ui::ButtonStyle
 /// MessageBox.Show(text, title, YesNo, Warning, default No): true for Yes.
 inline bool AskYesNo(const std::string& text, const std::string& title)
 {
+#ifdef DOS_UI_SHOT
+	return true;   // nobody is there to answer
+#endif
 	int r = MessageBoxW(app::Hwnd(), ui::Wide(text).c_str(), ui::Wide(title).c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
 	return r == IDYES;
 }

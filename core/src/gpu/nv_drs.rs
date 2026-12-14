@@ -281,6 +281,7 @@ impl Backup {
     }
 }
 
+pub const BACKUP_NAME: &str = "nvidia-backup.json";
 static BACKUP_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Tests: where the backup file lives (None = the state folder).
@@ -290,13 +291,24 @@ pub fn set_backup_dir(p: Option<PathBuf>) {
 
 fn backup_path() -> Result<PathBuf, String> {
     if let Some(p) = BACKUP_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Ok(p.join("nvidia-backup.json"));
+        return Ok(p.join(BACKUP_NAME));
     }
-    Ok(crate::base::state_dir::StateDir::ensure()?.join("nvidia-backup.json"))
+    Ok(crate::base::state_dir::store_dir()?.join(BACKUP_NAME))
 }
 
+/// The backup for the window (its count and date); an unreadable one shows as none. Nothing is written on this.
 pub fn load_backup() -> Backup {
-    backup_path().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    try_load_backup().unwrap_or_default()
+}
+
+/// Err: the file is there and cannot be read: it holds the only originals, so nothing is written to the driver then.
+fn try_load_backup() -> Result<Backup, String> {
+    let p = backup_path()?;
+    if !p.is_file() {
+        return Ok(Backup::default());
+    }
+    let bad = |e: String| crate::system::util::unreadable(BACKUP_NAME, &e);
+    serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))
 }
 
 fn save_backup(b: &Backup) -> Result<(), String> {
@@ -357,7 +369,7 @@ pub fn apply(t: &Target, changes: &[(u32, Op)], now: &str) -> Result<Applied, St
     }
     with_backend(|b| {
         let before = b.read(t)?;
-        let mut bk = load_backup();
+        let mut bk = try_load_backup()?;
         if bk.count() == 0 {
             bk.when = now.to_string();
         }
@@ -371,7 +383,7 @@ pub fn apply(t: &Target, changes: &[(u32, Op)], now: &str) -> Result<Applied, St
         let unknown = b.write(t, changes)?;
         if !unknown.is_empty() {
             // nothing was written for them: they leave the backup again (only if this call put them there)
-            let mut bk = load_backup();
+            let mut bk = try_load_backup()?;
             if let Some(e) = bk.entries.get_mut(&t.key()) {
                 for id in &unknown {
                     if e.get(id) == Some(&orig_of(&before, *id)) && before.items.iter().all(|i| i.id != *id) {
@@ -406,7 +418,7 @@ pub fn apply(t: &Target, changes: &[(u32, Op)], now: &str) -> Result<Applied, St
 
 /// Puts every setting in the backup back to its original state; the backup is removed when all went back.
 pub fn restore() -> Result<usize, String> {
-    let bk = load_backup();
+    let bk = try_load_backup()?;
     if bk.count() == 0 {
         return Ok(0);
     }
@@ -1321,10 +1333,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    static SERIAL: Mutex<()> = Mutex::new(());
-
     fn setup() -> (std::sync::MutexGuard<'static, ()>, Arc<Mutex<FakeDrs>>, PathBuf) {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let g = crate::base::hooks::static_hooks(); // the factory reset tests use the same statics
         let f = Arc::new(Mutex::new(FakeDrs::new()));
         set_backend(Some(Box::new(SharedFake(f.clone()))));
         let dir = std::env::temp_dir().join(format!("dos-nvdrs-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -1370,6 +1380,17 @@ mod tests {
         assert!(!m.contains_key(&ULL));
         assert_eq!(Some(&(0x6060_0001, false)), m.get(&VSYNC));
         assert_eq!(0, load_backup().count());
+    }
+
+    /// 2.1.1-test7: a backup that cannot be read is never "no backup": the driver is not touched, the file stays.
+    #[test]
+    fn an_unreadable_backup_stops_every_write() {
+        let (_g, f, d) = setup();
+        std::fs::write(d.join(BACKUP_NAME), "{ broken").unwrap();
+        assert!(apply(&Target::Base, &[(ULL, Op::Set(1))], "t").unwrap_err().contains(BACKUP_NAME));
+        assert!(restore().is_err());
+        assert_eq!(0, f.lock().unwrap().writes);
+        assert_eq!("{ broken", std::fs::read_to_string(d.join(BACKUP_NAME)).unwrap());
     }
 
     #[test]

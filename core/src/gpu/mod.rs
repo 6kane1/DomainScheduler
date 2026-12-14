@@ -12,6 +12,12 @@
 //!   `NVIDIA`/`AMD`, `DETECT_HOOK`). The real ADL (atiadlxx.dll) is `adl_native::AdlNative`.
 //! - [`profiles`]: `GpuProfile`, `GpuCrash`, `GpuRange`, `GpuProfiles` (gpu-profiles.json: `load`, `parse`, `save`,
 //!   `to_json` = `JsonSerializer.Serialize(g, WriteIndented)`, `PATH_HOOK`), `GpuOcLogic`, `Start`.
+//! - [`undervolt`] (2.1.1-test2): `Undervolt` (the NVIDIA undervolt mode: core offset + graphics clock lock, the
+//!   pending marker gpu-undervolt.json, the start decision, the driver-reset revert, `put_back`), trait `UvDriver`
+//!   (`RealDriver` = NvOc + NVML; tests: `DRIVER_HOOK`). [`nvml`]: nvml.dll (clock lock, readings). [`tdr`]: driver
+//!   resets in the System log (Display 4101, nvlddmkm errors).
+//!   [`nv_curve`] (2.1.1-test3): the V/F curve point by point (NvAPI VF points: read, checks, flat-at-the-limit plan,
+//!   read-modify-write, dump).
 //! - `fake_adl` (tests / feature "testsupport"): `FakeAdl` (state through `f.lock()`), `FakeAdl::rx580`, `rx6800`.
 //!
 //! The C# static classes lock a reentrant monitor; here each one keeps its state in a `Mutex` that the public
@@ -24,8 +30,12 @@ pub mod amd_oc;
 #[cfg(any(test, feature = "testsupport"))]
 pub mod fake_adl;
 pub mod nv_drs;
+pub mod nv_curve;
 pub mod nv_oc;
+pub mod nvml;
 pub mod profiles;
+pub mod tdr;
+pub mod undervolt;
 
 pub use amd_oc::{AdlAdapter, AdlRange, AmdDomain, AmdOc, AmdState, GpuOc, IAdl};
 pub use nv_oc::{NvClock, NvOc};

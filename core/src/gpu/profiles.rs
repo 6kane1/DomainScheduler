@@ -358,16 +358,7 @@ impl GpuProfiles {
             Some(p) => p.to_path_buf(),
             None => Self::file_path()?,
         };
-        if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-        }
-        let mut tmp = path.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, self.to_json()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        crate::system::util::save_user_json(&path, &self.to_json())
     }
 
     /// `JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true })`.

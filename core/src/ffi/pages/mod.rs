@@ -8,6 +8,7 @@ mod hw;
 mod nvd;
 mod opt;
 mod other;
+mod transfer;
 
 pub use hw::parse_plans as hw_parse_plans;
 
@@ -215,12 +216,21 @@ pub fn undo_everything() {
                 let _ = crate::base::settings::Settings::set_bool("SysThreadsStrict", false);
                 hub2.configure();
             }
+            // 2.1.1-test2: the undervolt mode's clock lock and core offset go back too.
+            for (line, sev) in crate::gpu::undervolt::Undervolt::put_back() {
+                did(line, sev);
+            }
             let _ = crate::base::settings::Settings::set_bool("EacGames", false);
             let _ = crate::base::settings::Settings::set_bool("VanguardGames", false);
             hub2.configure();
             Ok(auto.revert_everything(L::t("Button")))
         },
-        |_| did(L::t("Everything was put back"), Sev::Info),
+        // None: it failed, the error is in the log already
+        |r| {
+            if r.is_some() {
+                did(L::t("Everything was put back"), Sev::Info);
+            }
+        },
     );
 }
 
@@ -231,13 +241,18 @@ fn unknown(name: &str) -> Value {
 }
 
 pub fn get(name: &str, a: &Value) -> Value {
-    home::get(name, a).or_else(|| opt::get(name, a)).or_else(|| hw::get(name, a)).or_else(|| other::get(name, a)).unwrap_or_else(|| unknown(name))
+    home::get(name, a).or_else(|| transfer::get(name, a)).or_else(|| opt::get(name, a)).or_else(|| hw::get(name, a)).or_else(|| other::get(name, a)).unwrap_or_else(|| unknown(name))
 }
 
 pub fn do_(name: &str, a: &Value) -> Value {
-    home::do_(name, a).or_else(|| opt::do_(name, a)).or_else(|| hw::do_(name, a)).or_else(|| other::do_(name, a)).unwrap_or_else(|| unknown(name))
+    home::do_(name, a).or_else(|| transfer::do_(name, a)).or_else(|| opt::do_(name, a)).or_else(|| hw::do_(name, a)).or_else(|| other::do_(name, a)).unwrap_or_else(|| unknown(name))
 }
 
+/// `start "get" {name, args}`: the same answer as `get`, read on a thread of its own. The window asks this way for what
+/// it shows again and again, so registry and file reads never hold up its drawing.
 pub fn start(name: &str, a: Arc<Value>) -> u64 {
+    if name == "get" {
+        return task(move || get(&s(&a, "name"), &a["args"]));
+    }
     home::start(name, &a).or_else(|| opt::start(name, &a)).or_else(|| hw::start(name, &a)).or_else(|| other::start(name, &a)).or_else(|| nvd::start(name, &a)).unwrap_or(0)
 }

@@ -222,7 +222,7 @@ impl Settings {
     }
 
     /// The built-in default of a key, or None (no default: "").
-    fn default_of(name: &str) -> Option<String> {
+    pub(crate) fn default_of(name: &str) -> Option<String> {
         let n = ci::lower(name);
         Some(match n.as_str() {
             "maskname" => Self::default_mask(),

@@ -274,6 +274,7 @@ fn settings() -> Value {
         "languages": L::available().iter().map(|c| json!({"key": c, "label": L::name_of(c)})).collect::<Vec<_>>(),
         "functions": toggles().iter().map(|(k, l, h, f)| json!({"key": k, "label": l, "hint": h, "value": Settings::get_bool_or(k, *f)})).collect::<Vec<_>>(),
         "check_updates": UpdateService::enabled(),
+        "undo_import": super::transfer::backup_exists(), "undo_import_day": super::transfer::backup_day(),
     })
 }
 
@@ -350,6 +351,22 @@ fn resync() -> u64 {
         let w: Vec<String> = h.watch().iter().map(|x| x.0.clone()).collect();
         did(lf!("Resynced: {0} presets, watchlist {1}", n as i32, w.join(", ")), Sev::Info);
         Ok(json!({"presets": n}))
+    })
+}
+
+/// What the list of tools shows beside each tool: counts and switches only, nothing that needs the Downloads folder.
+fn tool_states() -> Value {
+    use super::opt;
+    let none = json!({});
+    let of = |name: &str| opt::get(name, &none).unwrap_or(Value::Null);
+    let count = |v: &Value, k: &str| v[k].as_array().map(|l| l.len()).unwrap_or(0);
+    let (startup, reserve, log) = (of("startup"), of("reserve"), of("journal"));
+    let ticked = |v: &Value, k: &str| v["items"].as_array().into_iter().flatten().filter(|x| x[k] == json!(true)).count();
+    json!({
+        "cores": of("cores"), "programs": count(&of("program_rules"), "items"),
+        "snapshots": crate::system::snapshots::Snapshots::list().as_array().map(|l| l.len()).unwrap_or(0),
+        "startup_on": ticked(&startup, "on"), "reserve": {"now": reserve["now"], "pending": reserve["pending"]},
+        "journal": count(&log, "items"), "journal_warn": ticked(&log, "warn"),
     })
 }
 
@@ -471,7 +488,10 @@ fn measure(pid: u32, group: &str, run: i32, ct: &AtomicBool) -> Result<CheckResu
         trace.end();
         win::beep(1175, 150);
         let (waits, presents, first, last) = trace.snapshot();
-        let r = CheckStats::from(group, run, &waits, &presents, first, last, CheckTrace::ticks_per_second(), trace.lost());
+        let r = CheckStats::from(group, run, &waits, &presents, first, last, CheckTrace::ticks_per_second(), trace.lost().unwrap_or(0));
+        if trace.lost().is_none() {
+            AppLog::add_sev(L::t("Check: Windows did not say whether events were lost"), Sev::Warn);
+        }
         AppLog::add(lf!("Check {0} #{1}: {2:0} FPS, 1% low {3:0}, longest frame {4:0.00} ms, waits over 500 µs {5}", group, run, r.fps, r.low1, r.max_ms, r.over500));
         Ok(r)
     })();
@@ -702,6 +722,7 @@ pub fn get(name: &str, a: &Value) -> Option<Value> {
         "masks_preview" => masks_preview(a),
         "reservation" => reservation(),
         "settings" => settings(),
+        "tool_states" => tool_states(),
         "update" => update(),
         "check" => check(),
         "changes" => changes(),
@@ -760,10 +781,13 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
             configure();
             json!({})
         }
-        "factory_reset" => {
-            app::factory_reset();
-            json!({})
-        }
+        "factory_reset" => match app::factory_reset() {
+            Some(e) => {
+                did(&e, Sev::Warn);
+                json!({"ok": false, "error": e})
+            }
+            None => json!({"ok": true}),
+        },
         "update_check_now" => {
             check_now();
             json!({})
@@ -774,6 +798,7 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
             }
             json!({})
         }
+        "update_cancel" => json!({"ok": UpdateService::instance().map(|u| u.cancel()).unwrap_or(false)}),
         "playbook_download" => {
             if let Some(u) = UpdateService::instance() {
                 u.download_playbook();

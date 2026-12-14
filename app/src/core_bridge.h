@@ -1,5 +1,5 @@
 // C++ helpers over the core's page calls (dos_core.h): JSON arguments, parsed results, and one named function per
-// getter / command of the contract in dos_core.h, so a page calls bridge::Home() or bridge::DevicesOptimize() instead of
+// getter / command of the contract in dos_core.h, so a page calls bridge::Home() or bridge::DevicesList() instead of
 // spelling names. Owner: ffi. Results that are jobs return the id for Shell::Busy (0 = nothing was started).
 #pragma once
 #include <cstdint>
@@ -52,6 +52,10 @@ struct FmtArg {
 json::Value Get(const char* name, const Args& a = Args());
 json::Value Do(const char* name, const Args& a = Args());
 uint64_t Start(const char* name, const Args& a = Args());
+/// The same answer as Get(name, a), as a job: read off the window's thread. For everything that is asked again and again.
+inline uint64_t StartGet(const char* name, const Args& a = Args()) { return Start("get", Args().Add("name", name).Raw("args", a.Json())); }
+/// Counts the commands given (Do and Start, but not StartGet): what was read before the last one may be old.
+uint64_t Edits();
 /// L.F(en, args) with .NET formatting in the current culture: Fmt("{0:0.0} ms", {12.34}).
 std::string Fmt(const char* en, std::initializer_list<FmtArg> args);
 /// v.ToString(format, CurrentCulture).
@@ -68,7 +72,6 @@ inline void OpenLink(const std::string& url) { Do("open_link", Args().Add("url",
 // ---- home
 inline json::Value Home() { return Get("home"); }
 inline json::Value HomeChart() { return Get("home_chart"); }
-inline uint64_t DevicesOptimize() { return Start("devices_optimize"); }
 inline uint64_t DevicesPutBack() { return Start("devices_put_back"); }
 
 // ---- quick, game threads
@@ -77,14 +80,11 @@ inline json::Value GameThreads() { return Get("game_threads"); }
 inline json::Value MaskToggle() { return Do("mask_toggle"); }
 
 // ---- devices
-inline uint64_t DevicesPlan() { return Start("devices_plan"); }
 inline void DevicesAllow() { Do("devices_allow"); }
-inline uint64_t DevicesApplyPlan() { return Start("devices_apply_plan"); }
 /// from: "layout" (the interrupt layout card, home) or "device" (the device panel).
 inline uint64_t DevicesRestore(const char* from) { return Start("devices_restore", Args().Add("from", from)); }
 inline uint64_t DevicesList() { return Start("devices_list"); }
 inline uint64_t DeviceFacts(int index) { return Start("device_facts", Args().Add("index", index)); }
-inline uint64_t DeviceWrite(int index, const std::string& lp, const std::string& prio) { return Start("device_write", Args().Add("index", index).Add("lp", lp).Add("prio", prio)); }
 
 // ---- the two core tools of the game (ffi/pages/opt.rs)
 inline json::Value Cores() { return Get("cores"); }
@@ -141,6 +141,16 @@ inline uint64_t GpuApply(const std::string& profile)
 	return Start("gpu_apply", a);
 }
 inline uint64_t GpuReset() { return Start("gpu_reset"); }
+// 2.1.1-test2: the NVIDIA undervolt mode (core offset + graphics clock limit)
+inline json::Value GpuLive() { return Get("gpu_live"); }
+inline uint64_t GpuUvSwitch(bool on) { return Start("gpu_uv_switch", Args().Add("on", on)); }
+inline json::Value GpuUvLimit(int mhz) { return Do("gpu_uv_limit", Args().Add("value", mhz)); }
+// 2.1.1-test3: the V/F curve (first write on a card asks with the plan; read-only dump into vf-curve.txt)
+inline json::Value GpuUvCheck() { return Do("gpu_uv_check"); }
+/// Writes the last confirmed values again (a driver restart took them off the card); answers like gpu_read.
+inline uint64_t GpuUvReapply() { return Start("gpu_uv_reapply"); }
+inline void GpuUvConfirm() { Do("gpu_uv_confirm"); }
+inline void GpuUvDump() { Do("gpu_uv_dump"); }
 inline void GpuSkippedOk() { Do("gpu_skipped_ok"); }
 inline json::Value GpuProfileSave(const std::string& name) { return Do("gpu_profile_save", Args().Add("name", name)); }
 inline json::Value GpuProfileLoad() { return Do("gpu_profile_load"); }
@@ -177,12 +187,22 @@ inline void FlagSet(const char* key, bool open) { Do("flag_set", Args().Add("key
 inline void CheckUpdates(bool v) { Do("check_updates", Args().Add("value", v)); }
 /// The native Settings button "Reload hardware and presets" (QuickPage.Resync).
 inline uint64_t Resync() { return Start("resync"); }
-inline void FactoryReset() { Do("factory_reset"); }
+/// {"ok": false, "error"} when it was refused; else Toolbox ends.
+inline json::Value FactoryReset() { return Do("factory_reset"); }
+// 2.1.1-test5: the settings file (export to Downloads, text for the clipboard, import with a preview, undo)
+inline json::Value SettingsExport() { return Do("settings_export"); }
+inline std::string SettingsText() { return Get("settings_text")["text"].Str(); }
+inline json::Value SettingsImportPreview(const std::string& file, const std::string& text) { return Do("settings_import_preview", Args().Add("file", file).Add("text", text)); }
+inline json::Value SettingsImportApply(const std::string& sectionsJson) { return Do("settings_import_apply", Args().Raw("sections", sectionsJson)); }
+/// later: "" asks when values the import changed were changed again since then, "back" / "keep" is the answer.
+inline json::Value SettingsImportUndo(const char* later) { return Do("settings_import_undo", Args().Add("later", later)); }
+inline void SettingsImportCancel() { Do("settings_import_cancel"); }
 
 // ---- updates
 inline json::Value Update() { return Get("update"); }
 inline void UpdateCheckNow() { Do("update_check_now"); }
 inline void UpdateInstall() { Do("update_install"); }
+inline void UpdateCancel() { Do("update_cancel"); }
 inline void PlaybookDownload() { Do("playbook_download"); }
 inline void PlaybookShow() { Do("playbook_show"); }
 inline void PlaybookSite() { Do("playbook_site"); }
