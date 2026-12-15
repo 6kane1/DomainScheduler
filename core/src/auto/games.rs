@@ -38,6 +38,11 @@ impl Games {
 
     /// The profile the program ships for a game; None for a game it has none for.
     pub fn factory(exe: &str) -> Option<Preset> {
+        // Valorant and Fortnite (owner 15.12.2026): Above normal, which Windows itself gives the process at start
+        // (system/ifeo.rs); Toolbox never opens these games, so the profile has no thread rules.
+        if crate::system::ifeo::GAMES.iter().any(|g| ci::eq(g, exe)) {
+            return Some(Preset { exe: exe.to_string(), class: "above".into(), io: String::new(), mem: String::new(), eco: String::new(), builtin: true, ..Default::default() });
+        }
         if !ci::eq(exe, "cs2.exe") {
             return None;
         }
@@ -165,6 +170,9 @@ impl Games {
             if p.class == "high" {
                 p.class = "normal".into(); // could be chosen before 2.0.2 and was never applied
             }
+            if p.io == "high" {
+                p.io = "normal".into(); // could be chosen up to 2.1.1; Windows refused it every time
+            }
             return p;
         }
         Self::factory(exe).unwrap_or_else(|| Self::blank(exe))
@@ -276,6 +284,10 @@ mod tests {
         hi.class = "high".into();
         Games::save(&hi).unwrap();
         assert_eq!("normal", Games::profile("cs2.exe").class);
+        // the same for the I/O priority High (offered up to 2.1.1, refused by Windows every time)
+        hi.io = "high".into();
+        Games::save(&hi).unwrap();
+        assert_eq!("normal", Games::profile("cs2.exe").io);
         // reset: the factory profile again
         Games::reset("cs2.exe").unwrap();
         assert!(!Games::is_own("cs2.exe") && Games::profile("cs2.exe").builtin);
@@ -315,9 +327,14 @@ mod tests {
     }
 
     #[test]
-    fn no_game_under_an_anti_cheat_has_a_factory_profile() {
-        for other in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", "r5apex.exe", "RustClient.exe", "eldenring.exe"] {
+    fn no_game_under_an_anti_cheat_has_factory_thread_rules() {
+        for other in ["r5apex.exe", "RustClient.exe", "eldenring.exe"] {
             assert!(Games::factory(other).is_none(), "{other}");
+        }
+        // Valorant and Fortnite (2.1.2-test6): only the class Windows gives them at start, never a thread rule
+        for g in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe"] {
+            let p = Games::factory(g).unwrap();
+            assert!(p.threads.is_empty() && p.class == "above" && p.io.is_empty() && p.mem.is_empty(), "{g}");
         }
     }
 

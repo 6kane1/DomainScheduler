@@ -950,11 +950,11 @@ ButtonResult ButtonFrame(ImGuiID id, ImVec2 contentPx, const ButtonStyle& s)
 	ImGuiContext& g = *ImGui::GetCurrentContext();
 	bool focused = s.enabled && g.NavId == id && g.NavCursorVisible;
 	// The reference's buttons: a hairline outline, 6 DIP corners, no fill (hover: the raised grey); the main one
-	// is rose with dark text.
+	// is white with dark text (rose until 2.1.2).
 	bool plain = std::string_view(s.bg) == "Panel2";
 	bool primary = std::string_view(s.bg) == "Accent";
 	bool bare = std::string_view(s.bg) == "None";
-	ImU32 fill = plain ? (hovered ? C("Pop") : C("None")) : primary ? (hovered ? Rgb(255, 211, 226) : C("Accent")) : C(s.bg);
+	ImU32 fill = plain ? (hovered ? C("Pop") : C("None")) : primary ? (hovered ? Rgb(255, 255, 255) : C("Accent")) : C(s.bg);
 	ImU32 line = primary ? fill : plain ? C(hovered ? "Edge" : "Line2") : C(s.line);
 	if (bare && hovered) fill = C("Pop");
 	if (focused) line = C("Accent");
@@ -1033,7 +1033,7 @@ bool ConfirmBtn(const char* id, std::string_view label, ButtonStyle s, std::stri
 
 void Pill(std::string_view text, bool accent, Thick margin)
 {
-	// The reference's small tag: mono capitals in a hairline box; accent = the white text with a rose square.
+	// The reference's small tag: mono capitals in a hairline box; accent = the white text with a white square.
 	const float em = 8.5f;
 	ImVec2 ts = LblSize(text, em, 0.1f);
 	float sq = accent ? S(4) + S(6) : 0;

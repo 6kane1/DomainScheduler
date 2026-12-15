@@ -375,6 +375,9 @@ pub fn current(meta: Meta) -> Data {
             if p.class == "high" {
                 p.class = "normal".into(); // stored before 2.0.2 and read as Normal (Games::profile)
             }
+            if p.io == "high" {
+                p.io = "normal".into(); // stored up to 2.1.1, the same
+            }
             p
         })
         .filter_map(|p| profile_from(&profile_json(&p)).ok())

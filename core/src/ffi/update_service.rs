@@ -269,7 +269,9 @@ impl UpdateService {
         });
     }
 
-    /// The playbook is downloaded and checked, then shown in Explorer: AME Wizard installs it.
+    /// Domain OS is downloaded and checked. 2.1.2: it is Domain OS Setup, started from the state folder (administrators
+    /// only) after the SHA-256 check; Setup shows the update and installs it with the options of last time. An old
+    /// .apbx entry is shown in Explorer for AME Wizard.
     pub fn download_playbook(self: &Arc<Self>) {
         let p = {
             let st = lock(&self.st);
@@ -288,22 +290,29 @@ impl UpdateService {
             if !me.end_download(&cancel) {
                 return;
             }
-            let r = r
-                .and_then(|data| Updater::write_new(&data, &format!("Domain-OS-{}.apbx", p.version), None).map_err(|e| e.message().to_string()));
+            let name = if p.setup { "DomainOS-Setup.exe".to_string() } else { format!("Domain-OS-{}.apbx", p.version) };
+            let r = r.and_then(|data| Updater::write_new(&data, &name, None).map_err(|e| e.message().to_string()));
             match r {
                 Ok(file) => {
                     // 1.17.3: the checked file stays in the state folder (Updates, hidden); a copy goes to the user's
                     // Downloads, where people look for it and AME Wizard can open it. Nothing in Downloads is deleted or
                     // overwritten: a name already taken by another file gets " (2)", " (3)"...
-                    let f = Self::copy_to_downloads(&file, &format!("Domain-OS-{}.apbx", p.version))
-                        .unwrap_or_else(|| file.to_string_lossy().into_owned());
+                    let f = Self::copy_to_downloads(&file, &name).unwrap_or_else(|| file.to_string_lossy().into_owned());
                     {
                         let mut st = lock(&me.st);
                         st.busy = None;
                         st.playbook_file = Some(f.clone());
                     }
                     fire();
-                    Self::show_file(&f);
+                    if p.setup {
+                        // the checked copy in the state folder, not the one in Downloads
+                        if let Err(e) = super::win::shell_open(&file.to_string_lossy(), None) {
+                            AppLog::add_sev(lf!("Update: Domain OS Setup did not start ({0})", e), Sev::Warn);
+                            Self::show_file(&f);
+                        }
+                    } else {
+                        Self::show_file(&f);
+                    }
                 }
                 Err(e) => {
                     let mut st = lock(&me.st);
@@ -432,10 +441,15 @@ impl UpdateService {
         });
         let playbook = p.as_ref().map(|p| {
             json!({
-                "title": lf!("Domain OS playbook {0} is available", &p.version),
+                "title": if p.setup { lf!("Domain OS {0} is available", &p.version) } else { lf!("Domain OS playbook {0} is available", &p.version) },
                 "notes": Self::notes(p),
+                "setup": p.setup,
                 "file": st.playbook_file,
-                "note": if st.playbook_file.is_some() {
+                "note": if p.setup && st.playbook_file.is_some() {
+                    L::t("Downloaded and checked. Domain OS Setup is open: press Update there, your options stay.")
+                } else if p.setup {
+                    L::t("Toolbox downloads Domain OS Setup, checks it and starts it. Setup installs the update with your options.")
+                } else if st.playbook_file.is_some() {
                     L::t("Downloaded and checked. Open it with AME Wizard and press Install, the same way as the first time.")
                 } else {
                     L::t("The playbook is not installed by Toolbox: download the file here (it is checked) or from the website, then install it with AME Wizard.")

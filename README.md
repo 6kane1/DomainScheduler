@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-![Domain OS Toolbox 2.1.0: the list of tools, with the thread rules of CS2 open in the detail panel](docs/media/toolbox-en.png)
+![Domain OS Toolbox 2.1.2: the list of tools, with the thread rules of CS2 open in the detail panel](docs/media/toolbox-en.png)
 
 **Website:** [6kane1.github.io/DomainOS](https://6kane1.github.io/DomainOS/) · **Guides:** [CS2 stutters](https://6kane1.github.io/DomainOS/guide-cs2-stutter.html) · [1% low and 0.1% low](https://6kane1.github.io/DomainOS/guide-1-percent-low.html) · [DPC latency](https://6kane1.github.io/DomainOS/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
 
@@ -12,8 +12,8 @@ threads by the rules of the game's profile. Everything else in it (cores, cleanu
 driver settings, Windows settings, autostart) is a separate tool that acts only when you use it. Its goal is
 **steadier frame times** — better 1% and 0.1% lows and a more even frame pacing — not a higher average FPS.
 
-Current version: **2.1.1** (14.12.2026), shipped with playbook 2.5.1. Toolbox is installed only with the Domain OS
-playbook and runs only on Domain OS: on any other Windows the window shows a lock screen and changes nothing. The exe
+Current version: **2.1.2** (15.12.2026), shipped with Domain OS 2.5.2 and Domain OS Setup 1.0.0. Toolbox is installed only with
+Domain OS Setup and runs only on Domain OS: on any other Windows the window shows a lock screen and changes nothing. The exe
 is not offered as a download of its own; the copy attached to the GitHub release is the source of Toolbox's own update.
 
 Since 1.17.0 it is a native program: the logic is a Rust library, the window is C++20 with Dear ImGui and
@@ -87,7 +87,7 @@ a profile.
 
 **Journal**: the action journal (what the program did, line by line) and **Put everything back**.
 
-![Domain OS Toolbox 2.1.0: the lower part of the list: cleanup, power plan, graphics card, NVIDIA driver, system changes, autostart](docs/media/toolbox-list-en.png)
+![Domain OS Toolbox 2.1.2: the lower part of the list: cleanup, power plan, graphics card, NVIDIA driver, system changes, autostart](docs/media/toolbox-list-en.png)
 
 System-critical processes, anti-cheat processes and games under a kernel anti-cheat are never opened or changed
 (for the exceptions see [Honest limits](#honest-limits)).
@@ -193,6 +193,17 @@ Inspector does (NVAPI DRS in `nvapi64.dll`; `core/src/gpu/nv_drs.rs`, the window
   tests use a driver in memory.
 
 ## Project status
+
+**Release 2.1.2** (15.12.2026), shipped with Domain OS 2.5.2 in Domain OS Setup 1.0.0. Test builds 2.1.2-test1 to test8, in short:
+- **The look:** dark shades with white accents; the rose accent is gone.
+- **Domain OS updates come as Domain OS Setup:** the update card downloads DomainOS-Setup.exe from the signed list,
+  checks its SHA-256 and starts it; Setup installs the update with the options of last time. An old list without a
+  Setup entry still offers the .apbx as before.
+- **VALORANT and Fortnite** start with the Above normal class by default: Windows sets it at start (Image File
+  Execution Options, PerfOptions CpuPriorityClass = 6); Toolbox never opens these processes. Factory reset and switching
+  the profile off remove only the values Toolbox wrote.
+- **Thread rules:** up and down arrows move a rule (the first rule that fits wins).
+- The core list of a rule opens upward when there is no room below.
 
 **Release 2.1.1** (14.12.2026), shipped with playbook 2.5.1. Everything of the test builds 2.1.1-test1 to test9 below, in short:
 - **NVIDIA undervolt mode** in the graphics card tool: core offset with a clock limit, or one flat point of the voltage

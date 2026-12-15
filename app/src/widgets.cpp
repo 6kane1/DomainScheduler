@@ -178,8 +178,17 @@ bool Combo::Draw(const char* id)
 	}
 	bool changed = false;
 	// The drop-down: below, 3 px down, at least as wide as the box, at most 320 high; Pop, AccentLine, radius 3, padding 3.
-	ImGui::SetNextWindowPos(ImVec2(r.Min.x, r.Max.y + S(3)));
-	ImGui::SetNextWindowSizeConstraints(ImVec2(r.GetWidth(), 0), ImVec2(FLT_MAX, S(320)));
+	// It never leaves the window (2.1.2-test1: a long list, such as the 16 processors of Preferred core, was cut by the
+	// window's bottom edge): it opens upward when there is more room above, and what does not fit scrolls.
+	{
+		const float itemH = FontPx(Face::Ui, FsBody) + S(12), full = (float)opts_.size() * itemH + S(6) + 2.0f;
+		const float winH = ImGui::GetIO().DisplaySize.y, edge = S(8);
+		const float below = winH - (r.Max.y + S(3)) - edge, above = r.Min.y - S(3) - edge;
+		const bool up = full > below && above > below;
+		const float maxH = std::max(itemH * 3, std::min(S(320), up ? above : below)), h = std::min(full, maxH);
+		ImGui::SetNextWindowPos(ImVec2(r.Min.x, up ? r.Min.y - S(3) - h : r.Max.y + S(3)));
+		ImGui::SetNextWindowSizeConstraints(ImVec2(r.GetWidth(), 0), ImVec2(FLT_MAX, maxH));
+	}
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, S(3, 3));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(3));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);

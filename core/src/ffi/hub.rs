@@ -651,6 +651,10 @@ impl Hub {
     }
 
     pub fn configure(&self) {
+        // the start class of Valorant and Fortnite follows their profile and the Game threads switch (2.1.2-test6)
+        for l in crate::system::ifeo::sync() {
+            crate::base::app_log::AppLog::add(l);
+        }
         let watch: CiSet = {
             let mut s = CiSet::new();
             for w in Settings::watch() {

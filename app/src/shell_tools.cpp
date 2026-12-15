@@ -2216,7 +2216,7 @@ void Shell::DrawRules()
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float line = std::max(1.0f, std::round(ui::S(1)));
 	Sec(L::T("Rules") + "  \xC2\xB7  " + L::T("top-down"));
-	int del = -1, edit = -1, toggle = -1;
+	int del = -1, edit = -1, toggle = -1, move = -1, moveTo = -1;
 	bool prioChanged = false;
 	for (int i = 0; i < (int)s.rules.size(); i++)
 	{
@@ -2228,18 +2228,32 @@ void Shell::DrawRules()
 		float op = rule.enabled ? 1.0f : 0.45f;
 		float xIcons = r.Max.x - ui::S(52);
 		float xSel = xIcons - ui::S(8) - ui::S(112);
-		float nameW = xSel - r.Min.x - ui::S(8);
+		// 2.1.2-test1: up / down arrows on the left change the order (the first rule that fits wins)
+		const float x0 = r.Min.x + ui::S(22);
+		float nameW = xSel - x0 - ui::S(8);
+		for (int d = -1; d <= 1; d += 2)
+		{
+			const int to = i + d;
+			if (to < 0 || to >= (int)s.rules.size()) continue;
+			ImRect ar(ImVec2(r.Min.x, r.Min.y + ui::S(d < 0 ? 7 : 30)), ImVec2(r.Min.x + ui::S(16), r.Min.y + ui::S(d < 0 ? 27 : 50)));
+			bool hov = false;
+			if (Hit(d < 0 ? "##up" : "##down", ar, &hov)) { move = i; moveTo = to; }
+			ImVec2 c = ar.GetCenter();
+			float a = ui::S(4.5f);
+			if (d < 0) dl->AddTriangleFilled(ImVec2(c.x - a, c.y + a * 0.6f), ImVec2(c.x + a, c.y + a * 0.6f), ImVec2(c.x, c.y - a * 0.6f), ui::C(hov ? "Strong" : "Dim"));
+			else dl->AddTriangleFilled(ImVec2(c.x - a, c.y - a * 0.6f), ImVec2(c.x + a, c.y - a * 0.6f), ImVec2(c.x, c.y + a * 0.6f), ui::C(hov ? "Strong" : "Dim"));
+		}
 		// the name with the "by" tag, the pattern below
 		std::string by = rule.match == "module" ? L::T("Module") : L::T("Name");
 		ImVec2 bs = ui::LblSize(by, 8, 0.1f);
 		float tagW = bs.x + ui::S(8);
 		float tw = std::max(0.0f, nameW - tagW - ui::S(8));
-		ImRect nr = ui::TextFit(dl, ImVec2(r.Min.x, r.Min.y + ui::S(10)), ui::Face::Ui, ui::Weight::Medium, 12, ui::C("Strong", op), rule.shown, tw, ImGui::GetID("##n"));
-		float tx = std::min(nr.Max.x, r.Min.x + tw) + ui::S(8);
+		ImRect nr = ui::TextFit(dl, ImVec2(x0, r.Min.y + ui::S(10)), ui::Face::Ui, ui::Weight::Medium, 12, ui::C("Strong", op), rule.shown, tw, ImGui::GetID("##n"));
+		float tx = std::min(nr.Max.x, x0 + tw) + ui::S(8);
 		ImRect tr(ImVec2(std::round(tx), std::round(r.Min.y + ui::S(11))), ImVec2(std::round(tx + tagW), std::round(r.Min.y + ui::S(11) + bs.y + ui::S(4))));
 		ui::DrawBorder(dl, tr, 0, ui::C("Line2"), 1, 2);
 		ui::LblAt(dl, ImVec2(tr.Min.x + ui::S(4), tr.GetCenter().y - bs.y / 2), by, ui::C("Dim", op), 8, 0.1f);
-		ui::TextFit(dl, ImVec2(r.Min.x, r.Min.y + ui::S(30)), ui::Face::Mono, ui::Weight::Normal, 10, ui::C("Dim", op), rule.pattern, nameW, ImGui::GetID("##p"));
+		ui::TextFit(dl, ImVec2(x0, r.Min.y + ui::S(30)), ui::Face::Mono, ui::Weight::Normal, 10, ui::C("Dim", op), rule.pattern, nameW, ImGui::GetID("##p"));
 		// the priority and what it found
 		if ((size_t)i < s.cPrio.size())
 		{
@@ -2259,15 +2273,21 @@ void Shell::DrawRules()
 		if (k == 1) edit = i;
 		if (k == 2) del = i;
 		// a click on the name switches the rule on and off
-		if (Hit("##tog", ImRect(r.Min, ImVec2(xSel - ui::S(8), r.Max.y)))) toggle = i;
+		if (Hit("##tog", ImRect(ImVec2(x0, r.Min.y), ImVec2(xSel - ui::S(8), r.Max.y)))) toggle = i;
 		dl->AddRectFilled(ImVec2(r.Min.x, r.Max.y - line), r.Max, ui::C("Hair"));
 		ImGui::SetCursorScreenPos(after);
 		ImGui::PopID();
 	}
 	if (s.rules.empty()) ui::Text(L::T("No rules yet: the game's threads keep their own priorities."), 12, "Dim", false, true);
-	NoteBox(L::T("The first rule that fits wins. New threads are picked up every 2 seconds. A click on a rule's name switches it off and on."));
+	NoteBox(L::T("The first rule that fits wins. New threads are picked up every 2 seconds. A click on a rule's name switches it off and on; the arrows on the left move it up and down."));
 	if (!s.err.empty() && s.edit == -2) ui::Text(s.err, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
 	if (prioChanged) SaveProfile(s);
+	if (move >= 0 && moveTo >= 0 && move < (int)s.rules.size() && moveTo < (int)s.rules.size())
+	{
+		std::swap(s.rules[(size_t)move], s.rules[(size_t)moveTo]);
+		if (move < (int)s.cPrio.size() && moveTo < (int)s.cPrio.size()) std::swap(s.cPrio[(size_t)move], s.cPrio[(size_t)moveTo]);
+		SaveProfile(s);
+	}
 	if (toggle >= 0)
 	{
 		s.rules[(size_t)toggle].enabled = !s.rules[(size_t)toggle].enabled;
@@ -2867,7 +2887,8 @@ void Shell::DrawSettingsBlock(ImRect r)
 					note(s.resetErr, "Error");
 				}
 				const json::Value& p = s.updJ["playbook"];
-				head(L::T("Domain OS playbook"), false);
+				const bool viaSetup = p.IsObj() && p["setup"].Bool(false);   // 2.1.2: Domain OS comes as Domain OS Setup
+				head(viaSetup ? std::string("Domain OS") : L::T("Domain OS playbook"), false);
 				if (p.IsObj())
 				{
 					MetaRow(L::T("Available"), s.updJ["playbook_available"].Str());
@@ -2878,7 +2899,7 @@ void Shell::DrawSettingsBlock(ImRect r)
 					}
 					else
 					{
-						if (BlockBtn(L::T("Download") + "##pbdl", false, true, 12)) bridge::PlaybookDownload();
+						if (BlockBtn((viaSetup ? L::T("Download and start Setup") : L::T("Download")) + "##pbdl", false, true, 12)) bridge::PlaybookDownload();
 						if (BlockBtn(L::T("Open the website") + "##pbsite", false)) bridge::PlaybookSite();
 					}
 					note(p["note"].Str());

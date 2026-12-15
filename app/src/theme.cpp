@@ -26,7 +26,8 @@ struct Entry {
 #define ARGB_(a, r, g, b) IM_COL32(r, g, b, a)
 const Entry kPalette[] = {
 	// The owner's reference v6 (02.12.2026): near-black surfaces, hairlines of white at low opacity, zinc greys for
-	// text, the project's rose as the only accent. Names in comments are the reference's tokens.
+	// text. 15.12.2026 owner: no rose any more, dark shades with a little white: the accent keys are white.
+	// Names in comments are the reference's tokens.
 	{"Bg", RGB_(8, 8, 10)},                  // --bg
 	{"Pop", RGB_(20, 20, 23)},               // --raise
 	{"Ink", RGB_(11, 11, 12)},               // --ink (text on the accent and on white)
@@ -43,11 +44,11 @@ const Entry kPalette[] = {
 	{"Faint", RGB_(82, 82, 91)},             // --t4
 	{"Silver", RGB_(161, 161, 170)},
 	{"Steel", RGB_(139, 139, 148)},
-	{"Accent", RGB_(244, 182, 203)},         // the project's rose
-	{"AccentText", RGB_(244, 182, 203)},
-	{"AccentSoft", ARGB_(36, 244, 182, 203)},
-	{"AccentLine", ARGB_(110, 244, 182, 203)},
-	{"Bracket", ARGB_(0, 244, 182, 203)},
+	{"Accent", RGB_(236, 236, 240)},         // white (was the rose 244,182,203 until 2.1.2)
+	{"AccentText", RGB_(244, 244, 245)},
+	{"AccentSoft", ARGB_(20, 255, 255, 255)},
+	{"AccentLine", ARGB_(64, 255, 255, 255)},
+	{"Bracket", ARGB_(0, 255, 255, 255)},
 	{"On", RGB_(244, 244, 245)},
 	{"Warn", RGB_(232, 194, 122)},
 	{"WarnSoft", ARGB_(26, 232, 194, 122)},
@@ -59,7 +60,7 @@ const Entry kPalette[] = {
 	{"Irq", RGB_(232, 194, 122)},
 	{"Overlay", ARGB_(190, 0, 0, 0)},
 	{"None", ARGB_(0, 0, 0, 0)},
-	{"HazePink", ARGB_(0, 244, 182, 203)},
+	{"HazePink", ARGB_(0, 255, 255, 255)},
 	{"HazeSilver", ARGB_(0, 190, 198, 214)},
 	{"Hair", ARGB_(13, 255, 255, 255)},      // --hair  .05
 	{"Edge", RGB_(63, 63, 70)},              // --edge

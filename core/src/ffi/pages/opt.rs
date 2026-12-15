@@ -163,8 +163,10 @@ fn class_names() -> [(&'static str, &'static str); 5] {
     [("", L::t("Do not change")), ("above", "Above normal"), ("normal", "Normal"), ("below", "Below normal"), ("idle", "Idle")]
 }
 
-fn io_names() -> [(&'static str, &'static str); 5] {
-    [("", L::t("Do not change")), ("high", "High"), ("normal", "Normal"), ("low", "Low"), ("verylow", "Very low")]
+/// "High" is not offered (it was up to 2.1.1): the kernel takes an I/O priority above Normal only from a process with
+/// SeIncreaseBasePriorityPrivilege switched on (NtSetInformationProcess, read in 26300.10253), so it was refused on every PC.
+fn io_names() -> [(&'static str, &'static str); 4] {
+    [("", L::t("Do not change")), ("normal", "Normal"), ("low", "Low"), ("verylow", "Very low")]
 }
 
 fn mem_names() -> [(&'static str, &'static str); 6] {
@@ -517,6 +519,9 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
             Some(Ok(p)) => match Games::save(&p) {
                 Ok(()) => {
                     relayout();
+                    for l in crate::system::ifeo::sync() {
+                        did(l, Sev::Info);
+                    }
                     did(lf!("Profile of {0} saved: {1} thread rules", &p.exe, p.threads.len()), Sev::Info);
                     json!({"ok": true})
                 }
@@ -633,6 +638,9 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
             let exe = s(a, "exe");
             let _ = Games::reset(&exe);
             relayout();
+            for l in crate::system::ifeo::sync() {
+                did(l, Sev::Info);
+            }
             did(lf!("Profile of {0}: back to the factory one", &exe), Sev::Info);
             json!({})
         }
@@ -691,7 +699,7 @@ mod tests {
         other["exe"] = json!("explorer.exe");
         assert!(profile_of(&other).is_err());
         // values outside the lists: a realtime class, an unknown priority, a core out of range, an unknown "which"
-        for (field, bad) in [("class", "realtime"), ("class", "high"), ("io", "critical"), ("mem", "huge"), ("eco", "maybe"), ("boost", "yes")] {
+        for (field, bad) in [("class", "realtime"), ("class", "high"), ("io", "high"), ("io", "critical"), ("mem", "huge"), ("eco", "maybe"), ("boost", "yes")] {
             let mut v = ok.clone();
             v[field] = json!(bad);
             assert!(profile_of(&v).is_err(), "{field}={bad}");

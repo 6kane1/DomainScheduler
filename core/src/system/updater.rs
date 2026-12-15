@@ -328,6 +328,8 @@ pub struct UpdateFile {
     pub notes_ru: String,
     pub sealed_: bool,
     pub token: Option<String>,
+    /// 2.1.2: the Domain OS entry is Domain OS Setup (DomainOS-Setup.exe), not the AME Wizard archive.
+    pub setup: bool,
 }
 
 impl UpdateFile {
@@ -340,6 +342,7 @@ impl UpdateFile {
             notes_en: notes_en.into(),
             notes_ru: notes_ru.into(),
             sealed_: false,
+            setup: false,
             token: None,
         }
     }
@@ -603,7 +606,9 @@ impl Updater {
         let root: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         // A feed that is not a JSON object (a number, a list ...) offers nothing; found by the fuzz tests (1.16.0).
         let Some(root) = root.as_object() else { return Ok(UpdateFeed::default()) };
-        Ok(UpdateFeed { toolbox: Self::feed_file(root, "toolbox"), playbook: Self::feed_file(root, "playbook") })
+        // 2.1.2: Domain OS is installed and updated only with Domain OS Setup; its "setup" entry carries the Domain OS
+        // version ("version") and wins over the old "playbook" (.apbx) entry.
+        Ok(UpdateFeed { toolbox: Self::feed_file(root, "toolbox"), playbook: Self::feed_file(root, "setup").or_else(|| Self::feed_file(root, "playbook")) })
     }
 
     fn feed_file(root: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<UpdateFile> {
@@ -656,6 +661,7 @@ impl Updater {
             notes_ru: s("notes_ru").unwrap_or_default(),
             sealed_: sealed_file,
             token,
+            setup: name == "setup",
         })
     }
 
@@ -1236,6 +1242,20 @@ mod tests {
     }
 
     /// UpdaterTests.InstalledPlaybookFromHistory
+    #[test]
+    fn the_setup_entry_is_the_domain_os_update() {
+        let h = "a".repeat(64);
+        let j = format!(r#"{{"playbook":{{"version":"2.5.1","url":"https://github.com/6kane1/DomainOS/releases/download/v2.5.1/Domain-OS-2.5.1.apbx","sha256":"{h}","size":5}},
+            "setup":{{"version":"2.5.2","setup_version":"1.0.0","url":"https://github.com/6kane1/DomainOS/releases/download/v2.5.2/DomainOS-Setup.exe","sha256":"{h}","size":7}}}}"#);
+        let f = Updater::parse_feed(&j).unwrap();
+        let p = f.playbook.unwrap();
+        assert!(p.setup);
+        assert_eq!(p.version, "2.5.2");
+        let old = Updater::parse_feed(&j.replace("\"setup\":", "\"other\":")).unwrap().playbook.unwrap();
+        assert!(!old.setup);
+        assert_eq!(old.version, "2.5.1");
+    }
+
     #[test]
     fn installed_playbook_from_history() {
         let p = std::env::temp_dir().join(format!("hist-{}", super::super::util::guid_n()));

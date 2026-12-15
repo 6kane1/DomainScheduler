@@ -52,6 +52,8 @@ impl Maintenance {
             log.push(lf!("Restored after a crash: {0} values", n));
         }
         let file = |name: &str| Store::dir().map(|d| d.join(name).is_file()).unwrap_or(false);
+        // the priority class Windows gives Valorant / Fortnite at start (2.1.2-test6): only what Toolbox wrote
+        log.extend(super::ifeo::reset());
         for (h, name) in [(&deps::GAME_POWER_RESTORE, deps::names::GAME_POWER), (&deps::DEFENDER_REMOVE_ALL, deps::names::DEFENDER_EXCLUSIONS)] {
             if let Some(f) = h.get() {
                 match f() {

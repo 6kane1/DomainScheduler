@@ -45,6 +45,7 @@ pub mod devices;
 pub mod event_log;
 pub mod game_find;
 pub mod http;
+pub mod ifeo;
 pub mod irq_store;
 pub mod legacy_import;
 pub mod maintenance;
