@@ -4,7 +4,7 @@
 
 ![Domain OS Toolbox 2.1.2: the list of tools, with the thread rules of CS2 open in the detail panel](docs/media/toolbox-en.png)
 
-**Website:** [6kane1.github.io/DomainOS](https://6kane1.github.io/DomainOS/) · **Guides:** [CS2 stutters](https://6kane1.github.io/DomainOS/guide-cs2-stutter.html) · [1% low and 0.1% low](https://6kane1.github.io/DomainOS/guide-1-percent-low.html) · [DPC latency](https://6kane1.github.io/DomainOS/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
+**Website:** [domainos.dev](https://domainos.dev/) · **Guides:** [CS2 stutters](https://domainos.dev/guide-cs2-stutter.html) · [1% low and 0.1% low](https://domainos.dev/guide-1-percent-low.html) · [DPC latency](https://domainos.dev/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
 
 The source of **Domain OS Toolbox** (`DomainScheduler.exe`), the user-mode program of the
 [Domain OS](https://github.com/6kane1/DomainOS) playbook. While a game runs it sets the priorities of the game's own

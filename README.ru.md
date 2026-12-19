@@ -4,7 +4,7 @@
 
 ![Domain OS Toolbox 2.1.2: список инструментов, в панели справа открыты правила потоков CS2](docs/media/toolbox-ru.png)
 
-**Сайт:** [6kane1.github.io/DomainOS](https://6kane1.github.io/DomainOS/ru/) · **Гайды:** [фризы в CS2](https://6kane1.github.io/DomainOS/ru/guide-cs2-stutter.html) · [1% low и 0.1% low](https://6kane1.github.io/DomainOS/ru/guide-1-percent-low.html) · [DPC и прерывания](https://6kane1.github.io/DomainOS/ru/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
+**Сайт:** [domainos.dev](https://domainos.dev/ru/) · **Гайды:** [фризы в CS2](https://domainos.dev/ru/guide-cs2-stutter.html) · [1% low и 0.1% low](https://domainos.dev/ru/guide-1-percent-low.html) · [DPC и прерывания](https://domainos.dev/ru/guide-dpc-latency.html) · **[Discord](https://discord.gg/wBGsV7WEpm)**
 
 Исходный код **Domain OS Toolbox** (`DomainScheduler.exe`) — программы пользовательского режима из плейбука
 [Domain OS](https://github.com/6kane1/DomainOS). Пока идёт игра, она выставляет приоритеты собственных потоков игры по
