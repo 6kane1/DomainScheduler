@@ -1,5 +1,5 @@
 Domain OS License, version 2.0
-Copyright (c) 2026 Domain OS (https://github.com/6kane1). All rights reserved.
+Copyright (c) 2026 Domain OS (https://domainos.dev). All rights reserved.
 
 This license covers the Domain OS playbook, Domain OS Toolbox (DomainScheduler), DomainSchedTest, the website and
 every other file of the Domain OS project published from 18 November 2026 on ("the software"). Version 2.0 of this
@@ -7,9 +7,9 @@ license applies from 21 November 2026 and replaces version 1 for everything publ
 
 1. WHAT YOU MAY DO
    a) Read and study the source code.
-   b) Download the official releases from the official sources (the Domain OS website, the official GitHub
-      repositories of 6kane1, the official Domain OS Discord server) and use them free of charge, for personal and
-      non-commercial purposes, on computers you own or control.
+   b) Download the official releases from the official sources (the Domain OS website https://domainos.dev, the
+      official GitHub repositories of 6kane1, the official Domain OS Discord server) and use them free of charge,
+      for personal and non-commercial purposes, on computers you own or control.
    c) Link to the official pages and talk about the project, including reviews, videos and guides, as long as you do
       not upload the software or its files there and you link to the official sources for downloading.
    d) Report problems and suggest changes through the official GitHub repositories or the Discord server. By sending
@@ -62,7 +62,7 @@ Windows is a trademark of Microsoft. Domain OS ships no part of Windows.
 --------------------------------------------------------------------------------------------------------------------
 
 Лицензия Domain OS, версия 2.0 (перевод для удобства; при расхождении действует английский текст выше)
-(c) 2026 Domain OS (https://github.com/6kane1). Все права защищены.
+(c) 2026 Domain OS (https://domainos.dev). Все права защищены.
 
 Лицензия распространяется на плейбук Domain OS, Domain OS Toolbox (DomainScheduler), DomainSchedTest, сайт и все
 остальные файлы проекта Domain OS, опубликованные начиная с 18 ноября 2026 года ("программы"). Версия 2.0 действует
@@ -70,9 +70,9 @@ Windows is a trademark of Microsoft. Domain OS ships no part of Windows.
 
 1. ЧТО МОЖНО
    а) Читать и изучать исходный код.
-   б) Скачивать официальные выпуски из официальных источников (сайт Domain OS, официальные репозитории 6kane1 на
-      GitHub, официальный Discord-сервер Domain OS) и бесплатно пользоваться ими в личных некоммерческих целях на
-      своих компьютерах.
+   б) Скачивать официальные выпуски из официальных источников (сайт Domain OS https://domainos.dev, официальные
+      репозитории 6kane1 на GitHub, официальный Discord-сервер Domain OS) и бесплатно пользоваться ими в личных
+      некоммерческих целях на своих компьютерах.
    в) Давать ссылки на официальные страницы и рассказывать о проекте: обзоры, видео, гайды, если вы не выкладываете
       туда сами программы или их файлы и даёте ссылку на официальные источники для скачивания.
    г) Сообщать о проблемах и предлагать изменения через официальные репозитории или Discord. Присылая идею или код,
