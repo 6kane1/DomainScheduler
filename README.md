@@ -13,14 +13,14 @@ It is not a separate download. [Domain OS Setup](https://github.com/6kane1/Domai
 
 ```diff
   threads by name
-+ MainThrd            Highest
-+ D3D11RenderThread   Above normal
-+ GlobPool            Above normal
++ MainThrd          Highest
++ D3D11RenderThread Above normal
++ GlobPool          Above normal
 
   threads by module
-- video64.dll         Below normal
-- embree3.dll         Lowest
-- phonon.dll          Lowest
+- video64.dll       Below normal
+- embree3.dll       Lowest
+- phonon.dll        Lowest
 ```
 
 The list is read top-down and the first rule that fits a thread wins. Rules can be edited, switched off and added. Only CS2 has a factory set of thread rules; for another game you write and measure your own.

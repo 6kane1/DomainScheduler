@@ -13,14 +13,14 @@
 
 ```diff
   потоки по имени
-+ MainThrd            Highest
-+ D3D11RenderThread   Above normal
-+ GlobPool            Above normal
++ MainThrd          Highest
++ D3D11RenderThread Above normal
++ GlobPool          Above normal
 
   потоки по модулю
-- video64.dll         Below normal
-- embree3.dll         Lowest
-- phonon.dll          Lowest
+- video64.dll       Below normal
+- embree3.dll       Lowest
+- phonon.dll        Lowest
 ```
 
 Список читается сверху вниз, срабатывает первое подошедшее правило. Правила можно менять, выключать и добавлять. Заводской набор правил потоков есть только у CS2; для другой игры их нужно написать и измерить самому.
