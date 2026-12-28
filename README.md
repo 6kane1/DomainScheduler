@@ -26,19 +26,18 @@ It is not a separate download. [Domain OS Setup](https://github.com/6kane1/Domai
 The list is read top-down and the first rule that fits a thread wins. Rules can be edited, switched off and added. Only CS2 has a factory set of thread rules; for another game you write and measure your own.
 
 <picture>
+  <source media="(max-width: 640px)" srcset="docs/media/toolbox-rules-phone-en.png">
   <img src="docs/media/toolbox-rules-en.png" alt="Domain OS Toolbox: the list of tools, the thread rules of CS2 open in the detail panel" width="100%">
 </picture>
 
 ## Tools
 
-| Section | What is in it |
-|---|---|
-| Optimization | Game threads, the game profile, thread rules |
-| Cores | Game mask (CPU Sets), process affinity, cores for single programs, interrupts, core reserve, topology. Off by default. |
-| Graphics | Clock offsets with profiles and a crash guard, NVIDIA undervolt, the 3D settings of the NVIDIA driver with a backup |
-| Cleanup | Update cache, temporary files, error reports, program and shader caches, recycle bin. By a button, never while a game runs. |
-| System | Power plan, Windows settings with a way back, autostart |
-| Profiles, journal | Toolbox settings to a file and back; the action journal; **Put everything back** |
+- **Optimization.** Game threads, the game profile, thread rules.
+- **Cores.** Game mask (CPU Sets), process affinity, cores for single programs, interrupts, core reserve, topology. Off by default.
+- **Graphics.** Clock offsets with profiles and a crash guard, NVIDIA undervolt, the 3D settings of the NVIDIA driver with a backup.
+- **Cleanup.** Update cache, temporary files, error reports, program and shader caches, recycle bin. By a button, never while a game runs.
+- **System.** Power plan, Windows settings with a way back, autostart.
+- **Profiles, journal.** Toolbox settings to a file and back; the action journal; **Put everything back**.
 
 [What each tool does and writes](docs/REFERENCE.md#what-it-does).
 
