@@ -167,6 +167,8 @@ void Kv(std::string_view k, std::string_view v);
 void Tip(std::string_view text);
 /// The window background ("Aurora": near-black with soft pink and violet glows, no grid).
 void AuroraBackground(ImDrawList* dl, ImRect r);
+/// The colour line of the site: a strip of the whole spectrum, `h` DIP high, with round ends.
+void Spectrum(ImDrawList* dl, ImVec2 pos, float widthPx, float hDip = 3.0f);
 /// The same for a rectangle that is not an ImGui item.
 void TipRect(ImRect r, std::string_view text, ImGuiID id);
 

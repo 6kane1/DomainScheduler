@@ -767,7 +767,7 @@ pub fn do_(name: &str, a: &Value) -> Option<Value> {
         "home_charts" => {
             let v = b(a, "value");
             let _ = Settings::set_bool("HomeCharts", v);
-            did(on_off(L::t("Live charts on the home screen"), v), Sev::Info);
+            did(on_off(L::t("Live charts on the start page"), v), Sev::Info);
             json!({})
         }
         "watch_set" => {

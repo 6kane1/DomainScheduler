@@ -177,6 +177,8 @@ bool Combo::Draw(const char* id)
 		}
 	}
 	bool changed = false;
+	float listW = 0;   // the width of a row of the open list
+	bool fits = true;  // the list needs no scrolling
 	// The drop-down: below, 3 px down, at least as wide as the box, at most 320 high; Pop, AccentLine, radius 3, padding 3.
 	// It never leaves the window (2.1.2-test1: a long list, such as the 16 processors of Preferred core, was cut by the
 	// window's bottom edge): it opens upward when there is more room above, and what does not fit scrolls.
@@ -186,21 +188,30 @@ bool Combo::Draw(const char* id)
 		const float below = winH - (r.Max.y + S(3)) - edge, above = r.Min.y - S(3) - edge;
 		const bool up = full > below && above > below;
 		const float maxH = std::max(itemH * 3, std::min(S(320), up ? above : below)), h = std::min(full, maxH);
-		ImGui::SetNextWindowPos(ImVec2(r.Min.x, up ? r.Min.y - S(3) - h : r.Max.y + S(3)));
-		ImGui::SetNextWindowSizeConstraints(ImVec2(r.GetWidth(), 0), ImVec2(FLT_MAX, maxH));
+		// Nor on the right (2.2.0-test4): the lists stand at the right end of their row, a list wider than its box grows to
+		// the left from the box's right end, and a text longer than the window is cut with an ellipsis.
+		fits = full <= maxH;
+		const float winW = ImGui::GetIO().DisplaySize.x, frame = S(6) + 2.0f, bar = full > maxH ? ImGui::GetStyle().ScrollbarSize : 0.0f;
+		if (ImGui::IsPopupOpen("##pop"))
+			for (const Opt& o : opts_) listW = std::max(listW, Measure(Face::Ui, Weight::Normal, FsBody, o.Label).x + S(18));
+		listW = std::min(std::max(r.GetWidth() - frame, listW), winW - 2 * edge - frame - bar);
+		const float popW = listW + frame + bar;
+		float px = r.Min.x + popW > winW - edge ? r.Max.x - popW : r.Min.x;
+		px = std::round(std::max(edge, std::min(px, winW - edge - popW)));
+		ImGui::SetNextWindowPos(ImVec2(px, up ? r.Min.y - S(3) - h : r.Max.y + S(3)));
+		ImGui::SetNextWindowSize(ImVec2(popW, std::ceil(h)));   // exact: an automatic size showed a scroll bar next to a single row
 	}
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, S(3, 3));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(3) + 1.0f, S(3) + 1.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(3));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
 	ImGui::PushStyleColor(ImGuiCol_PopupBg, C("Pop"));
 	ImGui::PushStyleColor(ImGuiCol_Border, C("AccentLine"));
-	if (ImGui::BeginPopup("##pop", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize))
+	if (ImGui::BeginPopup("##pop", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | (fits ? ImGuiWindowFlags_NoScrollbar : 0)))
 	{
 		float px = FontPx(Face::Ui, FsBody);
 		float itemH = px + S(12);
-		float maxText = 0;
-		for (const Opt& o : opts_) maxText = std::max(maxText, Measure(Face::Ui, Weight::Normal, FsBody, o.Label).x);
-		float w = std::max(r.GetWidth() - S(6) - 2.0f, maxText + S(18));
+		const float w = listW;
 		ImDrawList* pdl = ImGui::GetWindowDrawList();
 		for (size_t i = 0; i < opts_.size(); i++)
 		{
@@ -219,13 +230,13 @@ bool Combo::Draw(const char* id)
 			}
 			if (ih) hot_ = (int)i;
 			if (hot_ == (int)i) pdl->AddRectFilled(ir.Min, ir.Max, C("Sel"), S(2));
-			TextAt(pdl, ip + ImVec2(S(9), S(6)), Face::Ui, Weight::Normal, FsBody, C("Text"), opts_[i].Label);
+			TextAt(pdl, ip + ImVec2(S(9), S(6)), Face::Ui, Weight::Normal, FsBody, C("Text"), opts_[i].Label, w - S(17));
 			ImGui::PopID();
 		}
 		ImGui::EndPopup();
 	}
 	ImGui::PopStyleColor(2);
-	ImGui::PopStyleVar(3);
+	ImGui::PopStyleVar(4);
 	ImGui::PopID();
 	return changed;
 }

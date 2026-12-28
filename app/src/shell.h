@@ -95,6 +95,11 @@ private:
 	void DrawErrors(ImRect body);
 	void DrawTopTools(ImRect r, float left, float right);
 	void DrawToolDetail(ImRect r);
+	void DrawToolList(ImRect r);
+	void DrawStart(ImRect r);
+	void DrawToolPage(ImRect r);
+	float DrawToolHead(ImRect r, int id);
+	std::vector<std::pair<std::string, std::string>> SessionFacts();
 	void DrawRules();
 	void DrawSettingsBlock(ImRect r);
 	void DrawGpuWindow(ImRect r);

@@ -17,7 +17,7 @@ public:
 		{
 			pagesb::Scroll sc("##changes", area);
 			pagesb::BigTitle(L::T("System changes"));
-			pagesb::Wrap(L::T("This is the list the Domain OS playbook applies. It does not touch Defender, Secure Boot, memory integrity or anti-cheats. Each change can be switched back here."), ui::FsNote, "Dim", ui::Thick(0, 2, 0, 12));
+			pagesb::Wrap(L::T("This is the list Domain OS applies. It does not touch Defender, Secure Boot, memory integrity or anti-cheats. Each change can be switched back here."), ui::FsNote, "Dim", ui::Thick(0, 2, 0, 12));
 			{
 				ui::Row row;
 				if (ui::ConfirmBtn("allrec", L::T("Switch on all recommended"), ui::BtnStyle(200)))

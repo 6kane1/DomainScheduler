@@ -861,6 +861,9 @@ impl AutoController {
         let mut why: Vec<String> = Vec::new();
         if refused.len() > critical {
             why.push(lf!("Windows refused the priority of {0} of {1} threads", refused.len() - critical, view.len() + refused.len()));
+            if ci::eq(&exe, crate::system::ifeo::CS2) && crate::system::ifeo::cs2_faceit_class_on() {
+                why.push(lf!("FACEIT protects the threads of cs2: Windows gives cs2 the Above normal class at its next start instead"));
+            }
         }
         if critical > 0 {
             why.push(lf!("{0} threads have a rule with Time critical: Toolbox does not set it", critical));
@@ -1483,6 +1486,10 @@ impl AutoController {
     fn detect_by_name(&self) -> u32 {
         let procs = self.e.processes_now();
         let running = Self::running_exes(&procs);
+        // 2.1.3-test1: CS2 under FACEIT gets Above normal at start from Windows (FACEIT refuses thread priorities)
+        for l in crate::system::ifeo::set_faceit(Guard::faceit_running(Some(&running))) {
+            note(l);
+        }
         let own = self.probe.self_pid();
         {
             let mut s = self.s();

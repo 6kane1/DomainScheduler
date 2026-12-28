@@ -81,11 +81,12 @@ const fn k(name: &'static str, kind: Kind, label: &'static str) -> Key {
 }
 
 /// The program itself.
-pub const PROGRAM: [Key; 7] = [
+pub const PROGRAM: [Key; 8] = [
     k("Language", Kind::Lang, "Language"),
     k("CheckUpdates", Kind::Bool, "Check for updates"),
     k("LiveIrq", Kind::Bool, "Driver latency watch"),
-    k("HomeCharts", Kind::Bool, "Live charts on the home screen"),
+    k("HomeCharts", Kind::Bool, "Live charts on the start page"),
+    k("LiveLight", Kind::Bool, "Moving background"),
     k("Advanced", Kind::Bool, "Advanced layout"),
     k("ToolsFav", Kind::Ids, "Favourite tools"),
     k("ToolsRecent", Kind::Ids, "Recent tools"),
@@ -110,7 +111,7 @@ pub const CPU: [Key; 13] = [
     k("MaskDrop", Kind::Hex, "Mask: processors taken out by hand"),
     k("MaskSig", Kind::Sig, "Mask: processor signature"),
     k("IrqMode", Kind::Irq, "IRQ refinement of the mask"),
-    k("AutoMask", Kind::MaskName, "Mask of the home screen"),
+    k("AutoMask", Kind::MaskName, "Mask of the start page"),
     k("AutoNoMask", Kind::Bool, "Home screen mask off"),
     k("GameSetsOn", Kind::Bool, "Game mask"),
     k("GameSetsMask", Kind::Hex, "Game mask: processors"),

@@ -41,6 +41,8 @@
 #include "theme.h"
 #include "tray.h"
 #include "tray_panel.h"
+#include "light.h"
+#include "light_cpu.h"
 #include "ui.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -70,6 +72,11 @@ int g_frames = 0;                 // frames still to draw (ImGui settles hover /
 double g_wakeAt = 0;              // app::Now() of the earliest WakeIn, 0 = none
 LARGE_INTEGER g_freq{}, g_t0{};
 std::unique_ptr<Shell> g_shell;
+Light g_light;                    // the background of the site
+UINT g_lightW = 0, g_lightH = 0;
+float g_lightOpen = 0, g_lightDone = -1;
+double g_lightSec = 0;            // how long the light has moved: the clock of the spectrum strips
+double g_lightAt = -1;             // the last step of the moving light, -1 = it stands
 std::unique_ptr<Tray> g_tray;
 
 void CreateRtv()
@@ -110,8 +117,10 @@ bool TryDevice(D3D_DRIVER_TYPE type, bool flip)
 
 bool CreateDevice()
 {
-	// WARP first (the C# window renders in software); flip model on Windows 10+, blt model where flip is missing.
-	const D3D_DRIVER_TYPE order[] = {D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE};
+	// The graphics card first (28.12.2026): with the moving background the owner's PC measured 861 ms of a thread per
+	// second in software (WARP) and 36 on the card. WARP stays the way out where there is no usable card; the light
+	// does not move there. Flip model on Windows 10+, blt model where flip is missing.
+	const D3D_DRIVER_TYPE order[] = {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 	for (D3D_DRIVER_TYPE t : order)
 		for (bool flip : {true, false})
 			if (TryDevice(t, flip))
@@ -133,6 +142,7 @@ bool CreateDevice()
 					dxgi->Release();
 				}
 				CreateRtv();
+				if (!g_light.Init(g_dev)) core::Log("UI: the background is not available, the window stays black", core::Sev::Warn);
 				return true;
 			}
 	return false;
@@ -141,6 +151,8 @@ bool CreateDevice()
 void Cleanup()
 {
 	ReleaseRtv();
+	g_light.Free();
+	g_lightW = g_lightH = 0;
 	if (g_ctx)
 	{
 		// the flip model gives the window free only when the context lets go of the old swap chain
@@ -166,7 +178,7 @@ bool UiUp()
 		return false;
 	}
 	static bool told = false;
-	if (!g_warp && !told) core::Log("UI: software rendering (WARP) is not available, the graphics card draws the window", core::Sev::Warn);
+	if (g_warp && !told) core::Log("UI: the graphics card is not available, the window is drawn in software and its background stands still", core::Sev::Warn);
 	told = true;
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
@@ -206,6 +218,24 @@ void DeviceLost()
 	}
 }
 
+/// The light moves only in the window the user is in: not during a game, not without focus, not on battery, not when
+/// Windows' own animations are off, not with the switch in the settings off, never in software.
+bool LightLive()
+{
+	static double at = -1;
+	static bool allowed = false;
+	if (g_warp || g_locked || GetForegroundWindow() != g_hwnd || (g_shell && g_shell->GameRuns())) return false;
+	if (const double now = app::Now(); at < 0 || now - at > 1.0)
+	{
+		at = now;
+		BOOL anim = TRUE;
+		SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+		SYSTEM_POWER_STATUS ps{};
+		allowed = anim && core::SettingBool("LiveLight", true) && !(GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0);
+	}
+	return allowed;
+}
+
 void Render()
 {
 	if (!g_ui && !UiUp())
@@ -229,6 +259,31 @@ void Render()
 	const float clear[4] = {6 / 255.0f, 6 / 255.0f, 8 / 255.0f, 1.0f};   // Bg
 	g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
 	g_ctx->ClearRenderTargetView(g_rtv, clear);
+	if (g_light.Works())
+	{
+		const ImVec2 size = ImGui::GetIO().DisplaySize;
+		const UINT w = (UINT)std::max(1.0f, size.x), h = (UINT)std::max(1.0f, size.y);
+		const bool live = LightLive();
+		const double now = app::Now();
+		if (live || w != g_lightW || h != g_lightH || g_lightOpen != g_lightDone)
+		{
+			// by the clock, never by the number of frames: the mouse over the window draws more of them
+			if (live)
+			{
+				const ImVec2 m = ImGui::GetIO().MousePos;
+				const bool in = m.x >= 0 && m.y >= 0 && m.x < size.x && m.y < size.y;
+				if (g_lightAt >= 0) g_lightSec += std::min(0.1, now - g_lightAt);
+				g_light.Step(g_lightAt < 0 ? 0.0f : (float)std::min(0.1, now - g_lightAt), in ? m.x / size.x : 0.7f, in ? m.y / size.y : 0.5f, 0.27f, g_lightOpen);
+			}
+			else g_light.Still(0.27f, g_lightOpen);
+			g_light.Paint(g_ctx, w, h);
+			g_lightW = w, g_lightH = h, g_lightDone = g_lightOpen;
+		}
+		g_lightAt = live ? now : -1;
+		if (live) app::WakeIn(16);
+		g_light.Draw(g_ctx, g_rtv, w, h);
+		g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+	}
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 	if (FAILED(g_swap->Present(1, 0))) app::WakeIn(16);   // a lost device: seen at the next frame
 	// A text box keeps its caret blinking (the WPF caret blinks too).
@@ -432,6 +487,14 @@ void WakeIn(int ms)
 	if (g_wakeAt == 0 || at < g_wakeAt) g_wakeAt = at;
 }
 
+double LightSeconds() { return g_lightSec; }
+void LightOpen(float open) { g_lightOpen = open; }
+#ifdef DOS_UI_SHOT
+bool LightOn() { return true; }
+#else
+bool LightOn() { return g_light.Works(); }
+#endif
+
 #ifdef DOS_UI_SHOT
 bool OnScreen() { return true; }
 #else
@@ -617,7 +680,7 @@ static void ShotFrame()
 
 static int ShotMain()
 {
-	int w = EnvInt("DOS_SHOT_W", 1340), h = EnvInt("DOS_SHOT_H", 840);
+	int w = EnvInt("DOS_SHOT_W", 1440), h = EnvInt("DOS_SHOT_H", 900);
 	const char* scaleS = getenv("DOS_SHOT_SCALE");
 	ui::SetDpi(scaleS && *scaleS ? (float)atof(scaleS) : 1.0f);
 	w = (int)std::lround(w * ui::Dpi());
@@ -636,6 +699,7 @@ static int ShotMain()
 	if (getenv("DOS_SMOKE")) return lab::Smoke(*g_shell, ShotFrame);
 	if (const char* a = getenv("DOS_SHOT_SIMPLE")) g_shell->SetSimple(*a == '1', false);
 	if (const char* pg = getenv("DOS_SHOT_PAGE")) g_shell->Show(atoi(pg));
+	if (const char* t = getenv("DOS_SHOT_TOOL")) { g_shell->Refresh(); g_shell->OpenTool(atoi(t)); }
 	if (getenv("DOS_SHOT_AUTO")) { dos_auto_click(); }
 	int mx = -1, my = -1, cx = -1, cy = -1;
 	if (const char* m = getenv("DOS_SHOT_MOUSE")) sscanf(m, "%d,%d", &mx, &my);
@@ -668,7 +732,9 @@ static int ShotMain()
 		ImGui::Render();
 		ShotTextures(ImGui::GetDrawData());
 		fb.assign((size_t)w * h * 3, 0.0f);
-		for (size_t i = 0; i < (size_t)w * h; i++) { fb[i * 3] = 6 / 255.0f; fb[i * 3 + 1] = 6 / 255.0f; fb[i * 3 + 2] = 8 / 255.0f; }
+		if (f == frames - 1)
+			for (int y = 0; y < h; y++)
+				for (int x = 0; x < w; x++) lightcpu::At((x + .5f) / w, 1 - (y + .5f) / h, (float)w / h, 46, .27f, g_lightOpen, &fb[((size_t)y * w + x) * 3]);
 		if (f == frames - 1) ShotRaster(ImGui::GetDrawData(), fb, w, h);
 	}
 	if (const char* tr = getenv("DOS_SHOT_TRAY"))
@@ -737,11 +803,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 	wc.lpszClassName = L"DomainOSToolbox";
 	RegisterClassExW(&wc);
-	// Hidden at first; 1340 x 840 DIP (the advanced size; SetSimple sets the simple one).
-	g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Domain OS", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1340, 840, nullptr, nullptr, inst, nullptr);
+	// Hidden at first; 1440 x 900 DIP (the advanced size; SetSimple sets the simple one).
+	g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Domain OS", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900, nullptr, nullptr, inst, nullptr);
 	if (!g_hwnd) return 1;
 	ui::SetDpi(WindowScale(g_hwnd));
-	SetWindowPos(g_hwnd, nullptr, 0, 0, (int)std::lround(1340 * ui::Dpi()), (int)std::lround(840 * ui::Dpi()), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	SetWindowPos(g_hwnd, nullptr, 0, 0, (int)std::lround(1440 * ui::Dpi()), (int)std::lround(900 * ui::Dpi()), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	if ((show || g_locked) && !UiUp())
 	{
 		MessageBoxW(nullptr, L"Direct3D 11 is not available.", L"Domain OS Toolbox", MB_OK | MB_ICONERROR);
@@ -851,7 +917,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 		}
 		bool hidden = !IsWindowVisible(g_hwnd);
 		if (!hidden) g_hiddenAt = now;
-		else if (g_ui && now - g_hiddenAt > kKeepUi) UiDown();
+		else if (g_ui && (now - g_hiddenAt > kKeepUi || g_shell->GameRuns())) UiDown();   // nothing of ours on the card during a game
 		g_shell->PollJobs();
 		now = app::Now();
 		if (g_wakeAt > 0 && now >= g_wakeAt)

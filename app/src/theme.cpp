@@ -27,44 +27,45 @@ struct Entry {
 const Entry kPalette[] = {
 	// The owner's reference v6 (02.12.2026): near-black surfaces, hairlines of white at low opacity, zinc greys for
 	// text. 15.12.2026 owner: no rose any more, dark shades with a little white: the accent keys are white.
-	// Names in comments are the reference's tokens.
+	// 28.12.2026 owner: the look of domainos.dev. The window stands on the light (light.h), so panels, lines and
+	// selections are see-through; only "Pop" and "Bg" are solid. Names in comments are the reference's tokens.
 	{"Bg", RGB_(8, 8, 10)},                  // --bg
-	{"Pop", RGB_(20, 20, 23)},               // --raise
-	{"Ink", RGB_(11, 11, 12)},               // --ink (text on the accent and on white)
-	{"Panel", RGB_(16, 16, 19)},             // --panel
-	{"Panel2", RGB_(15, 15, 18)},            // --panel2
-	{"Well", RGB_(12, 12, 14)},              // --field
-	{"Line", ARGB_(18, 255, 255, 255)},      // --line  .07
-	{"Line2", ARGB_(33, 255, 255, 255)},     // --line2 .13
-	{"Hover", RGB_(15, 15, 18)},
-	{"Sel", RGB_(16, 16, 19)},
-	{"Strong", RGB_(244, 244, 245)},         // --t1
-	{"Text", RGB_(161, 161, 170)},           // --t2
-	{"Dim", RGB_(139, 139, 148)},            // --t3
-	{"Faint", RGB_(82, 82, 91)},             // --t4
-	{"Silver", RGB_(161, 161, 170)},
-	{"Steel", RGB_(139, 139, 148)},
-	{"Accent", RGB_(236, 236, 240)},         // white (was the rose 244,182,203 until 2.1.2)
-	{"AccentText", RGB_(244, 244, 245)},
+	{"Pop", RGB_(22, 22, 26)},               // --raise
+	{"Ink", RGB_(8, 8, 10)},               // --ink (text on the accent and on white)
+	{"Panel", ARGB_(128, 8, 8, 10)},             // --panel
+	{"Panel2", ARGB_(18, 255, 255, 255)},            // --panel2
+	{"Well", ARGB_(140, 8, 8, 10)},              // --field
+	{"Line", ARGB_(41, 255, 255, 255)},      // --line  .07
+	{"Line2", ARGB_(77, 255, 255, 255)},     // --line2 .13
+	{"Hover", ARGB_(18, 255, 255, 255)},
+	{"Sel", ARGB_(38, 255, 255, 255)},
+	{"Strong", RGB_(255, 255, 255)},         // --t1
+	{"Text", RGB_(220, 220, 226)},           // --t2
+	{"Dim", RGB_(198, 198, 206)},            // --t3
+	{"Faint", RGB_(165, 165, 175)},             // --t4
+	{"Silver", RGB_(220, 220, 226)},
+	{"Steel", RGB_(198, 198, 206)},
+	{"Accent", RGB_(255, 255, 255)},         // white (was the rose 244,182,203 until 2.1.2)
+	{"AccentText", RGB_(255, 255, 255)},
 	{"AccentSoft", ARGB_(20, 255, 255, 255)},
-	{"AccentLine", ARGB_(64, 255, 255, 255)},
+	{"AccentLine", ARGB_(140, 255, 255, 255)},
 	{"Bracket", ARGB_(0, 255, 255, 255)},
-	{"On", RGB_(244, 244, 245)},
+	{"On", RGB_(255, 255, 255)},
 	{"Warn", RGB_(232, 194, 122)},
 	{"WarnSoft", ARGB_(26, 232, 194, 122)},
 	{"WarnLine", ARGB_(80, 232, 194, 122)},
 	{"Error", RGB_(239, 138, 138)},
-	{"CloseHover", RGB_(122, 46, 54)},
-	{"Game", RGB_(244, 244, 245)},
+	{"CloseHover", RGB_(196, 43, 28)},
+	{"Game", RGB_(255, 255, 255)},
 	{"NonGame", ARGB_(60, 139, 139, 148)},
 	{"Irq", RGB_(232, 194, 122)},
 	{"Overlay", ARGB_(190, 0, 0, 0)},
 	{"None", ARGB_(0, 0, 0, 0)},
 	{"HazePink", ARGB_(0, 255, 255, 255)},
 	{"HazeSilver", ARGB_(0, 190, 198, 214)},
-	{"Hair", ARGB_(13, 255, 255, 255)},      // --hair  .05
-	{"Edge", RGB_(63, 63, 70)},              // --edge
-	{"T5", RGB_(39, 39, 42)},                // --t5
+	{"Hair", ARGB_(41, 255, 255, 255)},      // --hair  .05
+	{"Edge", ARGB_(150, 255, 255, 255)},              // --edge
+	{"T5", ARGB_(60, 255, 255, 255)},                // --t5
 };
 #undef RGB_
 #undef ARGB_

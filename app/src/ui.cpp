@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "spectrum.h"
 
 #include <windows.h>
 
@@ -278,8 +279,13 @@ void GridBackground(ImDrawList* dl, ImRect r, ImVec2 origin)
 
 void AuroraBackground(ImDrawList* dl, ImRect r)
 {
-	// A plain black base (owner, 02.12.2026): no glows.
-	dl->AddRectFilled(r.Min, r.Max, C("Bg"));
+	// The light of the site is drawn below ImGui (main.cpp); without it a plain black base.
+	if (!app::LightOn()) dl->AddRectFilled(r.Min, r.Max, C("Bg"));
+}
+
+void Spectrum(ImDrawList* dl, ImVec2 pos, float w, float hDip)
+{
+	spectrum::Draw(dl, ImVec2(std::round(pos.x), std::round(pos.y)), w, std::max(2.0f, std::round(S(hDip))), S(1), app::LightSeconds());
 }
 
 void Backdrop(ImDrawList* dl, ImRect r, bool pink)
@@ -664,44 +670,24 @@ void Runs(const std::vector<Run>& runs, float size, Thick margin, float maxWDip)
 
 namespace {
 /// One UTF-8 code point starting at p (the bytes it takes).
-int Utf8Len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
 }
+
+// 28.12.2026, the look of the site: no spaced mono capitals any more. A label is plain text in the UI face, a quarter
+// larger than the size asked for (the capitals of that size were as wide); its box keeps the old height, so every
+// caller's centring still holds.
+static constexpr float kLblUp = 1.25f;
 
 ImVec2 LblSize(std::string_view s, float em, float track)
 {
-	std::string up = Upper(s, false);
-	ImFont* f = Font(Face::Mono, Weight::Medium);
-	float px = FontPx(Face::Mono, em);
-	float gap = S(em) * track;
-	float w = 0;
-	int n = 0;
-	for (size_t i = 0; i < up.size();)
-	{
-		int len = std::min<int>(Utf8Len((unsigned char)up[i]), (int)(up.size() - i));
-		w += f->CalcTextSizeA(px, FLT_MAX, 0, up.data() + i, up.data() + i + len).x;
-		i += (size_t)len;
-		n++;
-	}
-	if (n > 1) w += gap * (float)(n - 1);
-	return ImVec2(w, px);
+	(void)track;
+	return ImVec2(Measure(Face::Ui, Weight::Medium, em * kLblUp, s).x, FontPx(Face::Mono, em));
 }
 
 void LblAt(ImDrawList* dl, ImVec2 pos, std::string_view s, ImU32 col, float em, float track, Weight w, float maxW)
 {
-	std::string up = Upper(s, false);
-	ImFont* f = Font(Face::Mono, w);
-	float px = FontPx(Face::Mono, em);
-	float gap = S(em) * track;
-	float x = pos.x;
-	for (size_t i = 0; i < up.size();)
-	{
-		int len = std::min<int>(Utf8Len((unsigned char)up[i]), (int)(up.size() - i));
-		float adv = f->CalcTextSizeA(px, FLT_MAX, 0, up.data() + i, up.data() + i + len).x;
-		if (maxW > 0 && x + adv > pos.x + maxW) break;   // cut at the box (labels are short; no ellipsis)
-		dl->AddText(f, px, ImVec2(std::round(x), std::round(pos.y)), col, up.data() + i, up.data() + i + len);
-		x += adv + gap;
-		i += (size_t)len;
-	}
+	(void)track;
+	pos.y -= (FontPx(Face::Ui, em * kLblUp) - FontPx(Face::Mono, em)) / 2;
+	TextAt(dl, pos, Face::Ui, w, em * kLblUp, col, s, maxW);
 }
 
 void Lbl(std::string_view s, const char* brush, Thick margin)
@@ -921,7 +907,7 @@ ButtonStyle BtnStyle(float minWidth)
 ButtonStyle& Primary(ButtonStyle& s, bool on)
 {
 	s.bg = on ? "Accent" : "Panel2";
-	s.fg = on ? "Ink" : "Text";
+	s.fg = on ? "Ink" : "Strong";
 	s.line = on ? "Accent" : "Line";
 	if (on) s.weight = Weight::Semi;
 	return s;
@@ -956,6 +942,7 @@ ButtonResult ButtonFrame(ImGuiID id, ImVec2 contentPx, const ButtonStyle& s)
 	bool bare = std::string_view(s.bg) == "None";
 	ImU32 fill = plain ? (hovered ? C("Pop") : C("None")) : primary ? (hovered ? Rgb(255, 255, 255) : C("Accent")) : C(s.bg);
 	ImU32 line = primary ? fill : plain ? C(hovered ? "Edge" : "Line2") : C(s.line);
+	if (primary && !s.enabled) fill = C("None"), line = C("Line2");   // a half-clear white plate over the light looks dirty
 	if (bare && hovered) fill = C("Pop");
 	if (focused) line = C("Accent");
 	DrawBorder(dl, r, Fade(fill, op), Fade(line, op), 1, RadiusCtl);
@@ -975,13 +962,14 @@ bool Button(std::string_view label, const ButtonStyle& s)
 	float em = s.fontSize > 0 ? s.fontSize : FsBody;
 	ImVec2 ts = Measure(Face::Ui, s.weight, em, shown);
 	ButtonResult br = ButtonFrame(id, ts, s);
-	float op = !s.enabled ? 0.45f : 1.0f;
+	float op = !s.enabled ? 0.5f : 1.0f;
 	if (ImGui::IsItemActive() && br.hovered) op = 0.8f;
+	const bool off = !s.enabled && std::string_view(s.fg) == "Ink";   // the white plate is gone while it is off (ButtonFrame)
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float avail = std::max(0.0f, br.inner.GetWidth());
 	float tw = std::min(ts.x, avail);
 	ImVec2 pos(br.inner.Min.x + (br.inner.GetWidth() - tw) * 0.5f, br.inner.Min.y + (br.inner.GetHeight() - ts.y) * 0.5f);
-	TextAt(dl, pos, Face::Ui, s.weight, em, Fade(C(s.fg), op), shown, avail);
+	TextAt(dl, pos, Face::Ui, s.weight, em, Fade(C(off ? "Strong" : s.fg), op), shown, avail);
 	return br.clicked;
 }
 

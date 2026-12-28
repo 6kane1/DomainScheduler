@@ -528,7 +528,7 @@ fn game_threads() -> Value {
     if st != AutoState::Active {
         o.insert("sub".into(), json!(L::t("Fully automatic. Nothing on this page needs to be set.")));
         let empty = if st != AutoState::Armed {
-            L::t("Press Turn on (left) and start the game. The threads will appear here.").to_string()
+            L::t("Press Turn on and start the game. The threads will appear here.").to_string()
         } else if !blocked.is_empty() {
             blocked.clone()
         } else {

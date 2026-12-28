@@ -281,7 +281,7 @@ mod tests {
         let a = other.find("(\"LiveIrq\"").unwrap();
         keys.extend(literals(&other[a..a + other[a..].find('\n').unwrap()]));
         // the names, descriptions and scopes of the tools table (plain literals there, translated when drawn)
-        let (ta, tb) = (page.find("const Tool kTools[] = {").unwrap(), page.find("const int kToolCount").unwrap());
+        let (ta, tb) = (page.find("const Tool kTools[] = {").unwrap(), page.find("const Tool kTools[] = {").unwrap() + page[page.find("const Tool kTools[] = {").unwrap()..].find("\n};").unwrap());
         for line in page[ta..tb].lines().filter(|l| l.trim_start().starts_with('{')) {
             let mut parts = line.split('"');
             parts.next();

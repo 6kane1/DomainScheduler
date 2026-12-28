@@ -25,6 +25,12 @@ double Now();
 /// True when the window is on screen (visible, not minimized): only then anything is drawn.
 bool OnScreen();
 
+/// The light is drawn below the window's content. `open` 0..1: brighter in the empty top right (the start screen).
+/// Seconds the moving background has run; the spectrum strips move by it.
+double LightSeconds();
+bool LightOn();
+void LightOpen(float open);
+
 /// Shows the window (tray Open, double-click, the Show event): Show, restore if minimized, Activate.
 void ShowWindow();
 /// The tray's Exit / the session end: App.ExitApp.

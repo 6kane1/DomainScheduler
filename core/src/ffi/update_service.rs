@@ -158,7 +158,7 @@ impl UpdateService {
         if let Some(p) = p {
             if Settings::get("PlaybookNotified") != p.version {
                 let _ = Settings::set("PlaybookNotified", &p.version);
-                (self.notice)(&lf!("Domain OS playbook {0} is out. Download it from the website or from Toolbox's home page.", &p.version));
+                (self.notice)(&lf!("Domain OS {0} is out. Open Domain OS Setup > Update.", &p.version));
             }
         }
     }

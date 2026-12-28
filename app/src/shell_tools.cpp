@@ -63,7 +63,6 @@ const Tool kTools[] = {
 	{22, "LOG", Kind::Journal, "Action journal", "What the program did, line by line", PageId::Count, "Display only"},
 	{23, "LOG", Kind::Rollback, "Put everything back", "Returns what the program changed", PageId::Count, "By a button"},
 };
-const int kToolCount = (int)(sizeof kTools / sizeof kTools[0]);
 
 const char* kCats[][2] = {{"ALL", "All"}, {"OPT", "Optimization"}, {"CPU", "Cores"}, {"GPU", "Graphics"}, {"CLN", "Cleanup"}, {"SYS", "System"}, {"PRF", "Profiles"}, {"LOG", "Journal"}};
 const int kCatCount = (int)(sizeof kCats / sizeof kCats[0]);
@@ -139,19 +138,27 @@ void Star(ImDrawList* dl, ImVec2 c, float r, bool on, ImU32 col)
 	dl->AddPolyline(p, 10, col, ImDrawFlags_Closed, ui::S(1.3f));
 }
 
-/// The reference's switch: 34 x 20, off = a grey knob in a dark box, on = white with a dark knob.
+/// The site's switch: a pill 38 x 20, off = an outline with a grey knob, on = white with a dark knob.
+constexpr float kSwitchW = 38;
 bool Switch(const char* id, bool on, bool enabled = true)
 {
-	ImRect r = ui::Place(ImVec2(std::round(ui::S(34)), std::round(ui::S(20))));
+	ImRect r = ui::Place(ImVec2(std::round(ui::S(kSwitchW)), std::round(ui::S(20))));
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float op = enabled ? 1.0f : 0.4f;
-	ui::DrawBorder(dl, r, ui::C(on ? "Strong" : "Pop", op), ui::C(on ? "Strong" : "Edge", op), 1, ui::RadiusSm);
-	float k = std::round(ui::S(14));
-	float x = on ? r.Max.x - ui::S(3) - k : r.Min.x + ui::S(3);
-	float y = std::round(r.GetCenter().y - k / 2);
-	dl->AddRectFilled(ImVec2(std::round(x), y), ImVec2(std::round(x) + k, y + k), ui::C(on ? "Ink" : "Dim", op), ui::S(2));
+	ui::DrawBorder(dl, r, ui::C(on ? "Strong" : "Well", op), ui::C(on ? "Strong" : "Edge", op), 1.2f, 10);
+	float k = ui::S(5.8f), x = on ? r.Max.x - ui::S(10) : r.Min.x + ui::S(10);
+	dl->AddCircleFilled(ImVec2(x, r.GetCenter().y), k, ui::C(on ? "Ink" : "Dim", op));
 	return enabled && Hit(id, r);
 }
+
+/// A larger scale for a part of the window: the panels were drawn for a narrow column, the tool now has the wide side.
+struct Zoom {
+	float was = ui::Dpi();
+	explicit Zoom(float k) { ui::SetDpi(was * k); }
+	~Zoom() { ui::SetDpi(was); }
+	Zoom(const Zoom&) = delete;
+	Zoom& operator=(const Zoom&) = delete;
+};
 
 struct ToolsState {
 	int view = 0;                 // 0 tools, 1 favorites, 2 recent
@@ -343,6 +350,10 @@ static void SetOpt(ToolsState& s, json::Value data, bool force)
 	const json::Value& o = s.d["options"];
 	std::vector<ui::Opt> games;
 	for (const json::Value& g : s.d["games"].Arr()) games.emplace_back(g["exe"].Str(), g["exe"].Str());
+#ifdef DOS_UI_SHOT
+	if (getenv("DOS_SHOT_GAMES"))   // screenshots only: long names of real games
+		for (const char* n : {"FortniteClient-Win64-Shipping.exe", "VALORANT-Win64-Shipping.exe", "DeltaForceClient-Win64-Shipping.exe", "r5apex_dx12.exe"}) games.emplace_back(n, n);
+#endif
 	auto mk = [](std::vector<ui::Opt> items, const std::string& key, float w) {
 		ui::Combo c(w, std::move(items));
 		c.height = 26;
@@ -533,7 +544,7 @@ static void PollReads(ToolsState& s, const json::Value& shell)
 		s.optJob.Start(bridge::StartGet("opt", bridge::Args().Add("exe", s.game)));
 	}
 	if (s.statesJob.Poll(r) && r.IsObj()) s.states = r;
-	if (!s.statesJob.Running() && s.page < 0 && (s.statesAt < 0 || bridge::Edits() != s.statesEdits || (!game && now - s.statesAt > 10.0)))
+	if (!s.statesJob.Running() && s.page != (int)PageId::Settings && (s.statesAt < 0 || bridge::Edits() != s.statesEdits || (!game && now - s.statesAt > 10.0)))
 	{
 		s.statesAt = now;
 		s.statesEdits = bridge::Edits();
@@ -555,19 +566,19 @@ void Shell::DrawTopTools(ImRect r, float left, float right)
 	float cy = r.Min.y + (r.GetHeight() - line) / 2;
 	// ---- right: settings, search
 	{
-		float b = std::round(ui::S(24));
+		float b = std::round(ui::S(38));
 		ImRect sr(ImVec2(std::round(right - b), std::round(cy - b / 2)), ImVec2(std::round(right), std::round(cy - b / 2) + b));
 		bool hov = false;
 		bool click = Hit("##settings", sr, &hov);
 		chrome::AddHit(sr);
-		ui::DrawBorder(dl, sr, ui::C("Pop"), ui::C(hov ? "Edge" : "Line2"), 1, ui::RadiusSm);
+		if (hov || s.page == (int)PageId::Settings) dl->AddRectFilled(sr.Min, sr.Max, ui::C("Sel"));
 		ImU32 ic = ui::C(hov ? "Strong" : "Text");
 		for (int i = 0; i < 3; i++)   // three sliders
 		{
-			float y = std::round(sr.Min.y + ui::S(7) + (float)i * ui::S(5));
-			dl->AddLine(ImVec2(sr.Min.x + ui::S(6), y), ImVec2(sr.Max.x - ui::S(6), y), ic, ui::S(1.2f));
-			float kx = sr.Min.x + ui::S(i == 1 ? 9 : 15);
-			dl->AddCircleFilled(ImVec2(kx, y), ui::S(1.8f), ic);
+			float y = std::round(sr.Min.y + ui::S(13) + (float)i * ui::S(6));
+			dl->AddLine(ImVec2(sr.Min.x + ui::S(10), y), ImVec2(sr.Max.x - ui::S(10), y), ic, ui::S(1.4f));
+			float kx = sr.Min.x + ui::S(i == 1 ? 15 : 23);
+			dl->AddCircleFilled(ImVec2(kx, y), ui::S(2.6f), ic);
 		}
 		ui::TipRect(sr, L::T("Settings and updates"), ImGui::GetID("##settip"));
 		if (click)
@@ -577,62 +588,63 @@ void Shell::DrawTopTools(ImRect r, float left, float right)
 			Show(s.page);
 		}
 		right = sr.Min.x - ui::S(12);
+		// the words of the search button only where the sections keep their size
 		std::string label = L::T("Search");
-		ImVec2 ts = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 12, label);
-		ImVec2 ks = ui::LblSize("Ctrl K", 10, 0.04f);
-		float w = std::round(ui::S(10) + ui::S(14) + ui::S(8) + ts.x + ui::S(10) + ks.x + ui::S(10) + ui::S(8));
-		float h = std::round(ui::S(30));
+		ImVec2 ts = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 15, label), ks = ui::Measure(ui::Face::Mono, ui::Weight::Normal, 12.5f, "Ctrl K");
+		bool words = r.GetWidth() > ui::S(1380);
+		float w = std::round(words ? ts.x + ks.x + ui::S(60) : ui::S(38)), h = std::round(ui::S(38));
 		ImRect br(ImVec2(std::round(right - w), std::round(cy - h / 2)), ImVec2(std::round(right), std::round(cy - h / 2) + h));
-		if (br.Min.x > left + ui::S(260))
+		click = Hit("##search", br, &hov);
+		chrome::AddHit(br);
+		if (words) ui::DrawBorder(dl, br, 0, ui::C(hov ? "Strong" : "Line2"), 1, 0);
+		else if (hov) dl->AddRectFilled(br.Min, br.Max, ui::C("Sel"));
+		ImVec2 c(br.Min.x + ui::S(18), br.GetCenter().y - ui::S(1));
+		dl->AddCircle(c, ui::S(5), ui::C("Text"), 0, ui::S(1.5f));
+		dl->AddLine(c + ui::S(3.6f, 3.6f), c + ui::S(8, 8), ui::C("Text"), ui::S(1.5f));
+		if (words)
 		{
-			click = Hit("##search", br, &hov);
-			chrome::AddHit(br);
-			ui::DrawBorder(dl, br, hov ? ui::C("Panel") : ui::C("None"), ui::C("Line2"), 1, ui::RadiusCtl);
-			ImVec2 c(br.Min.x + ui::S(10) + ui::S(6), br.GetCenter().y - ui::S(1));
-			dl->AddCircle(c, ui::S(4.5f), ui::C("Dim"), 0, ui::S(1.4f));
-			dl->AddLine(c + ui::S(3.4f, 3.4f), c + ui::S(7, 7), ui::C("Dim"), ui::S(1.4f));
-			float x = br.Min.x + ui::S(10) + ui::S(14) + ui::S(8);
-			ui::TextAt(dl, ImVec2(x, br.GetCenter().y - ts.y / 2), ui::Face::Ui, ui::Weight::Normal, 12, ui::C("Dim"), label);
-			ImRect kr(ImVec2(br.Max.x - ui::S(8) - ks.x - ui::S(10), br.GetCenter().y - ui::S(9)), ImVec2(br.Max.x - ui::S(8), br.GetCenter().y + ui::S(9)));
-			ui::DrawBorder(dl, kr, ui::C("Panel"), ui::C("Line2"), 1, ui::RadiusSm);
-			ui::LblAt(dl, ImVec2(kr.Min.x + ui::S(5), kr.GetCenter().y - ks.y / 2), "Ctrl K", ui::C("Text"), 10, 0.04f);
-			if (click) { s.palette = true; s.query.clear(); s.hit = 0; }
-			right = br.Min.x - ui::S(16);
+			ui::TextAt(dl, ImVec2(br.Min.x + ui::S(36), br.GetCenter().y - ts.y / 2), ui::Face::Ui, ui::Weight::Normal, 15, ui::C(hov ? "Strong" : "Text"), label);
+			ui::TextAt(dl, ImVec2(br.Max.x - ui::S(12) - ks.x, br.GetCenter().y - ks.y / 2), ui::Face::Mono, ui::Weight::Normal, 12.5f, ui::C("Dim"), "Ctrl K");
 		}
+		if (click) { s.palette = true; s.query.clear(); s.hit = 0; }
+		right = br.Min.x - ui::S(14);
 	}
-	// ---- the three views, centred between the brand and the right side
-	int total = kToolCount;
-	const std::string names[3] = {L::T("Tools"), L::T("Favorites"), L::T("Recent")};
-	const int counts[3] = {total, (int)s.fav.size(), (int)s.recent.size()};
-	float widths[3], sum = 0;
-	for (int i = 0; i < 3; i++)
+	// ---- the sections, after the name; the sizes give way before a section is lost
+	std::string names[16];
+	float widths[16], em = 16, gap = 24, sum = 0;
+	for (;;)
 	{
-		widths[i] = ui::LblSize(names[i], 11, 0.12f).x + ui::S(7) + ui::LblSize(std::to_string(counts[i]), 10, 0.12f).x + ui::S(28);
-		sum += widths[i];
+		sum = 0;
+		for (int i = 0; i < kCatCount; i++)
+		{
+			names[i] = L::T(kCats[i][1]);
+			widths[i] = ui::Measure(ui::Face::Ui, ui::Weight::Normal, em, names[i]).x;
+			sum += widths[i] + (i ? ui::S(gap) : 0);
+		}
+		if (left + ui::S(26) + sum <= right || em <= 13) break;
+		if (gap > 14) gap -= 2;
+		else em -= 0.5f;
 	}
-	float x = std::max(left + ui::S(20), std::round((r.Min.x + r.Max.x) / 2 - sum / 2));
-	if (x + sum > right) x = std::max(left + ui::S(12), right - sum);
-	for (int i = 0; i < 3; i++)
+	float x = left + ui::S(26);
+	for (int i = 0; i < kCatCount; i++)
 	{
-		ImRect tr(ImVec2(std::round(x), r.Min.y), ImVec2(std::round(x + widths[i]), r.Max.y - line));
-		if (tr.Max.x > right + 1) break;
+		ImRect tr(ImVec2(std::round(x - ui::S(gap / 2)), r.Min.y), ImVec2(std::round(x + widths[i] + ui::S(gap / 2)), r.Max.y));
 		bool hov = false;
-		ImGui::PushID(i);
-		bool click = Hit("##view", tr, &hov);
+		ImGui::PushID(100 + i);
+		bool click = Hit("##cat", tr, &hov);
 		ImGui::PopID();
 		chrome::AddHit(tr);
-		bool on = s.view == i && s.page < 0;
-		ImVec2 ns = ui::LblSize(names[i], 11, 0.12f);
-		float tx = tr.Min.x + ui::S(14);
-		ui::LblAt(dl, ImVec2(tx, cy - ns.y / 2), names[i], ui::C(on ? "Strong" : hov ? "Text" : "Dim"), 11, 0.12f);
-		ui::LblAt(dl, ImVec2(tx + ns.x + ui::S(7), cy - ns.y / 2 + ui::S(1)), std::to_string(counts[i]), ui::C("Faint"), 10, 0.12f, ui::Weight::Normal);
-		if (on) dl->AddRectFilled(ImVec2(tr.Min.x + ui::S(10), r.Max.y - line - std::round(ui::S(2)) + line), ImVec2(tr.Max.x - ui::S(10), r.Max.y), ui::C("Accent"));
+		bool on = s.page != (int)PageId::Settings && s.view == 0 && s.cat == kCats[i][0];
+		ui::TextAt(dl, ImVec2(x, cy - ui::FontPx(ui::Face::Ui, em) / 2), ui::Face::Ui, ui::Weight::Normal, em, ui::C(on || hov ? "Strong" : "Text"), names[i]);
+		if (on) ui::Spectrum(dl, ImVec2(x, r.Max.y - ui::S(3)), widths[i]);
 		if (click)
 		{
-			s.view = i;
-			s.page = -1;
+			if (i == 0 && on) s.sel = 0, s.page = -1;   // "All" once more: the start screen
+			s.cat = kCats[i][0];
+			s.view = 0;
+			if (s.page == (int)PageId::Settings) s.page = -1;
 		}
-		x += widths[i];
+		x += widths[i] + ui::S(gap);
 	}
 }
 
@@ -655,79 +667,12 @@ void Shell::DrawTools(ImRect r)
 	else if (!s.palette && ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
 	{
 		if (s.page >= 0 && s.nvOverlay) s.nvOverlay = 0;
-		else if (s.page >= 0) s.page = -1;
-		else s.sel = 0;
+		else s.page = -1, s.sel = 0;
 	}
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	float line = std::max(1.0f, std::round(ui::S(1)));
-	float footH = std::round(ui::S(30));
-	ImRect foot(ImVec2(r.Min.x, r.Max.y - footH), r.Max);
+	ImRect foot(ImVec2(r.Min.x, r.Max.y - std::round(ui::S(36))), r.Max);
 	ImRect body(r.Min, ImVec2(r.Max.x, foot.Min.y));
-	float sideW = std::round(ui::S(200));
-	bool detail = s.sel != 0 && s.page < 0;
-	float detailW = detail ? std::round(ui::S(320)) : 0;
-	if (body.GetWidth() < sideW + detailW + ui::S(420)) detailW = detail ? std::round(ui::S(300)) : 0;
-	ImRect side(body.Min, ImVec2(body.Min.x + sideW, body.Max.y));
-	ImRect det(ImVec2(body.Max.x - detailW, body.Min.y), body.Max);
-	ImRect mid(ImVec2(side.Max.x, body.Min.y), ImVec2(det.Min.x, body.Max.y));
-	dl->AddRectFilled(ImVec2(side.Max.x - line, side.Min.y), side.Max, ui::C("Line"));
-	if (detail) dl->AddRectFilled(det.Min, ImVec2(det.Min.x + line, det.Max.y), ui::C("Line"));
-	dl->AddRectFilled(foot.Min, ImVec2(foot.Max.x, foot.Min.y + line), ui::C("Line"));
-
-	// ---------------------------------------------------------------- the index
-	{
-		ui::LblAt(dl, ImVec2(side.Min.x + ui::S(14), side.Min.y + ui::S(22)), "01 \xE2\x80\x94 " + L::T("Sections"), ui::C("Dim"));
-		float y = side.Min.y + ui::S(44);
-		for (int i = 0; i < kCatCount; i++)
-		{
-			const char* id = kCats[i][0];
-			int cnt = 0;
-			for (const Tool& t : kTools) cnt += std::string(id) == "ALL" || std::string(t.cat) == id;
-			ImRect row(ImVec2(side.Min.x, std::round(y)), ImVec2(side.Max.x - line, std::round(y + ui::S(32))));
-			bool cur = s.page < 0 && s.view == 0 && s.cat == id;
-			bool hov = false;
-			ImGui::PushID(100 + i);
-			bool click = Hit("##cat", row, &hov);
-			ImGui::PopID();
-			if (cur || hov) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel2"));
-			if (cur) dl->AddRectFilled(row.Min, ImVec2(row.Min.x + std::round(ui::S(2)), row.Max.y), ui::C("Accent"));
-			float cyr = row.GetCenter().y;
-			ui::LblAt(dl, ImVec2(row.Min.x + ui::S(14), cyr - ui::FontPx(ui::Face::Mono, 10) / 2), Pad(i), ui::C("Faint"), 10, 0.0f, ui::Weight::Normal);
-			std::string name = L::T(kCats[i][1]);
-			ImVec2 ns = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 13, name);
-			ui::TextAt(dl, ImVec2(row.Min.x + ui::S(46), cyr - ns.y / 2), ui::Face::Ui, ui::Weight::Normal, 13, ui::C(cur ? "Strong" : "Text"), name, row.GetWidth() - ui::S(46) - ui::S(34));
-			std::string c = std::to_string(cnt);
-			ImVec2 cs = ui::LblSize(c, 10, 0.0f);
-			ui::LblAt(dl, ImVec2(row.Max.x - ui::S(12) - cs.x, cyr - cs.y / 2), c, ui::C("Faint"), 10, 0.0f, ui::Weight::Normal);
-			if (click)
-			{
-				s.cat = id;
-				s.view = 0;
-				s.page = -1;
-			}
-			y += ui::S(32);
-		}
-		// the session block at the bottom
-		float sy = side.Max.y - ui::S(96);
-		dl->AddRectFilled(ImVec2(side.Min.x, sy), ImVec2(side.Max.x - line, sy + line), ui::C("Line"));
-		ui::LblAt(dl, ImVec2(side.Min.x + ui::S(14), sy + ui::S(14)), "02 \xE2\x80\x94 " + L::T("Session"), ui::C("Dim"));
-		bool working = state_["state"].Int() == 2;
-		std::string game = working ? state_["game_exe"].Str() : s.d["running"].Str();
-		double age = state_["applied_age_s"].Num(-1);
-		const std::string keys[3] = {L::T("Game"), L::T("Running"), L::T("Threads")};
-		const std::string vals[3] = {game.empty() ? "\xE2\x80\x94" : game, working && age >= 0 ? ui::Elapsed(age) : "\xE2\x80\x94", std::to_string(working ? state_["threads"].Int() : 0)};
-		for (int i = 0; i < 3; i++)
-		{
-			float ry = sy + ui::S(36) + (float)i * ui::S(19);
-			ui::LblAt(dl, ImVec2(side.Min.x + ui::S(14), ry), keys[i], ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
-			ImVec2 vs = ui::LblSize(vals[i], 10, 0.08f);
-			float vx = side.Max.x - line - ui::S(14) - vs.x;
-			ui::LblAt(dl, ImVec2(vx, ry), vals[i], ui::C("Strong"), 10, 0.08f, ui::Weight::Normal);
-			if (i == 0 && working) dl->AddRectFilled(ImVec2(vx - ui::S(11), ry + ui::S(3)), ImVec2(vx - ui::S(7), ry + ui::S(7)), ui::C("Accent"));
-		}
-	}
-
-	// ---------------------------------------------------------------- the middle: a tool's page, or the list
 #ifdef DOS_UI_SHOT
 	{
 		// screenshots only: DOS_SHOT_TOOLPAGE=gpu opens the overclock window at once
@@ -756,158 +701,246 @@ void Shell::DrawTools(ImRect r)
 		}
 	}
 #endif
-	if (s.page >= 0)
-	{
-		const Tool* pt = Find(s.pageTool);
-		std::string title = pt ? L::T(pt->name) : L::T("Parameters");
-		float x0 = mid.Min.x + ui::S(24), x1 = mid.Max.x - ui::S(24);
-		ui::LblAt(dl, ImVec2(x0, mid.Min.y + ui::S(26)), "03 \xE2\x80\x94 " + (pt ? CatName(pt->cat) : L::T("Parameters")), ui::C("Dim"));
-		ImVec2 hs = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 30, title);
-		ui::TextAt(dl, ImVec2(x0, mid.Min.y + ui::S(44)), ui::Face::Ui, ui::Weight::Medium, 30, ui::C("Strong"), title, x1 - x0 - ui::S(170));
-		// back to the list; Settings and Updates switch between themselves
-		ImGui::SetCursorScreenPos(ImVec2(x1 - ui::S(160), mid.Min.y + ui::S(46)));
-		{
-			ui::Box bx(x1 - ui::S(160), x1);
-			ui::ButtonStyle b = ui::BtnStyle(0);
-			b.width = 160;
-			b.margin = ui::Thick(0);
-			if (ui::Button(L::T("Back to the list") + "##back", b)) s.page = -1;
-		}
-		float top = mid.Min.y + ui::S(44) + hs.y + ui::S(18);
-		dl->AddRectFilled(ImVec2(mid.Min.x, top - ui::S(1)), ImVec2(mid.Max.x, top - ui::S(1) + line), ui::C("Line"));
-		if (!pt)
-		{
-			// Settings: one block of three columns in the look of the tools view (no old page behind it)
-			if (s.page >= 0) DrawSettingsBlock(ImRect(ImVec2(mid.Min.x, top), mid.Max));
-		}
-		else if (s.page == (int)PageId::Gpu)
-		{
-			// the overclock window: its own three columns in the look of the tools view
-			DrawGpuWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
-		}
-		else if (s.page == (int)PageId::NvDriver)
-		{
-			DrawNvWindow(ImRect(ImVec2(mid.Min.x, top), mid.Max));
-		}
-		else if (s.page >= 0)
-		{
-			if (current_ != s.page) Show(s.page);
-			DrawPage(ImRect(ImVec2(x0, top + ui::S(16)), ImVec2(x1, mid.Max.y - ui::S(8))));
-		}
-	}
-	else
-	{
-		std::vector<const Tool*> list;
-		if (s.view == 1)
-		{
-			for (const Tool& t : kTools)
-				if (Has(s.fav, t.id)) list.push_back(&t);
-		}
-		else if (s.view == 2)
-		{
-			for (int id : s.recent)
-				if (const Tool* t = Find(id)) list.push_back(t);
-		}
-		else
-		{
-			for (const Tool& t : kTools)
-				if (s.cat == "ALL" || s.cat == t.cat) list.push_back(&t);
-		}
-		float x0 = mid.Min.x + ui::S(24), x1 = mid.Max.x - ui::S(24);
-		std::string crumb = "03 \xE2\x80\x94 " + (s.view == 1 ? L::T("Favorites") : s.view == 2 ? L::T("Recent") : L::T("Tools") + (s.cat == "ALL" ? "" : " / " + CatName(s.cat.c_str())));
-		ui::LblAt(dl, ImVec2(x0, mid.Min.y + ui::S(26)), crumb, ui::C("Dim"));
-		std::string title = s.view == 1 ? L::T("Favorites") : s.view == 2 ? L::T("Recent") : s.cat == "ALL" ? L::T("Tools") : CatName(s.cat.c_str());
-		ImVec2 hs = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 38, title);
-		ui::TextAt(dl, ImVec2(x0, mid.Min.y + ui::S(42)), ui::Face::Ui, ui::Weight::Medium, 38, ui::C("Strong"), title, x1 - x0);
-		float suby = mid.Min.y + ui::S(42) + hs.y + ui::S(8);
-		ui::LblAt(dl, ImVec2(x0, suby), L::F("{0} tools", {std::to_string(list.size())}) + "  \xC2\xB7  " + L::F("{0} sections", {std::to_string(kCatCount - 1)}), ui::C("Dim"), 10, 0.12f, ui::Weight::Normal);
-		float headTop = suby + ui::S(10) + ui::S(18);
-		dl->AddRectFilled(ImVec2(mid.Min.x, headTop), ImVec2(mid.Max.x, headTop + line), ui::C("Line"));
-		// the column captions: number, tool, section, state, star
-		float cNum = x0, cName = x0 + ui::S(56), cStar = x1 - ui::S(24), cSt = cStar - ui::S(120), cCat = cSt - ui::S(84);
-		float hy = headTop + line + ui::S(12);
-		ui::LblAt(dl, ImVec2(cNum, hy), "\xE2\x84\x96", ui::C("Dim"), 9);
-		ui::LblAt(dl, ImVec2(cName, hy), L::T("Tool"), ui::C("Dim"), 9);
-		ui::LblAt(dl, ImVec2(cCat, hy), L::T("Section"), ui::C("Dim"), 9);
-		ui::LblAt(dl, ImVec2(cSt, hy), L::T("State"), ui::C("Dim"), 9);
-		float listTop = headTop + line + ui::S(34);
-		dl->AddRectFilled(ImVec2(mid.Min.x, listTop - line), ImVec2(mid.Max.x, listTop), ui::C("Line"));
-		ImGui::SetCursorScreenPos(ImVec2(mid.Min.x, listTop));
-		ImGui::BeginChild("##tools", ImVec2(mid.GetWidth(), mid.Max.y - listTop), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-		ImDrawList* ld = ImGui::GetWindowDrawList();
-		int open = 0, starToggle = 0;
-		for (size_t i = 0; i < list.size(); i++)
-		{
-			const Tool& t = *list[i];
-			ImGui::PushID(t.id);
-			ImVec2 p = ImGui::GetCursorScreenPos();
-			ImRect row(ImVec2(mid.Min.x, p.y), ImVec2(mid.Max.x, p.y + std::round(ui::S(56))));
-			ImGui::Dummy(ImVec2(1, row.GetHeight()));
-			ImVec2 after = ImGui::GetCursorScreenPos();
-			ImRect starR(ImVec2(cStar - ui::S(6), row.Min.y + ui::S(14)), ImVec2(cStar + ui::S(22), row.Max.y - ui::S(14)));
-			bool sh = false;
-			if (Hit("##star", starR, &sh)) starToggle = t.id;
-			bool hov = false;
-			if (!sh && Hit("##row", ImRect(row.Min, ImVec2(starR.Min.x, row.Max.y)), &hov)) open = t.id;
-			bool sel = s.sel == t.id;
-			if (sel) ld->AddRectFilled(row.Min, row.Max, ui::C("Panel"));
-			else if (hov) ld->AddRectFilled(row.Min, row.Max, ui::C("Panel2"));
-			if (sel) ld->AddRectFilled(row.Min, ImVec2(row.Min.x + std::round(ui::S(2)), row.Max.y), ui::C("Strong"));
-			float cyr = row.GetCenter().y;
-			ui::LblAt(ld, ImVec2(cNum, cyr - ui::FontPx(ui::Face::Mono, 11) / 2), Pad(t.id), ui::C("Faint"), 11, 0.0f, ui::Weight::Normal);
-			float nameW = cCat - cName - ui::S(16);
-			ui::TextFit(ld, ImVec2(cName, row.Min.y + ui::S(11)), ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), L::T(t.name), nameW, ImGui::GetID("##n"));
-			ui::TextFit(ld, ImVec2(cName, row.Min.y + ui::S(31)), ui::Face::Ui, ui::Weight::Normal, 11, ui::C("Dim"), L::T(t.desc), nameW, ImGui::GetID("##d"));
-			ui::LblAt(ld, ImVec2(cCat, cyr - ui::FontPx(ui::Face::Mono, 10) / 2), t.cat, ui::C("Dim"), 10, 0.12f);
-			auto st = StatusOf(t, s, state_, facts_);
-			if (!st.first.empty())
-			{
-				float sq = std::round(ui::S(4));
-				ImVec2 q(std::round(cSt), std::round(cyr - sq / 2));
-				if (st.second == 1) ld->AddRectFilled(q, q + ImVec2(sq, sq), ui::C("Strong"));
-				else if (st.second == 0) ld->AddRectFilled(q, q + ImVec2(sq, sq), ui::C("Edge"));
-				else ld->AddRect(q, q + ImVec2(sq, sq), ui::C("Edge"));
-				ui::LblAt(ld, ImVec2(cSt + ui::S(11), cyr - ui::FontPx(ui::Face::Mono, 10) / 2), st.first, ui::C("Dim"), 10, 0.06f, ui::Weight::Normal, cStar - ui::S(14) - (cSt + ui::S(11)));
-			}
-			bool fav = Has(s.fav, t.id);
-			Star(ld, ImVec2(cStar + ui::S(8), cyr), ui::S(6), fav, ui::C(fav ? "Strong" : sh ? "Text" : "Dim"));
-			ld->AddRectFilled(ImVec2(row.Min.x, row.Max.y - line), row.Max, ui::C("Hair"));
-			ImGui::SetCursorScreenPos(after);
-			ImGui::PopID();
-		}
-		if (list.empty())
-		{
-			ImGui::SetCursorScreenPos(ImVec2(x0, listTop + ui::S(28)));
-			ui::Box bx(x0, x1);
-			ui::Text(s.view == 1 ? L::T("No favorites yet: press the star of a tool.") : L::T("Nothing was opened yet."), 0, "Dim", false, true);
-		}
-		ImGui::EndChild();
-		if (starToggle)
-		{
-			if (Has(s.fav, starToggle)) s.fav.erase(std::remove(s.fav.begin(), s.fav.end(), starToggle), s.fav.end());
-			else s.fav.push_back(starToggle);
-			core::SetSetting("ToolsFav", JoinIds(s.fav));
-		}
-		if (open) OpenTool(open);
-	}
-
-	// ---------------------------------------------------------------- the detail panel
-	if (detail) DrawToolDetail(ImRect(ImVec2(det.Min.x + line, det.Min.y), det.Max));
+	// the settings take the whole window; everything else keeps the list at its left
+	const bool settings = s.page == (int)PageId::Settings;
+	float listW = settings ? 0 : std::round(std::clamp(body.GetWidth() * 0.29f, ui::S(300), ui::S(420)));
+	ImRect list(body.Min, ImVec2(body.Min.x + listW, body.Max.y)), work(ImVec2(list.Max.x, body.Min.y), body.Max);
+	const bool start = s.page < 0 && s.sel == 0;
+	app::LightOpen(start ? 1.0f : 0.0f);
+	if (!settings) DrawToolList(list);
+	if (s.page >= 0) DrawToolPage(work);
+	else if (start) DrawStart(work);
+	else DrawToolDetail(work);
 
 	// ---------------------------------------------------------------- the status line
 	{
-		float fy = foot.GetCenter().y - ui::FontPx(ui::Face::Mono, 10) / 2 + line / 2;
-		ui::LblAt(dl, ImVec2(foot.Min.x + ui::S(16), fy), L::F("{0} tools", {std::to_string(kToolCount)}) + "  \xC2\xB7  " + L::F("{0} sections", {std::to_string(kCatCount - 1)}), ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
-		double age = state_["applied_age_s"].Num(-1);
-		std::string midText = state_["state"].Int() == 2 && age >= 0 ? L::F("Applied {0} ago", {ui::Elapsed(age)}) : pillWord_;
-		ImVec2 ms = ui::LblSize(midText, 10, 0.08f);
-		ui::LblAt(dl, ImVec2(std::round(foot.GetCenter().x - ms.x / 2), fy), midText, ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
-		std::string rightText = "Domain OS Toolbox  \xC2\xB7  " + facts_["version"].Str();
-		ImVec2 rs = ui::LblSize(rightText, 10, 0.08f);
-		ui::LblAt(dl, ImVec2(foot.Max.x - ui::S(16) - rs.x, fy), rightText, ui::C("Dim"), 10, 0.08f, ui::Weight::Normal);
+		dl->AddRectFilled(foot.Min, foot.Max, ui::C("Panel"));
+		dl->AddRectFilled(foot.Min, ImVec2(foot.Max.x, foot.Min.y + line), ui::C("Line"));
+		float em = 14, fy = foot.GetCenter().y - ui::FontPx(ui::Face::Ui, em) / 2 + line / 2, x = foot.Min.x + ui::S(20);
+		for (const auto& [k, v] : SessionFacts())
+		{
+			ui::TextAt(dl, ImVec2(x, fy), ui::Face::Ui, ui::Weight::Normal, em, ui::C("Text"), k);
+			x += ui::Measure(ui::Face::Ui, ui::Weight::Normal, em, k).x + ui::S(6);
+			ui::TextAt(dl, ImVec2(x, fy), ui::Face::Ui, ui::Weight::Medium, em, ui::C("Strong"), v);
+			x += ui::Measure(ui::Face::Ui, ui::Weight::Medium, em, v).x + ui::S(26);
+		}
+		std::string right = L::T("Game threads") + ": " + pillWord_;
+		ui::TextAt(dl, ImVec2(foot.Max.x - ui::S(20) - ui::Measure(ui::Face::Ui, ui::Weight::Normal, em, right).x, fy), ui::Face::Ui, ui::Weight::Normal, em, ui::C("Text"), right);
 	}
 	DrawErrors(body);
 	DrawPalette(body);
+}
+
+/// Game, running time, threads: the start screen and the status line say the same.
+std::vector<std::pair<std::string, std::string>> Shell::SessionFacts()
+{
+	ToolsState& s = TS(tools_);
+	const bool working = state_["state"].Int() == 2;
+	std::string game = working ? state_["game_exe"].Str() : s.d["running"].Str();
+	double age = state_["applied_age_s"].Num(-1);
+	return {{L::T("Game"), game.empty() ? "\xE2\x80\x94" : game}, {L::T("Running"), working && age >= 0 ? ui::Elapsed(age) : "\xE2\x80\x94"}, {L::T("Threads"), std::to_string(working ? state_["threads"].Int() : 0)}};
+}
+
+/// The left side: all tools, the favourites or the last ones; the section of the header narrows it.
+void Shell::DrawToolList(ImRect r)
+{
+	ToolsState& s = TS(tools_);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const float line = std::max(1.0f, std::round(ui::S(1)));
+	dl->AddRectFilled(r.Min, r.Max, ui::C("Panel"));
+	dl->AddRectFilled(ImVec2(r.Max.x - line, r.Min.y), r.Max, ui::C("Line"));
+	const float pad = std::round(ui::S(20)), in = std::round(ui::S(14));
+	float x = r.Min.x + pad + in, cy = r.Min.y + ui::S(38);
+	const std::string views[3] = {L::T("Tools"), L::T("Favorites"), L::T("Recent")};
+	for (int i = 0; i < 3; i++)
+	{
+		bool on = s.view == i, hov = false;
+		auto w = on ? ui::Weight::Semi : ui::Weight::Normal;
+		ImVec2 ts = ui::Measure(ui::Face::Ui, w, 15, views[i]);
+		ImGui::PushID(i);
+		if (Hit("##view", ImRect(ImVec2(x - ui::S(8), cy - ui::S(18)), ImVec2(x + ts.x + ui::S(8), cy + ui::S(18))), &hov)) s.view = i;
+		ImGui::PopID();
+		ui::TextAt(dl, ImVec2(x, cy - ts.y / 2), ui::Face::Ui, w, 15, ui::C(on || hov ? "Strong" : "Text"), views[i]);
+		x += ts.x + ui::S(18);
+	}
+	std::vector<const Tool*> list;
+	if (s.view == 2)
+	{
+		for (int id : s.recent)
+			if (const Tool* t = Find(id)) list.push_back(t);
+	}
+	else
+		for (const Tool& t : kTools)
+			if (s.view == 1 ? Has(s.fav, t.id) : (s.cat == "ALL" || s.cat == t.cat)) list.push_back(&t);
+	ImRect box(ImVec2(r.Min.x, r.Min.y + ui::S(62)), ImVec2(r.Max.x - line, r.Max.y));
+	ImGui::SetCursorScreenPos(box.Min);
+	ImGui::BeginChild("##tools", box.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+	ImDrawList* ld = ImGui::GetWindowDrawList();
+	const float x0 = r.Min.x + pad, x1 = r.Max.x - ui::S(16);
+	int open = 0;
+	const char* cat = "";
+	for (const Tool* tp : list)
+	{
+		const Tool& t = *tp;
+		if (s.view == 0 && s.cat == "ALL" && std::string(cat) != t.cat)
+		{
+			ImVec2 p = ImGui::GetCursorScreenPos();
+			float h = std::round(ui::S(*cat ? 50 : 36));
+			cat = t.cat;
+			ui::TextAt(ld, ImVec2(x0 + in, p.y + h - ui::S(27)), ui::Face::Ui, ui::Weight::Normal, 14, ui::C("Dim"), CatName(cat));
+			ImGui::Dummy(ImVec2(1, h));
+		}
+		ImGui::PushID(t.id);
+		ImVec2 p = ImGui::GetCursorScreenPos();
+		const float textW = x1 - x0 - 2 * in;
+		const std::string desc = L::T(t.desc);
+		const float dh = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 14.5f, desc, textW).y;
+		ImRect row(ImVec2(x0, p.y), ImVec2(x1, p.y + std::round(ui::S(11) + ui::FontPx(ui::Face::Ui, 17) + ui::S(1) + dh + ui::S(12))));
+		ImGui::Dummy(ImVec2(1, row.GetHeight() + line));
+		ImVec2 after = ImGui::GetCursorScreenPos();
+		bool hov = false;
+		if (Hit("##row", row, &hov)) open = t.id;
+		const bool sel = s.sel == t.id;
+		if (sel || hov) ld->AddRectFilled(row.Min, row.Max, ui::C(sel ? "Sel" : "Hover"), ui::S(ui::Radius));
+		auto st = StatusOf(t, s, state_, facts_);
+		const float nameY = row.Min.y + ui::S(11);
+		std::string name = L::T(t.name);
+		float nameW = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 17, name).x, stW = 0;
+		if (!st.first.empty())
+		{
+			const float dot = st.second == 1 ? ui::S(13) : 0;
+			stW = std::min(ui::Measure(ui::Face::Ui, ui::Weight::Normal, 14, st.first).x, std::max(ui::S(60), textW - nameW - ui::S(14) - dot));
+			const float sx = row.Max.x - in - stW, my = nameY + ui::FontPx(ui::Face::Ui, 17) / 2;
+			ui::TextFit(ld, ImVec2(sx, my - ui::FontPx(ui::Face::Ui, 14) / 2 + ui::S(1)), ui::Face::Ui, ui::Weight::Normal, 14, ui::C(st.second == 1 ? "Strong" : "Text"), st.first, stW + 1, ImGui::GetID("##st"));
+			if (dot > 0) ld->AddRectFilled(ImVec2(std::round(sx - dot), std::round(my - ui::S(2))), ImVec2(std::round(sx - dot) + std::round(ui::S(6)), std::round(my - ui::S(2)) + std::round(ui::S(6))), ui::C("Strong"));
+			stW += dot + ui::S(14);
+		}
+		ui::TextFit(ld, ImVec2(x0 + in, nameY), ui::Face::Ui, ui::Weight::Medium, 17, ui::C("Strong"), name, textW - stW, ImGui::GetID("##n"));
+		ui::TextAt(ld, ImVec2(x0 + in, nameY + ui::FontPx(ui::Face::Ui, 17) + ui::S(1)), ui::Face::Ui, ui::Weight::Normal, 14.5f, ui::C("Text"), desc, 0, textW);
+		ImGui::SetCursorScreenPos(after);
+		ImGui::PopID();
+	}
+	if (list.empty())
+	{
+		ImGui::SetCursorScreenPos(ImVec2(x0 + in, box.Min.y + ui::S(12)));
+		ui::Box bx(x0 + in, x1 - in);
+		ui::Text(s.view == 1 ? L::T("No favorites yet: press the star of a tool.") : L::T("Nothing was opened yet."), 15, "Text", false, true);
+	}
+	ui::Space(16);
+	ImGui::EndChild();
+	if (open) OpenTool(open);
+}
+
+/// Nothing is open: the state in one word, the switch of Game threads and the way back.
+void Shell::DrawStart(ImRect r)
+{
+	ToolsState& s = TS(tools_);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const float x = r.Min.x + ui::S(64), w = r.Max.x - ui::S(40) - x;
+	// from the bottom up: facts, buttons, the line, the word
+	float y = r.Max.y - ui::S(112);
+	auto facts = SessionFacts();
+	facts.emplace_back(L::T("Programs changed"), nChanged_);
+	float fx = x;
+	for (const auto& [k, v] : facts)
+	{
+		ui::TextAt(dl, ImVec2(fx, y), ui::Face::Ui, ui::Weight::Normal, 15, ui::C("Text"), k);
+		ui::TextAt(dl, ImVec2(fx, y + ui::S(23)), ui::Face::Mono, ui::Weight::Medium, 21, ui::C("Strong"), v);
+		fx += std::max(ui::Measure(ui::Face::Ui, ui::Weight::Normal, 15, k).x, ui::Measure(ui::Face::Mono, ui::Weight::Medium, 21, v).x) + ui::S(44);
+	}
+	y -= ui::S(80);
+	ImGui::SetCursorScreenPos(ImVec2(x, y));
+	{
+		const bool on = s.d["game_on"].Bool();
+		if (s.clicked && app::Now() - s.clickedAt > 3.0) s.clicked = false;
+		ui::Box bx(x, r.Max.x - ui::S(40));
+		ui::Row row(ui::Thick(0));
+		ui::ButtonStyle b = ui::BtnStyle(0);
+		b.height = 44;
+		b.fontSize = 16;
+		b.weight = ui::Weight::Semi;
+		b.padding = ui::Thick(22, 0);
+		b.margin = ui::Thick(0, 0, 10, 0);
+		ui::ButtonStyle p = b;
+		p.enabled = !s.clicked && state_["button_enabled"].Bool(true);
+		ui::Primary(p, !on);
+		if (ui::Button((on ? L::T("Turn off") : L::T("Turn on")) + "##starton", p))
+		{
+			s.clicked = true;
+			s.clickedWas = on;
+			s.clickedAt = app::Now();
+			app::WakeIn(3050);
+			dos_auto_click();
+		}
+		b.fg = "Strong";
+		if (ui::Button(L::T("Undo everything") + "##startundo", b)) UndoEverything();
+	}
+	const std::string blocked = !s.d["why"].Str().empty() ? s.d["why"].Str() : state_["blocked"].Str();
+	const std::string& sub = blocked.empty() ? stateSub_ : blocked;
+	float sh = ui::Measure(ui::Face::Ui, ui::Weight::Normal, 20, sub, w).y;
+	y -= ui::S(30) + sh;
+	ui::TextAt(dl, ImVec2(x, y), ui::Face::Ui, ui::Weight::Normal, 20, ui::C(blocked.empty() ? "Text" : "Warn"), sub, 0, w);
+	float em = 124;
+	while (em > 40 && ui::Measure(ui::Face::Ui, ui::Weight::Semi, em, stateBig_).x > w) em -= 4;
+	y -= ui::FontPx(ui::Face::Ui, em) + ui::S(4);
+	ui::TextAt(dl, ImVec2(x - ui::S(em * 0.05f), y), ui::Face::Ui, ui::Weight::Semi, em, ui::C(state_["state"].Int() == 4 ? "Error" : "Strong"), stateBig_);
+}
+
+/// The head of an open tool: the colour line, the name with its star, what it does. Returns where the content starts.
+float Shell::DrawToolHead(ImRect r, int id)
+{
+	ToolsState& s = TS(tools_);
+	const Tool* t = Find(id);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	float y = r.Min.y + ui::S(34);
+	ui::Spectrum(dl, ImVec2(r.Min.x, y), ui::S(56));
+	y += ui::S(17);
+	std::string name = t ? L::T(t->name) : L::T("Parameters");
+	float em = 40;
+	while (em > 24 && ui::Measure(ui::Face::Ui, ui::Weight::Semi, em, name).x > r.GetWidth() - ui::S(56)) em -= 2;
+	ui::TextAt(dl, ImVec2(r.Min.x - ui::S(1), y), ui::Face::Ui, ui::Weight::Semi, em, ui::C("Strong"), name);
+	if (t)
+	{
+		ImRect sr(ImVec2(r.Max.x - ui::S(40), y + ui::S(4)), ImVec2(r.Max.x, y + ui::S(44)));
+		bool hov = false, fav = Has(s.fav, id);
+		if (Hit("##dfav", sr, &hov))
+		{
+			if (fav) s.fav.erase(std::remove(s.fav.begin(), s.fav.end(), id), s.fav.end());
+			else s.fav.push_back(id);
+			core::SetSetting("ToolsFav", JoinIds(s.fav));
+		}
+		if (hov) dl->AddRectFilled(sr.Min, sr.Max, ui::C("Sel"));
+		Star(dl, sr.GetCenter(), ui::S(8), fav, ui::C(fav || hov ? "Strong" : "Text"));
+		ui::TipRect(sr, L::T("Favorites"), ImGui::GetID("##favtip"));
+	}
+	y += ui::FontPx(ui::Face::Ui, em) + ui::S(4);
+	if (!t) return y + ui::S(14);
+	std::string line = L::T(t->desc), acts = L::T(t->scope);
+	ui::TextAt(dl, ImVec2(r.Min.x, y), ui::Face::Ui, ui::Weight::Normal, 18, ui::C("Text"), line, r.GetWidth());
+	y += ui::FontPx(ui::Face::Ui, 18) + ui::S(2);
+	auto st = StatusOf(*t, s, state_, facts_);
+	ui::TextAt(dl, ImVec2(r.Min.x, y), ui::Face::Ui, ui::Weight::Normal, 15, ui::C("Dim"), L::T("Acts") + ": " + acts + (st.first.empty() ? "" : "    " + L::T("State") + ": " + st.first), r.GetWidth());
+	return y + ui::FontPx(ui::Face::Ui, 15) + ui::S(16);
+}
+
+/// A tool with a window of its own (graphics card, NVIDIA driver, power plan, system changes), and the settings.
+void Shell::DrawToolPage(ImRect r)
+{
+	ToolsState& s = TS(tools_);
+	const bool wide = s.page == (int)PageId::Settings || s.page == (int)PageId::Gpu || s.page == (int)PageId::NvDriver;
+	const float pad = ui::S(wide ? 24 : 56);
+	float top = DrawToolHead(ImRect(ImVec2(r.Min.x + pad, r.Min.y), ImVec2(r.Max.x - pad, r.Max.y)), s.page == (int)PageId::Settings ? 0 : s.pageTool);
+	ImRect in(ImVec2(r.Min.x, top), r.Max);
+	if (wide) ImGui::GetWindowDrawList()->AddRectFilled(in.Min, ImVec2(in.Max.x, in.Min.y + std::max(1.0f, std::round(ui::S(1)))), ui::C("Line"));
+	if (s.page == (int)PageId::Settings) DrawSettingsBlock(in);
+	else if (s.page == (int)PageId::Gpu) DrawGpuWindow(in);
+	else if (s.page == (int)PageId::NvDriver) DrawNvWindow(in);
+	else
+	{
+		if (current_ != s.page) Show(s.page);
+		Zoom z(1.15f);
+		DrawPage(ImRect(ImVec2(r.Min.x + pad, top), ImVec2(std::min(r.Max.x - pad, r.Min.x + pad + ui::S(900)), r.Max.y - ui::S(8))));
+	}
 }
 
 // ================================================================ errors
@@ -991,6 +1024,12 @@ void Shell::OpenTool(int id)
 	if (s.recent.size() > 8) s.recent.resize(8);
 	core::SetSetting("ToolsRecent", JoinIds(s.recent));
 	s.page = -1;
+	if (t->kind == Kind::Page || t->kind == Kind::NvDriver)
+	{
+		s.page = (int)t->page;
+		s.pageTool = id;
+		if (t->kind == Kind::Page) Show(s.page);
+	}
 }
 
 // ================================================================ the detail panel
@@ -999,10 +1038,12 @@ namespace {
 
 void Sec(const std::string& label)
 {
-	// A section of the panel: a hairline, then the label.
-	ImRect r = ui::Place(ImVec2(ui::AvailW(), std::max(1.0f, std::round(ui::S(1)))), ui::Thick(0, 20, 0, 14));
-	ImGui::GetWindowDrawList()->AddRectFilled(r.Min, r.Max, ui::C("Line"));
-	ui::Lbl(label, "Dim", ui::Thick(0, 0, 0, 12));
+	ui::TextStyle st;
+	st.size = 15.5f;
+	st.weight = ui::Weight::Semi;
+	st.brush = "Strong";
+	st.margin = ui::Thick(0, 22, 0, 8);
+	ui::TextEx(label, st);
 }
 
 void MetaRow(const std::string& k, const std::string& v)
@@ -1046,10 +1087,10 @@ bool ComboAt(ImRect row, ui::Combo& c, const char* id)
 bool SwitchAt(ImRect row, const char* id, bool on, bool enabled = true)
 {
 	ImVec2 save = ImGui::GetCursorScreenPos();
-	ImGui::SetCursorScreenPos(ImVec2(std::round(row.Max.x - ui::S(34)), std::round(row.GetCenter().y - ui::S(10))));
+	ImGui::SetCursorScreenPos(ImVec2(std::round(row.Max.x - ui::S(kSwitchW)), std::round(row.GetCenter().y - ui::S(10))));
 	bool c;
 	{
-		ui::Box bx(row.Max.x - ui::S(34), row.Max.x);
+		ui::Box bx(row.Max.x - ui::S(kSwitchW), row.Max.x);
 		c = Switch(id, on, enabled);
 	}
 	ImGui::SetCursorScreenPos(save);
@@ -1179,7 +1220,7 @@ int CoreGrid(const json::Value& topo, uint64_t mask, uint64_t marks)
 	}
 	std::sort(cells.begin(), cells.end(), [](const CoreCell& a, const CoreCell& b) { return a.core < b.core; });
 	int clicked = -1;
-	const int perRow = 4;
+	const int perRow = ui::AvailW() > ui::S(620) ? 8 : 4;
 	float gap = std::round(ui::S(6));
 	float w = ui::AvailW();
 	float cw = std::floor((w - gap * (perRow - 1)) / perRow);
@@ -1252,8 +1293,11 @@ uint64_t BaseMask(const json::Value& topo, const std::string& base, uint64_t irq
 bool BlockBtn(const std::string& label, bool primary, bool enabled = true, float top = 8)
 {
 	ui::ButtonStyle b = ui::BtnStyle(0);
-	b.width = -1;
-	b.height = 32;
+	// the whole width only in a narrow column; the wide side gets a button of its text's size
+	if (ui::AvailW() > ui::S(420)) b.minWidth = 200;
+	else b.width = -1;
+	b.height = 34;
+	b.fontSize = 13;
 	b.margin = ui::Thick(0, top, 0, 0);
 	b.enabled = enabled;
 	ui::Primary(b, primary);
@@ -1268,70 +1312,17 @@ void Shell::DrawToolDetail(ImRect r)
 	const Tool* tp = Find(s.sel);
 	if (!tp) return;
 	const Tool& t = *tp;
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	float line = std::max(1.0f, std::round(ui::S(1)));
-	// the top row: "04 — Detail" and the close button
-	float topH = std::round(ui::S(52));
-	ui::LblAt(dl, ImVec2(r.Min.x + ui::S(16), r.Min.y + topH / 2 - ui::FontPx(ui::Face::Mono, 10) / 2), "04 \xE2\x80\x94 " + L::T("Details"), ui::C("Dim"));
-	{
-		ImRect x(ImVec2(r.Max.x - ui::S(16) - ui::S(24), r.Min.y + topH / 2 - ui::S(12)), ImVec2(r.Max.x - ui::S(16), r.Min.y + topH / 2 + ui::S(12)));
-		bool hov = false;
-		bool click = Hit("##closedetail", x, &hov);
-		if (hov) dl->AddRectFilled(x.Min, x.Max, ui::C("Pop"), ui::S(ui::RadiusSm));
-		ImVec2 c = x.GetCenter();
-		float k = ui::S(4.5f);
-		dl->AddLine(c - ImVec2(k, k), c + ImVec2(k, k), ui::C(hov ? "Strong" : "Dim"), ui::S(1.4f));
-		dl->AddLine(c + ImVec2(-k, k), c + ImVec2(k, -k), ui::C(hov ? "Strong" : "Dim"), ui::S(1.4f));
-		if (click)
-		{
-			s.sel = 0;
-			return;
-		}
-	}
-	dl->AddRectFilled(ImVec2(r.Min.x, r.Min.y + topH), ImVec2(r.Max.x, r.Min.y + topH + line), ui::C("Line"));
-	ImRect in(ImVec2(r.Min.x, r.Min.y + topH + line), r.Max);
-	ImGui::SetCursorScreenPos(in.Min);
+	const float pad = ui::S(56), w = std::min(r.GetWidth() - 2 * pad, ui::S(960));
+	ImRect head(ImVec2(r.Min.x + pad, r.Min.y), ImVec2(r.Min.x + pad + w, r.Max.y));
 	ImGui::PushID(t.id);
+	const float top = DrawToolHead(head, t.id);
+	ImRect in(ImVec2(r.Min.x, top), r.Max);
+	ImGui::SetCursorScreenPos(in.Min);
 	ImGui::BeginChild("##detail", in.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-	ImGui::SetCursorPos(ui::S(16, 16));   // window-local: an absolute position here would ignore the scroll
+	ImGui::SetCursorPos(ImVec2(pad, 0));   // window-local: an absolute position here would ignore the scroll
 	{
-		ui::Box box(in.Min.x + ui::S(16), in.Max.x - ui::S(16));
-		ImDrawList* dd = ImGui::GetWindowDrawList();
-		ui::TextStyle num;
-		num.size = 11;
-		num.brush = "Faint";
-		num.face = ui::Face::Mono;
-		num.margin = ui::Thick(0, 0, 0, 6);
-		ui::TextEx(Pad(t.id) + " / " + CatName(t.cat), num);
-		ui::TextStyle nm;
-		nm.size = 18;
-		nm.weight = ui::Weight::Medium;
-		nm.brush = "Strong";
-		nm.wrap = true;
-		ui::TextEx(L::T(t.name), nm);
-		{
-			// the section tag and the star at the right
-			ImRect row = ui::Place(ImVec2(ui::AvailW(), std::round(ui::S(24))), ui::Thick(0, 6, 0, 0));
-			ui::LblAt(dd, ImVec2(row.Min.x, row.GetCenter().y - ui::FontPx(ui::Face::Mono, 10) / 2), CatName(t.cat), ui::C("Dim"), 10, 0.1f, ui::Weight::Normal);
-			ImRect sr(ImVec2(row.Max.x - ui::S(24), row.Min.y), row.Max);
-			bool hov = false;
-			bool fav = Has(s.fav, t.id);
-			if (Hit("##dfav", sr, &hov))
-			{
-				if (fav) s.fav.erase(std::remove(s.fav.begin(), s.fav.end(), t.id), s.fav.end());
-				else s.fav.push_back(t.id);
-				core::SetSetting("ToolsFav", JoinIds(s.fav));
-			}
-			Star(dd, sr.GetCenter(), ui::S(6), fav, ui::C(fav ? "Strong" : hov ? "Text" : "Dim"));
-		}
-		ui::Text(L::T(t.desc), 13, "Text", false, true, ui::Thick(0, 10, 0, 0));
-		auto st = StatusOf(t, s, state_, facts_);
-		Sec(L::T("Facts"));
-		MetaRow(L::T("Number"), Pad(t.id));
-		MetaRow(L::T("Section"), CatName(t.cat));
-		MetaRow(L::T("Acts"), t.kind == Kind::Sys && s.d["sys_always"].Bool() ? L::T("Always while on") : L::T(t.scope));
-		if (!st.first.empty()) MetaRow(L::T("State"), st.first);
-
+		Zoom zoom(1.2f);
+		ui::Box box(head.Min.x, head.Max.x);
 		switch (t.kind)
 		{
 		case Kind::Game:
@@ -1432,10 +1423,10 @@ void Shell::DrawToolDetail(ImRect r)
 					int n = it["rules"].Int();
 					ui::TextFit(pd, ImVec2(r.Min.x, r.Min.y + ui::S(6)), ui::Face::Ui, ui::Weight::Medium, 12, ui::C(on1 ? "Strong" : "Dim"), it["exe"].Str(), r.GetWidth() - ui::S(46), ImGui::GetID("##sp"));
 					ui::LblAt(pd, ImVec2(r.Min.x, r.Min.y + ui::S(25)), n > 0 ? L::F("{0} rules", {std::to_string(n)}) : L::T("Only without the priority boost"), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, r.GetWidth() - ui::S(46));
-					float sx = r.Max.x - ui::S(34);
+					float sx = r.Max.x - ui::S(kSwitchW);
 					ImGui::SetCursorScreenPos(ImVec2(std::round(sx), std::round(r.Min.y + ui::S(5))));
 					{
-						ui::Box bx(sx, sx + ui::S(34));
+						ui::Box bx(sx, sx + ui::S(kSwitchW));
 						if (Switch("##spsw", on1, true)) { hitExe = it["exe"].Str(); hitOn = !on1; }
 					}
 					pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
@@ -1511,9 +1502,9 @@ void Shell::DrawToolDetail(ImRect r)
 					ui::LblAt(pd, ImVec2(r.Min.x, r.Min.y + ui::S(29)), locked ? L::T("Protected by an anti-cheat, never changed") : it["source"].Str() + " \xC2\xB7 " + it["exe"].Str(), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, nameW);
 					if (!locked)
 					{
-						float sx = r.Max.x - ui::S(34);
+						float sx = r.Max.x - ui::S(kSwitchW);
 						ImGui::SetCursorScreenPos(ImVec2(std::round(sx), std::round(r.Min.y + ui::S(7))));
-						ui::Box bx(sx, sx + ui::S(34));
+						ui::Box bx(sx, sx + ui::S(kSwitchW));
 						if (Switch("##gsel", listed, true)) { hitExe = it["exe"].Str(); hitOn = !listed; }
 					}
 					pd->AddRectFilled(ImVec2(r.Min.x, r.Max.y - hair), r.Max, ui::C("Hair"));
@@ -1949,7 +1940,7 @@ void Shell::DrawToolDetail(ImRect r)
 				float sx = r.Max.x - ui::S(34) - (locked ? 0 : ui::S(32));
 				ImGui::SetCursorScreenPos(ImVec2(std::round(sx), std::round(r.Min.y + ui::S(7))));
 				{
-					ui::Box bx(sx, sx + ui::S(34));
+					ui::Box bx(sx, sx + ui::S(kSwitchW));
 					if (Switch("##ssw", it["on"].Bool(), !locked)) act("startup_set", it["id"].Str(), !it["on"].Bool());
 				}
 				if (!locked)
@@ -2279,7 +2270,7 @@ void Shell::DrawRules()
 		ImGui::PopID();
 	}
 	if (s.rules.empty()) ui::Text(L::T("No rules yet: the game's threads keep their own priorities."), 12, "Dim", false, true);
-	NoteBox(L::T("The first rule that fits wins. New threads are picked up every 2 seconds. A click on a rule's name switches it off and on; the arrows on the left move it up and down."));
+	NoteBox(L::T("The first rule that fits wins. New threads are picked up every 2 seconds in the first two minutes of the game, then every 10 seconds. A click on a rule's name switches it off and on; the arrows on the left move it up and down."));
 	if (!s.err.empty() && s.edit == -2) ui::Text(s.err, 11, "Error", false, true, ui::Thick(0, 8, 0, 0));
 	if (prioChanged) SaveProfile(s);
 	if (move >= 0 && moveTo >= 0 && move < (int)s.rules.size() && moveTo < (int)s.rules.size())
@@ -2443,11 +2434,10 @@ void Shell::DrawPalette(ImRect body)
 		ImGui::PushID(t.id);
 		if (Hit("##pal", row, &hov)) open = t.id;
 		ImGui::PopID();
-		if (i == s.hit) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel"));
+		if (i == s.hit) dl->AddRectFilled(row.Min, row.Max, ui::C("Sel"));
 		else if (hov) dl->AddRectFilled(row.Min, row.Max, ui::C("Panel2"));
-		ui::LblAt(dl, ImVec2(row.Min.x + ui::S(14), row.GetCenter().y - ui::FontPx(ui::Face::Mono, 10) / 2), Pad(t.id), ui::C("Faint"), 10, 0.0f, ui::Weight::Normal);
-		ImVec2 ns = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 13, L::T(t.name));
-		ui::TextAt(dl, ImVec2(row.Min.x + ui::S(46), row.GetCenter().y - ns.y / 2), ui::Face::Ui, ui::Weight::Medium, 13, ui::C("Strong"), L::T(t.name));
+		ImVec2 ns = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 15, L::T(t.name));
+		ui::TextAt(dl, ImVec2(row.Min.x + ui::S(14), row.GetCenter().y - ns.y / 2), ui::Face::Ui, ui::Weight::Medium, 15, ui::C("Strong"), L::T(t.name));
 		std::string c = CatName(t.cat);
 		ImVec2 cs = ui::LblSize(c, 10, 0.1f);
 		ui::LblAt(dl, ImVec2(row.Max.x - ui::S(14) - cs.x, row.GetCenter().y - cs.y / 2), c, ui::C("Dim"), 10, 0.1f, ui::Weight::Normal);
@@ -2726,6 +2716,11 @@ void Shell::DrawSettingsBlock(ImRect r)
 					s.checkUpd = !s.checkUpd;
 					bridge::CheckUpdates(s.checkUpd);
 					s.updAt = -10;
+				}
+				{
+					const bool live = core::SettingBool("LiveLight", true);
+					row = CtlRow(L::T("Moving background"), 40);
+					if (SwitchAt(row, "##livelight", live)) core::SetSettingBool("LiveLight", !live);
 				}
 				int fi = 0;
 				for (const json::Value& f : s.setJ["functions"].Arr())
@@ -3190,11 +3185,18 @@ void Shell::DrawGpuWindow(ImRect r)
 						int want = v;
 						float w = ui::AvailW();
 						// the name, the allowed range, the stepper
-						ImRect hd = ui::Place(ImVec2(w, std::round(ui::S(28))), ui::Thick(0, 8, 0, 0));
+						const bool tight = w < ui::S(420);   // next to the list the column is narrow: the name gets a line of its own, the range stands under the slider anyway
+						if (tight)
+						{
+							ImRect nl = ui::Place(ImVec2(w, std::round(ui::S(20))), ui::Thick(0, 8, 0, 0));
+							ui::TextFit(cd, nl.Min, ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), sl["label"].Str(), w, ImGui::GetID("##sl"));
+						}
+						ImRect hd = ui::Place(ImVec2(w, std::round(ui::S(28))), ui::Thick(0, tight ? 2.0f : 8.0f, 0, 0));
 						float stepW = ui::S(26), valW = ui::S(108), g = ui::S(6);
 						float sx = hd.Max.x - (stepW * 2 + valW + g * 2);
-						ImRect nr = ui::TextFit(cd, ImVec2(hd.Min.x, hd.GetCenter().y - ui::FontPx(ui::Face::Ui, 14) / 2), ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), sl["label"].Str(), sx - hd.Min.x - ui::S(110), ImGui::GetID("##sn"));
-						ui::LblAt(cd, ImVec2(nr.Max.x + ui::S(10), hd.GetCenter().y - ui::S(4)), sl["span"].Str() + " " + sl["unit"].Str(), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, std::max(0.0f, sx - nr.Max.x - ui::S(18)));
+						ImRect nr(hd.Min, hd.Min);
+						if (!tight) nr = ui::TextFit(cd, ImVec2(hd.Min.x, hd.GetCenter().y - ui::FontPx(ui::Face::Ui, 14) / 2), ui::Face::Ui, ui::Weight::Medium, 14, ui::C("Strong"), sl["label"].Str(), sx - hd.Min.x - ui::S(110), ImGui::GetID("##sn"));
+						ui::LblAt(cd, ImVec2(nr.Max.x + ui::S(tight ? 0 : 10), hd.GetCenter().y - ui::S(4)), sl["span"].Str() + " " + sl["unit"].Str(), ui::C("Dim"), 9, 0.06f, ui::Weight::Normal, std::max(0.0f, sx - nr.Max.x - ui::S(18)));
 						ImRect bm(ImVec2(sx, hd.Min.y + ui::S(1)), ImVec2(sx + stepW, hd.Min.y + ui::S(27)));
 						ImRect bv(ImVec2(bm.Max.x + g, bm.Min.y), ImVec2(bm.Max.x + g + valW, bm.Max.y));
 						ImRect bp(ImVec2(bv.Max.x + g, bm.Min.y), ImVec2(bv.Max.x + g + stepW, bm.Max.y));

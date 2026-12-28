@@ -193,7 +193,7 @@ void Shell::SetSimple(bool simple, bool resize)
 	simple_ = simple;
 	core::SetSettingBool("Advanced", !simple);
 	bool normal = !IsZoomed(hwnd_) && !IsIconic(hwnd_);
-	if (resize && normal) ResizeDip(simple ? 1000.0f : 1340.0f, simple ? 700.0f : 840.0f);
+	if (resize && normal) ResizeDip(simple ? 1000.0f : 1440.0f, simple ? 700.0f : 900.0f);
 	else if (!resize && simple) ResizeDip(1000.0f, 700.0f);
 	else
 	{
@@ -553,22 +553,24 @@ void Shell::Draw()
 
 void Shell::DrawHeader(ImRect r)
 {
-	// The reference's top bar: the mark, "Toolbox" and the version; the three views in the middle; search and
-	// settings at the right, then the window buttons.
+	// The header of the site: the mark, "Toolbox" and the version, the sections, search and settings, the window buttons.
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	ui::DrawEdges(dl, r, ui::C("Line"), ui::Thick(0, 0, 0, 1));
+	dl->AddRectFilled(r.Min, r.Max, ui::C("Panel"));
 	float line = std::max(1.0f, std::round(ui::S(1)));
 	float cy = r.Min.y + (r.GetHeight() - line) / 2;
-	float x = r.Min.x + ui::S(16);
-	chrome::Logo(dl, ImVec2(std::round(x), std::round(cy - ui::S(9))), 18);
-	x += ui::S(18) + ui::S(10);
-	ImVec2 bs = ui::Measure(ui::Face::Ui, ui::Weight::Medium, 13, "Toolbox");
-	ui::TextAt(dl, ImVec2(x, cy - bs.y / 2), ui::Face::Ui, ui::Weight::Medium, 13, ui::C("Strong"), "Toolbox");
-	x += bs.x + ui::S(10);
+	float x = r.Min.x + ui::S(20);
+	chrome::Logo(dl, ImVec2(std::round(x), std::round(cy - ui::S(12))), 24);
+	x += ui::S(35);
+	ImVec2 bs = ui::Measure(ui::Face::Ui, ui::Weight::Semi, 17, "Toolbox");
+	ui::TextAt(dl, ImVec2(x, cy - bs.y / 2), ui::Face::Ui, ui::Weight::Semi, 17, ui::C("Strong"), "Toolbox");
+	x += bs.x + ui::S(11);
 	std::string ver = facts_["version"].Str();
-	ImVec2 vs = ui::LblSize(ver, 10, 0.08f);
-	ui::LblAt(dl, ImVec2(x, cy - vs.y / 2 + ui::S(1)), ver, ui::C("Faint"), 10, 0.08f, ui::Weight::Normal);
-	x += vs.x;
+	if (r.GetWidth() > ui::S(1280))
+	{
+		ImVec2 vs = ui::Measure(ui::Face::Mono, ui::Weight::Normal, 13, ver);
+		ui::TextAt(dl, ImVec2(x, cy - vs.y / 2 + ui::S(1)), ui::Face::Mono, ui::Weight::Normal, 13, ui::C("Dim"), ver);
+		x += vs.x;
+	}
 	float capW = std::round(ui::S(44));
 	float right = r.Max.x - 3 * capW;
 	chrome::CapButton(hwnd_, chrome::Cap::Minimize, ImVec2(right, r.Min.y), L::T("Minimize"));

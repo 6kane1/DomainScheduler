@@ -15,7 +15,6 @@ public:
 	void Draw(ImRect area) override
 	{
 		pagesb::Scroll sc("##power", area);
-		pagesb::BigTitle(L::T("Power plan"));
 		pagesb::Wrap(L::T("Only the choice of the plan. Core parking, boost mode and similar hidden parameters are not edited here: on current processors changing them by hand gives no repeatable gain and often costs boost frequency."), ui::FsNote, "Dim", ui::Thick(0, 2, 0, 12));
 		if (list_.IsNull()) return;
 		if (list_["error"].IsStr())

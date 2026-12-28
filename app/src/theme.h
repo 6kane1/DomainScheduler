@@ -35,9 +35,9 @@ constexpr float FsHero = Pt(48.0f);
 constexpr float RowH = 32.0f;
 constexpr float Gap = 12.0f;
 constexpr float IconScale = 0.46f;
-constexpr float Radius = 8.0f;     // panels (--r4)
-constexpr float RadiusCtl = 6.0f;  // buttons, fields (--r3)
-constexpr float RadiusSm = 4.0f;   // small boxes (--r2)
+constexpr float Radius = 6.0f;     // panels (--r4)
+constexpr float RadiusCtl = 0.0f;  // buttons, fields (--r3)
+constexpr float RadiusSm = 2.0f;   // small boxes (--r2)
 
 struct Thick {
 	float l = 0, t = 0, r = 0, b = 0;
