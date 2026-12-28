@@ -6,10 +6,19 @@ How every tool works, its limits, the build, where the data is stored and how th
 
 ## What it does
 
-The window is a list of tools: the sections at the left, the tools in the middle, everything about the chosen tool
-at the right; search (Ctrl+K), favourites and recent tools at the top. Settings and updates are in **Parameters**
-(the button next to the search). The tray icon opens a small panel with the session, the Game threads switch and
-Open / Put all back / Exit. 23 tools:
+The window: the list of tools at the left (all, favourites or recent), the open tool at the right, the sections as
+tabs in the header, search with Ctrl+K. The start page shows the state of Game threads with **Turn on** and
+**Undo everything**. Settings and updates are in **Parameters** (the button next to the search). The tray icon opens a
+small panel with the session, the Game threads switch and Open / Undo everything / Exit.
+
+The graphics card draws the window (the processor does when there is no graphics driver). The background is a slow
+light (`app/src/light.h`: two passes at a third of the window's size), and the colour lines run by its clock. It stands
+still while a game runs, when another window is in front, on battery, with the animation effects of Windows off and with
+**Parameters > Moving background** off; with the window in the tray nothing is drawn. Measured on a 7800X3D and an
+RTX 5060 at 60 frames a second: 36 ms of one thread per second and 0.6 % of the card. The open window takes about 70 MB
+of memory.
+
+23 tools:
 
 **Optimization**
 - **Game threads**: the switch of the thread optimizer. While a game of the list runs, its threads get the
@@ -72,7 +81,7 @@ interrupt affinity policy, NVAPI and the AMD driver interface for the graphics t
 - Domain OS: the playbook installs Toolbox; it needs Windows 11 Pro 25H2 or 26H2 (builds 26200, 26300), x64
 - Administrator rights (the program asks for them at start, unless the playbook option that removes the UAC prompt
   was ticked)
-- No runtime to install: one static exe (about 8 MB) in `C:\Program Files\Domain OS`
+- No runtime to install: one static exe (about 7 MB) in `C:\Program Files\Domain OS`
 
 ## Quick start
 
@@ -80,7 +89,7 @@ interrupt affinity policy, NVAPI and the AMD driver interface for the graphics t
    tray).
 2. Open **Game threads** and press **Turn on**, then start the game. CS2 works with its factory profile; for another
    game tick it in **Game profile** and add its rules in **Thread rules**.
-3. To undo everything: **Turn off**, **Put everything back** (Journal section), or Put all back / Exit from the tray.
+3. To undo everything: **Turn off**, **Undo everything** (start page and tray; **Put everything back** in the Journal section does the same), or Exit from the tray.
 
 ## How to check the effect
 
@@ -212,7 +221,7 @@ The Windows exe is cross-built on Linux:
 `./build.sh` runs, in this order: `cargo test` (core with `--features testsupport`, threadmap), `cargo build --locked
 --release --target x86_64-pc-windows-gnullvm` (the static library `libdos_core.a`), then `x86_64-w64-mingw32-clang++`
 compiles Dear ImGui and `app/src`, `windres` compiles `app/src/app.rc`, everything is linked into one static exe and
-`llvm-strip` strips it. The result is `out/DomainScheduler.exe` (about 8 MB).
+`llvm-strip` strips it. The result is `out/DomainScheduler.exe` (about 7 MB).
 
 | Option | What it does |
 |---|---|
@@ -240,11 +249,11 @@ embedded into the exe).
 ### Tests
 
 ```
-cd core && cargo test --locked --features testsupport   # 473 tests: unit tests and tests/parity_gaps.rs
-cd threadmap && cargo test --locked                     # 28 tests
+cd core && cargo test --locked --features testsupport   # unit tests and tests/parity_gaps.rs
+cd threadmap && cargo test --locked
 ```
 
-508 tests on Linux (2.1.1-test6). A Windows build of the tests runs the core tests too (a few exist only on Windows). The logic runs
+A Windows build of the tests runs the core tests too (a few exist only on Windows). The logic runs
 against a fake Windows, so nothing on the PC is changed. On GitHub, `tests.yml` runs these tests on Ubuntu (area G of
 `tests/run-all.py`) and on windows-latest.
 
@@ -257,7 +266,7 @@ build-provenance attestation and an attested SPDX SBOM (`tools/make-sbom-native.
 the build tools). Check any copy with the GitHub CLI:
 
 ```
-gh attestation verify DomainOS-Toolbox-2.1.1.exe -R 6kane1/DomainOS
+gh attestation verify DomainOS-Toolbox-<version>.exe -R 6kane1/DomainOS
 ```
 
 ## Compatibility with the C# Toolbox
@@ -269,13 +278,12 @@ folder `%ProgramData%\Domain OS Toolbox` with the same files, the same command-l
 `--auto-mask`, `--after-update` and the others) and the same update signature keys. The playbook and Undo work with both.
 
 **Update feeds:** the native Toolbox reads `update/stable-native.json` and the sealed test feed `update/test-native.bin`.
-The C# Toolbox 1.16.x keeps reading `update/stable.json` and `update/test.bin`; `stable.json` keeps the 1.16.1 entry.
-A C# Toolbox is therefore **not** updated to the native one by itself: it comes with playbook 2.3.2, installed with AME
-Wizard over Domain OS. The C# Toolbox shows a card when playbook 2.3.2 is out and can download it.
+The C# Toolbox 1.16.x keeps reading `update/stable.json` and `update/test.bin`; a C# Toolbox
+is **not** updated to the native one by itself: the native one comes with Domain OS Setup.
 
-**Playbook download (native Toolbox):** a newer playbook from the feed shows as a card. "Download" checks the file
-(size + SHA-256 from the signed feed), keeps it in the state folder and, since 1.17.3, copies it to your Downloads
-folder (`Domain-OS-<version>.apbx`; an existing file is never overwritten) and opens Explorer with it selected.
+**Domain OS updates (native Toolbox):** a newer Domain OS in the feed shows as a card. "Download" fetches
+`DomainOS-Setup.exe` from the signed list, checks its size and SHA-256 and starts it; Setup installs the update with the
+options of last time.
 
 ## Where things are stored
 
@@ -341,7 +349,7 @@ If only the backup key is lost or leaked, ship a Toolbox with a new `BACKUP_PUBL
 **Telling users (the same day a key leak is known):** a revocation reaches a PC only with the Toolbox update that
 carries it, so until then a leaked key could sign a fake feed. To shorten that window:
 
-1. Pin a short notice in Discord **02・news** and **08・changelog**, open a GitHub security advisory in
+1. Pin a short notice in the Discord channel **announcements**, open a GitHub security advisory in
    6kane1/DomainOS and put a banner on the website: which key id leaked, since when, and what to do.
 2. What users do: update Toolbox at once (Update in Parameters), or, until the fixed version is out, turn off
    *Check for updates* in Parameters and install nothing offered by Toolbox; the website and GitHub Releases (verify

@@ -4,6 +4,19 @@
 
 Releases and test builds of the native Toolbox, as they were written at the time. The current behaviour is in the [reference](REFERENCE.md).
 
+**Release 2.2.0** (28.12.2026), shipped with Domain OS 2.6.0 in Domain OS Setup 2.1.0. Test builds 2.2.0-test1 to test5, in short:
+- **The look of domainos.dev:** the list of tools at the left, the open tool at the right, sections as tabs in the header.
+  The start page shows the state in one large word with "Turn on" and "Undo everything". No tool or setting was removed.
+- **The background:** a slow moving light in all colours (`app/src/light.h`, two passes, drawn at a third of the window's
+  size). The graphics card draws the window now, before it was the processor (WARP, still the fallback). Measured by the
+  author on a 7800X3D and an RTX 5060 at 60 frames a second: 36 ms of one thread per second and 0.6 % of the card; the
+  same light on the processor took 861 ms at 30 frames. The price is memory: about 70 MB instead of 20 with the window open.
+- It stands still while a game runs, when another window is in front, on battery, when Windows' animation effects are off,
+  and with **Parameters > Moving background** switched off. With the window in the tray nothing is drawn.
+- **The spectrum strips** run by the clock of the background (`app/src/spectrum.h`).
+- **The tray panel** has the same look and draws its text with the rasteriser of the window; its background stands still.
+- A wide drop-down list, such as the games of Game profile, no longer leaves the window on the right.
+
 **Release 2.1.2** (15.12.2026), shipped with Domain OS 2.5.2 in Domain OS Setup 1.0.0. Test builds 2.1.2-test1 to test8, in short:
 - **The look:** dark shades with white accents; the rose accent is gone.
 - **Domain OS updates come as Domain OS Setup:** the update card downloads DomainOS-Setup.exe from the signed list,

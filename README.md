@@ -27,7 +27,7 @@ The list is read top-down and the first rule that fits a thread wins. Rules can 
 
 <picture>
   <source media="(max-width: 640px)" srcset="docs/media/toolbox-rules-phone-en.png">
-  <img src="docs/media/toolbox-rules-en.png" alt="Domain OS Toolbox: the list of tools, the thread rules of CS2 open in the detail panel" width="100%">
+  <img src="docs/media/toolbox-rules-en.png" alt="Domain OS Toolbox: the list of tools at the left, the thread rules of CS2 open at the right" width="100%">
 </picture>
 
 ## Tools
@@ -37,7 +37,7 @@ The list is read top-down and the first rule that fits a thread wins. Rules can 
 - **Graphics.** Clock offsets with profiles and a crash guard, NVIDIA undervolt, the 3D settings of the NVIDIA driver with a backup.
 - **Cleanup.** Update cache, temporary files, error reports, program and shader caches, recycle bin. By a button, never while a game runs.
 - **System.** Power plan, Windows settings with a way back, autostart.
-- **Profiles, journal.** Toolbox settings to a file and back; the action journal; **Put everything back**.
+- **Profiles, journal.** Toolbox settings to a file and back; the action journal; **Put everything back**, on the start page and in the tray **Undo everything**.
 
 [What each tool does and writes](docs/REFERENCE.md#what-it-does).
 
@@ -46,6 +46,7 @@ The list is read top-down and the first rule that fits a thread wins. Rules can 
 - **No driver and no injection.** Documented Windows calls only: thread and process priority, CPU Sets, affinity, I/O and memory priority, power throttling, NVAPI and the AMD driver interface. The game's memory is not touched.
 - **The background is left alone.** Toolbox does not lower Windows or other programs.
 - **Everything goes back** when the game closes, when you turn Game threads off and when you exit. After a crash the next start restores the saved values.
+- **The window is drawn by the graphics card** and its background moves slowly. It stands still while a game runs, when another window is in front, on battery, with the animation effects of Windows off and with **Parameters > Moving background** off. In the tray nothing is drawn. The open window takes about 70 MB of memory.
 - **Nothing leaves the PC.** Updates come only from a signed list (ECDSA P-256), each file is checked by SHA-256.
 
 ## Limits
@@ -60,7 +61,7 @@ The list is read top-down and the first rule that fits a thread wins. Rules can 
 Cross-built on Linux: Rust 1.100.0 (`x86_64-pc-windows-gnullvm`) and llvm-mingw 20260922.
 
 ```
-./build.sh          # tests, then out/DomainScheduler.exe, one static exe of about 8 MB
+./build.sh          # tests, then out/DomainScheduler.exe, one static exe of about 7 MB
 ```
 
 | Folder | Contents |
